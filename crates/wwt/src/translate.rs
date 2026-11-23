@@ -31,6 +31,9 @@ pub struct Config {
     pub scan_data: bool,
     /// Inline small leaf functions into their callers (opt level 1).
     pub inline: bool,
+    /// Emit only single-page functions with runtime lookups between entries.
+    pub page_local_pe: bool,
+    pub linked_pe_smc: bool,
     /// Give exported memory functions (`memmove`, `memset`, ...) built-in
     /// bodies using WebAssembly's bulk memory operations.
     pub builtins: bool,
@@ -60,6 +63,8 @@ impl Default for Config {
             opt_level: 1,
             scan_data: true,
             inline: true,
+            page_local_pe: false,
+            linked_pe_smc: false,
             builtins: true,
             c_abi: None,
             prove_flags_abi: false,
@@ -446,6 +451,13 @@ pub fn translate_discovered(
     names: &HashMap<u64, String>,
     tried: &HashMap<u64, (&'static str, Vec<u32>)>,
 ) -> Result<Translation> {
+    if cfg.page_local_pe {
+        // Page-local bodies cannot specialize a jump table on another page.
+        d.jump_tables.retain(|pc, table| {
+            let end = table.base + table.targets.len() as u64 * table.entry_size as u64;
+            table.base >> 12 == *pc >> 12 && end.saturating_sub(1) >> 12 == *pc >> 12
+        });
+    }
     let mut report = Report::default();
     for k in d.seed_kinds.values() {
         *report.seeds.entry(format!("{k:?}")).or_default() += 1;
@@ -498,7 +510,29 @@ pub fn translate_discovered(
             funcs.push(f);
         }
     }
-    call_through_import_stubs(&mut funcs);
+    if cfg.page_local_pe {
+        // The host and translated stores invalidate one page at a time. No
+        // installed body may depend on instruction bytes on another page.
+        funcs.retain(|f| {
+            let page = f.entry >> 12;
+            !f.blocks.is_empty() && f.blocks.iter().all(|b| {
+                b.insts.iter().all(|inst| {
+                    if inst.eip >> 12 != page {
+                        return false;
+                    }
+                    let Some(decoded) = d.insts.get(&inst.eip) else { return false; };
+                    (inst.eip + decoded.len() as u64 - 1) >> 12 == page
+                })
+            })
+        });
+    } else if !cfg.linked_pe_smc {
+        call_through_import_stubs(&mut funcs);
+    }
+    if cfg.codegen.guest_flat {
+        for f in &mut funcs {
+            mark_guarded_trusted(f);
+        }
+    }
     if cfg.prove_flags_abi {
         // Imports: Wine's exports never read the flags on entry, except
         // `_chkesp` (MSVC debug builds' stack check after calls).
@@ -544,6 +578,19 @@ pub fn translate_discovered(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src);
+    let gen = if cfg.page_local_pe { gen.without_direct_calls() } else { gen };
+    let mut smc_pages = BTreeSet::new();
+    if cfg.linked_pe_smc {
+        for (&start, decoded) in &d.insts {
+            let end = start + decoded.len() as u64 - 1;
+            smc_pages.extend((start >> 12..=end >> 12).map(|page| page as u32));
+        }
+        for table in d.jump_tables.values().filter(|table| !table.targets.is_empty()) {
+            let end = table.base + table.targets.len() as u64 * table.entry_size as u64 - 1;
+            smc_pages.extend((table.base >> 12..=end >> 12).map(|page| page as u32));
+        }
+    }
+    let gen = if cfg.linked_pe_smc { gen.with_smc_pages(smc_pages.into_iter().collect()) } else { gen };
     let wasm = gen.build(&funcs, &meta_json);
     report.wasm_bytes = wasm.len();
     Ok(Translation {
@@ -837,6 +884,16 @@ fn flags_needed(f: &Function) -> Vec<u8> {
     }
 }
 
+fn mark_guarded_trusted(f: &mut Function) {
+    for inst in f.blocks.iter_mut().flat_map(|block| &mut block.insts) {
+        if let Op::Load { mem, .. } | Op::Store { mem, .. } = &mut inst.op {
+            if mem.space == Space::Trusted {
+                mem.space = Space::GuardedTrusted;
+            }
+        }
+    }
+}
+
 /// Translates a single code snippet at `base` (used by the instruction test
 /// suite): everything outside the snippet is an exit.
 pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec<(u64, String)>) {
@@ -849,6 +906,9 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
     d.explore(&src);
     let lifted = lift_function(&src, &d, base, &cfg.lift);
     let mut f = lifted.func;
+    if cfg.codegen.guest_flat {
+        mark_guarded_trusted(&mut f);
+    }
     opt::optimize(&mut f, cfg.opt_level);
     (f, lifted.unsupported)
 }

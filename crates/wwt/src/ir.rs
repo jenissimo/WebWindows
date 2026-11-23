@@ -78,6 +78,8 @@ pub const FPU_SW: V = 18;
 pub const MXCSR: V = 19;
 /// xmm0..xmm7.
 pub const XMM0: V = 20;
+/// Cumulative retired guest instructions, flushed with architectural state.
+pub const RETIRED: V = 28;
 /// The CPU struct pointer (the function's parameter). Never written.
 pub const CPU: V = 31;
 /// mm0..mm7 (MMX), as i64.
@@ -156,6 +158,7 @@ pub fn state_home(v: V) -> Option<(u32, Ty)> {
         FPU_SW => (cpu::FPU_SW, Ty::I32),
         MXCSR => (cpu::MXCSR, Ty::I32),
         XMM0..=27 => (cpu::XMM + (v - XMM0) * 16, Ty::V128),
+        RETIRED => (cpu::RETIRED_INSNS, Ty::I32),
         MM0..=39 => (cpu::MMX + (v - MM0) * 8, Ty::I64),
         _ => return None,
     })
@@ -178,7 +181,7 @@ pub fn state_name(v: V) -> Option<&'static str> {
     const NAMES: [&str; 32] = [
         "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "fk", "fr", "fa", "fb", "fc", "df",
         "fsbase", "gsbase", "ftop", "fcw", "fsw", "mxcsr", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
-        "xmm5", "xmm6", "xmm7", "s28", "s29", "s30", "cpu",
+        "xmm5", "xmm6", "xmm7", "retired", "s29", "s30", "cpu",
     ];
     const NAMES64: [&str; 16] = [
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm8", "xmm9", "xmm10", "xmm11",
@@ -437,6 +440,8 @@ pub enum Space {
     /// Guest memory the translator trusts: the stack and constant addresses
     /// in data sections. No null checks and no code-write checks.
     Trusted,
+    /// Trusted address with an explicit guest bounds check.
+    GuardedTrusted,
     /// The native region (CPU struct and runtime tables). Never checked.
     Native,
 }
@@ -761,6 +766,10 @@ pub enum Op {
     },
     /// A 128-bit vector operation.
     Vec(VecOp, Vec<V>),
+    /// Checks the mapped pages covering instruction bytes at Inst::eip.
+    CheckFetch { size: u8 },
+    /// Leave the compiled stack after a completed instruction invalidated code.
+    SmcBarrier(V),
     /// Raises a fault when `cond` is non-zero, after writing back registers.
     FaultIf {
         cond: V,
@@ -773,8 +782,8 @@ impl Op {
     /// Registers read by the operation.
     pub fn uses(&self) -> Vec<V> {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
-            Op::Copy(a) | Op::Un(_, a) => vec![*a],
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => vec![],
+            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![*a],
             Op::Bin(_, a, b) => vec![*a, *b],
             Op::Select { cond, t, f } => vec![*cond, *t, *f],
             Op::Load { addr, .. } => vec![*addr],
@@ -797,8 +806,8 @@ impl Op {
 
     pub fn uses_mut(&mut self) -> Vec<&mut V> {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
-            Op::Copy(a) | Op::Un(_, a) => vec![a],
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => vec![],
+            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![a],
             Op::Bin(_, a, b) => vec![a, b],
             Op::Select { cond, t, f } => vec![cond, t, f],
             Op::Load { addr, .. } => vec![addr],
@@ -827,9 +836,11 @@ impl Op {
             | Op::AtomicCmpxchg { .. }
             | Op::MemCopy { .. }
             | Op::MemFill { .. }
+            | Op::CheckFetch { .. }
+            | Op::SmcBarrier(_)
             | Op::FaultIf { .. } => true,
             // Checked guest loads can fault; atomic loads order memory.
-            Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,
+            Op::Load { mem, .. } => mem.atomic || matches!(mem.space, Space::Guest | Space::GuardedTrusted),
             Op::Bin(op, _, _) => op.can_trap(),
             _ => false,
         }
@@ -838,11 +849,11 @@ impl Op {
     /// Operations that may raise a guest fault.
     pub fn may_fault(&self) -> bool {
         match self {
-            Op::FaultIf { .. } => true,
+            Op::FaultIf { .. } | Op::CheckFetch { .. } | Op::SmcBarrier(_) => true,
             Op::Load { mem, .. }
             | Op::Store { mem, .. }
             | Op::AtomicRmw { mem, .. }
-            | Op::AtomicCmpxchg { mem, .. } => mem.space == Space::Guest,
+            | Op::AtomicCmpxchg { mem, .. } => matches!(mem.space, Space::Guest | Space::GuardedTrusted),
             Op::MemCopy { .. } | Op::MemFill { .. } => true,
             _ => false,
         }
@@ -1243,6 +1254,7 @@ fn fmt_mem(m: &Mem) -> String {
     let space = match m.space {
         Space::Guest => "",
         Space::Trusted => ".trusted",
+        Space::GuardedTrusted => ".guarded_trusted",
         Space::Native => ".native",
     };
     let sign = if m.signed { "s" } else { "" };
@@ -1334,7 +1346,9 @@ impl fmt::Display for Op {
                 }
                 write!(f, ")")
             }
-            Op::FaultIf { cond, code, info } => {
+            Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
+            Op::CheckFetch { size } => write!(f, "check_fetch {size}"),
+        Op::FaultIf { cond, code, info } => {
                 write!(
                     f,
                     "fault_if {} code={code:#x} info={}",

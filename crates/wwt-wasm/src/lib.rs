@@ -19,13 +19,16 @@ use wwt::discover::FlatCode;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
 /// the code is x86-64 (for `wwt_translate`; PE files carry their own mode);
-/// bit 3: target a 64-bit (memory64) memory; bit 4: fast mode (see
-/// `CodegenConfig::mem_traps`).
+/// Bit 3 targets 64-bit memory, bit 4 selects trapping access lowering, and
+/// bit 5 lowers 32-bit external MMIO routes. Bit 8 retains inline page walks.
 const FLAG_NO_MEM_CHECKS: u32 = 1;
 const FLAG_NO_SMC_CHECKS: u32 = 2;
 const FLAG_X64: u32 = 4;
 const FLAG_MEM64: u32 = 8;
 const FLAG_MEM_TRAPS: u32 = 16;
+const FLAG_GUEST_MMIO: u32 = 32;
+const FLAG_FLAT_RAM: u32 = 64;
+const FLAG_INLINE_PAGE_WALK: u32 = 1 << 8;
 
 fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let mut cfg = cfg;
@@ -33,9 +36,15 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let sc = flags & FLAG_NO_SMC_CHECKS == 0;
     cfg.lift.mem_checks = mc;
     cfg.codegen.mem_checks = mc;
+    cfg.codegen.guest_flat = flags & (FLAG_FLAT_RAM | FLAG_GUEST_MMIO) == FLAG_FLAT_RAM;
+    cfg.codegen.guest_mmio = flags & FLAG_GUEST_MMIO != 0;
+    cfg.codegen.guest_page_tlb = true;
+    cfg.codegen.outline_page_walk = flags & FLAG_INLINE_PAGE_WALK == 0;
     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
     cfg.lift.smc_checks = sc;
     cfg.codegen.smc_checks = sc;
+    cfg.lift.smc_deopt = flags & (1 << 10) != 0;
+    cfg.codegen.smc_deopt = cfg.lift.smc_deopt;
     let mode = if flags & FLAG_X64 != 0 {
         wwt::ir::Mode::X64
     } else {
@@ -144,9 +153,29 @@ pub unsafe extern "C" fn wwt_translate_pe(
         flags,
     );
     cfg.codegen.guest_limit = guest_limit(flags);
+    const FLAG_PAGE_LOCAL_PE: u32 = 128;
+    const FLAG_LINKED_PE: u32 = 1 << 9;
+    if flags & FLAG_PAGE_LOCAL_PE != 0 {
+        cfg.page_local_pe = true;
+        cfg.inline = false;
+    } else if flags & FLAG_LINKED_PE != 0 {
+        if !cfg.codegen.smc_deopt || !cfg.codegen.smc_checks || cfg.codegen.mem64 {
+            return result(vec![]);
+        }
+        cfg.linked_pe_smc = true;
+    }
+    if cfg.page_local_pe || cfg.linked_pe_smc {
+        cfg.builtins = false;
+        cfg.native_heap = false;
+        cfg.native_strings = false;
+        cfg.c_abi = Some(false);
+    }
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };
+    if cfg.linked_pe_smc && pe.mode != wwt::ir::Mode::X86 {
+        return result(vec![]);
+    }
     match wwt::translate_pe(&pe, &cfg, &profile) {
         Ok(t) => result(t.wasm),
         Err(_) => result(vec![]),
@@ -167,6 +196,9 @@ pub extern "C" fn wwt_kernel64() -> *mut u8 {
 pub extern "C" fn wwt_kernel_code64() -> *mut u8 {
     result(wwt::kernel::kernel_code64_wasm())
 }
+
+#[no_mangle]
+pub extern "C" fn wwt_pe_aot_policy_version() -> u32 { 2 }
 
 #[no_mangle]
 pub extern "C" fn wwt_abi() -> *mut u8 {

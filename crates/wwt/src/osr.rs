@@ -25,20 +25,19 @@ fn native(offset: u32) -> Mem {
     Mem::native(4, offset)
 }
 
-/// Adds re-entry points to `f`'s loops (which must be reducible). Returns
-/// whether anything changed.
-pub fn add_reentry(f: &mut Function) -> bool {
+/// Adds re-entry points to reducible loops and returns their synthetic latches.
+pub fn add_reentry(f: &mut Function) -> Vec<BlockId> {
     let before = f.clone();
-    let changed = add_reentry_points(f);
+    let latches = add_reentry_points(f);
     // Never trade structured code for re-entry.
-    if changed && !crate::reducible::is_reducible(f) {
+    if !latches.is_empty() && !crate::reducible::is_reducible(f) {
         *f = before;
-        return false;
+        return vec![];
     }
-    changed
+    latches
 }
 
-fn add_reentry_points(f: &mut Function) -> bool {
+fn add_reentry_points(f: &mut Function) -> Vec<BlockId> {
     let order = f.rpo();
     let n = f.blocks.len();
     let mut rpo_num = vec![u32::MAX; n];
@@ -57,7 +56,7 @@ fn add_reentry_points(f: &mut Function) -> bool {
         }
     }
     if headers.is_empty() {
-        return false;
+        return vec![];
     }
     // Only outermost loops: making an inner loop's header reachable from
     // the entry would give its enclosing loop a second entry (irreducible).
@@ -96,7 +95,7 @@ fn add_reentry_points(f: &mut Function) -> bool {
                 .all(|(d, &v)| v < NUM_STATE || !a.live_in[h as usize].contains(d))
     });
     if headers.is_empty() {
-        return false;
+        return vec![];
     }
     // Block 0 must stay the entry: move its code to a new block.
     let old_entry = f.blocks.len() as BlockId;
@@ -191,9 +190,11 @@ fn add_reentry_points(f: &mut Function) -> bool {
     f.blocks[cur as usize].term = Term::Jump(old_entry);
     // Back edges: count, and re-enter when the count runs out.
     let preds = f.predecessors();
+    let mut latches = Vec::with_capacity(headers.len());
     for (k, &h) in headers.iter().enumerate() {
         let addr = f.blocks[h as usize].addr;
         let latch = f.new_block(addr);
+        latches.push(latch);
         let exit = f.new_block(addr);
         let (one, dec, z, kc) = (
             f.new_vreg(Ty::I32),
@@ -260,5 +261,5 @@ fn add_reentry_points(f: &mut Function) -> bool {
             }
         }
     }
-    true
+    latches
 }

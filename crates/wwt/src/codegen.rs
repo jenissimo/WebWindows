@@ -21,6 +21,9 @@ use wasm_encoder::{
 };
 
 use crate::abi::{self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layout, store_map};
+
+#[path = "page_walk.rs"]
+mod page_walk;
 use crate::discover::CodeSource;
 use crate::flags::{self, E};
 use crate::ir::*;
@@ -36,6 +39,15 @@ pub struct CodegenConfig {
     /// instruction, with the registers as last written back.
     pub mem_traps: bool,
     pub smc_checks: bool,
+    pub smc_deopt: bool,
+    /// Route external 32-bit data mappings through the host MMIO bus.
+    pub guest_mmio: bool,
+    /// Use a bounded linear guest address space without per-page permissions.
+    pub guest_flat: bool,
+    /// Cache checked identity pages when the host supplies a native TLB.
+    pub guest_page_tlb: bool,
+    /// Keep the identity cache probe inline and share one slow page walker per module.
+    pub outline_page_walk: bool,
     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
     /// memory are zero-extended; with a 32-bit memory, x86-64 addresses are
     /// checked against the guest limit and wrapped.
@@ -62,6 +74,11 @@ impl Default for CodegenConfig {
             mem_checks: true,
             mem_traps: false,
             smc_checks: true,
+            smc_deopt: false,
+            guest_mmio: false,
+            guest_flat: false,
+            guest_page_tlb: false,
+            outline_page_walk: false,
             mem64: false,
             guest_limit: None,
             osr: true,
@@ -92,6 +109,7 @@ const F_SIN: u32 = 2;
 const F_COS: u32 = 3;
 const F_PREEMPT: u32 = 4;
 const F_FIRST_NATIVE: u32 = 5;
+const F_MMIO: u32 = F_FIRST_NATIVE;
 
 // Imported global indices.
 const G_TABLE_BASE: u32 = 0;
@@ -102,6 +120,8 @@ const G_ZERO_L2: u32 = 4;
 const G_TICK: u32 = 5;
 /// 64-bit code only.
 const G_CODE_PAGES: u32 = 6;
+/// i386 modules with a scalar native port call.
+const G_HLE_OUT32_CONFIG: u32 = 6;
 
 /// Translated calls nested in WebAssembly calls before one returns to the
 /// dispatch loop instead (`call_depth_enter`). Browsers give a worker
@@ -153,6 +173,8 @@ pub struct ModuleGen<'a> {
     /// The x86 code, to describe trapping accesses' memory operands in
     /// `wwt.traps`.
     code: Option<&'a dyn CodeSource>,
+    smc_pages: Option<Vec<u32>>,
+    has_hle_out32: bool,
 }
 
 impl<'a> ModuleGen<'a> {
@@ -189,6 +211,9 @@ impl<'a> ModuleGen<'a> {
             }
         }
         let code64 = cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64);
+        let has_hle_out32 = !cfg.mem64 && funcs.iter().any(|f| {
+            f.blocks.iter().any(|b| matches!(b.term, Term::Fault { code: fault::PORT_OUT32, .. }))
+        });
         ModuleGen {
             cfg,
             func_index,
@@ -198,6 +223,8 @@ impl<'a> ModuleGen<'a> {
             natives,
             names: HashMap::new(),
             code: None,
+            smc_pages: None,
+            has_hle_out32,
         }
     }
 
@@ -229,19 +256,39 @@ impl<'a> ModuleGen<'a> {
     }
 
     fn num_func_imports(&self) -> u32 {
-        F_FIRST_NATIVE + self.natives.len() as u32
+        self.first_native() + self.natives.len() as u32
+    }
+
+    fn has_mmio(&self) -> bool {
+        self.cfg.guest_mmio && self.cfg.mem_checks && !self.cfg.mem64 && !self.code64
+    }
+
+    fn hle_out32_index(&self) -> u32 {
+        F_FIRST_NATIVE + u32::from(self.has_mmio())
+    }
+
+    fn first_native(&self) -> u32 {
+        self.hle_out32_index() + u32::from(self.has_hle_out32)
     }
 
     fn native_func_index(&self, name: &str) -> u32 {
-        F_FIRST_NATIVE + self.natives.iter().position(|n| n.0 == name).unwrap() as u32
+        self.first_native() + self.natives.iter().position(|n| n.0 == name).unwrap() as u32
     }
 
     fn helper_func_index(&self, h: Helper) -> u32 {
         self.num_func_imports() + self.helpers.iter().position(|x| *x == h).unwrap() as u32
     }
 
+    fn outlines_page_walk(&self) -> bool {
+        self.cfg.outline_page_walk && !self.cfg.guest_flat && !self.cfg.mem64 && !self.code64
+    }
+
+    fn page_walk_index(&self) -> u32 {
+        self.num_func_imports() + self.helpers.len() as u32
+    }
+
     fn translated_func_index(&self, i: u32) -> u32 {
-        self.num_func_imports() + self.helpers.len() as u32 + i
+        self.page_walk_index() + u32::from(self.outlines_page_walk()) + i
     }
 
     pub fn direct_target(&self, addr: u64) -> Option<u32> {
@@ -269,6 +316,11 @@ impl<'a> ModuleGen<'a> {
     }
 
     /// Generates the module bytes.
+    pub fn with_smc_pages(mut self, pages: Vec<u32>) -> Self {
+        self.smc_pages = Some(pages);
+        self
+    }
+
     pub fn build(mut self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
         let mut module = Module::new();
         let at = self.addr_type();
@@ -357,7 +409,15 @@ impl<'a> ModuleGen<'a> {
             imports::PREEMPT,
             EntityType::Function(T_PREEMPT),
         );
-        // Native implementations follow (F_FIRST_NATIVE on).
+        if self.has_mmio() {
+            // With 32-bit memory, the fault signature is four i32 args and an i32 result.
+            imp.import(imports::MODULE, imports::MMIO, EntityType::Function(T_FAULT));
+        }
+        if self.has_hle_out32 {
+            // The i386 preempt import already has signature (i32, i32) -> i32.
+            imp.import(imports::MODULE, imports::HLE_OUT32, EntityType::Function(T_PREEMPT));
+        }
+        // Native implementations follow the optional MMIO and port imports.
         for (&(n, _), &t) in self.natives.iter().zip(&native_type_idx) {
             imp.import(imports::MODULE, n, EntityType::Function(t));
         }
@@ -394,6 +454,9 @@ impl<'a> ModuleGen<'a> {
         if self.code64 {
             globals.push(imports::CODE_PAGES);
         }
+        if self.has_hle_out32 {
+            globals.push(imports::HLE_OUT32_CONFIG);
+        }
         for name in globals {
             imp.import(
                 imports::MODULE,
@@ -415,6 +478,10 @@ impl<'a> ModuleGen<'a> {
         let mut fsec = FunctionSection::new();
         for &t in &helper_type_idx {
             fsec.function(t);
+        }
+        if self.outlines_page_walk() {
+            // Same four i32 parameters and i32 result as the i386 fault import.
+            fsec.function(T_FAULT);
         }
         for _ in funcs {
             fsec.function(T_FN);
@@ -453,6 +520,9 @@ impl<'a> ModuleGen<'a> {
                 _ => eflags,
             };
             code.function(&gen_helper(h, eflags));
+        }
+        if self.outlines_page_walk() {
+            code.function(&page_walk::generate());
         }
         let mut residue = Vec::with_capacity(funcs.len());
         // Trapping accesses, at first by their offset in the code section's
@@ -515,6 +585,12 @@ impl<'a> ModuleGen<'a> {
             name: Cow::Borrowed(abi::META_SECTION),
             data: Cow::Borrowed(meta_json.as_bytes()),
         });
+        if let Some(pages) = self.smc_pages.take() {
+            module.section(&CustomSection {
+                name: Cow::Borrowed("wwt.smc_pages"),
+                data: Cow::Owned(pages.iter().flat_map(|page| page.to_le_bytes()).collect()),
+            });
+        }
         // Per function, in table order (see `Residue`).
         module.section(&CustomSection {
             name: Cow::Borrowed(abi::RESIDUE_SECTION),
@@ -555,6 +631,7 @@ impl<'a> ModuleGen<'a> {
     /// The function, the emulation left in it and its trapping accesses.
     fn gen_function_full(&self, f: &Function) -> (wasm_encoder::Function, Residue, Vec<TrapSite>) {
         let fixed;
+        let mut osr_latches = Vec::new();
         // Blocks from here on are made by the passes below, not lifted.
         let lifted = f.blocks.len();
         // Where the optimizer kept the state a preemption check writes back.
@@ -569,7 +646,7 @@ impl<'a> ModuleGen<'a> {
             }
             reducible::make_reducible(&mut c);
             if self.cfg.osr {
-                crate::osr::add_reentry(&mut c);
+                osr_latches = crate::osr::add_reentry(&mut c);
             }
             fixed = c;
             &fixed
@@ -578,6 +655,7 @@ impl<'a> ModuleGen<'a> {
         let mut g = FnGen::new(self, f, &a);
         g.lifted = lifted;
         g.preempt = preempt;
+        g.osr_latches = osr_latches;
         g.irreducible = irreducible;
         g.run();
         let r = g.residue;
@@ -705,7 +783,12 @@ struct FnGen<'g, 'a> {
     pending: Vec<(V, Inst, StateMask)>,
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
+    smc_pending: u32,
     tmp_i32b: u32,
+    mmio_access: u32,
+    mmio_address: u32,
+    tlb_slot: u32,
+    tlb_write_start: u32,
     tmp_i64: u32,
     tmp_i64b: u32,
     /// Scratch address in the memory's address type.
@@ -717,6 +800,7 @@ struct FnGen<'g, 'a> {
     /// `opt::preempt_points` of the lifted function, and whether it was
     /// irreducible: where its back edges' state survived the optimizer.
     preempt: Vec<bool>,
+    osr_latches: Vec<BlockId>,
     irreducible: bool,
     emitted: Vec<bool>,
     /// Addresses whose guest-limit check passed, as (vreg, lo, hi): some
@@ -774,13 +858,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
             use_count: vec![],
             pending: vec![],
             tmp_map: 0,
+            smc_pending: UNASSIGNED,
             tmp_i32b: 0,
+            mmio_access: UNASSIGNED,
+            mmio_address: UNASSIGNED,
+            tlb_slot: UNASSIGNED,
+            tlb_write_start: UNASSIGNED,
             tmp_i64: 0,
             tmp_i64b: 0,
             tmp_ma: 0,
             label_local: 0,
             lifted: n,
             preempt: vec![],
+            osr_latches: vec![],
             irreducible: false,
             emitted: vec![false; n],
             facts_local: vec![],
@@ -801,7 +891,18 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         g.fault_eip = g.new_local(m.code_type());
         g.tmp_map = g.new_local(ValType::I32);
+        if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
+            g.smc_pending = g.new_local(ValType::I32);
+        }
         g.tmp_i32b = g.new_local(ValType::I32);
+        if m.has_mmio() && f.mode == Mode::X86 {
+            g.mmio_access = g.new_local(ValType::I32);
+            g.mmio_address = g.new_local(ValType::I32);
+        }
+        if m.cfg.guest_page_tlb && !m.cfg.mem64 && f.mode == Mode::X86 {
+            g.tlb_slot = g.new_local(ValType::I32);
+            g.tlb_write_start = g.new_local(ValType::I32);
+        }
         g.tmp_i64 = g.new_local(ValType::I64);
         // Scratch for 64-bit addresses, only in code that has them (keeps
         // 32-bit output unchanged).
@@ -1104,10 +1205,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalGet(0));
         self.emit(W::LocalGet(self.fault_eip));
         self.store_eip();
+        let port_dispatch = code == fault::PORT_OUT32 && self.m.has_hle_out32;
+        // Execute the registered portable Wasm leaf directly. When it accepts
+        // the OUT, tail-dispatch the guest's continuation in this WASM stack.
+        // A rejected leaf has left native CPU state unchanged and the usual
+        // fault path can still hand the instruction to BottleShip's dispatcher.
+        if port_dispatch {
+            self.emit(W::GlobalGet(G_HLE_OUT32_CONFIG));
+            self.emit(W::LocalGet(0));
+            self.emit(W::Call(self.m.hle_out32_index()));
+            self.emit(W::LocalTee(self.tmp_i32));
+            self.emit(W::I32Const(1));
+            self.emit(W::I32Eq);
+            self.emit(W::If(BlockType::Empty));
+            self.emit(W::LocalGet(self.fault_eip));
+            self.emit(W::I32Const(1));
+            self.emit(W::I32Add);
+            let next = self.tmp_code();
+            self.emit(W::LocalSet(next));
+            self.call_lookup(next, true);
+            self.emit(W::End);
+        }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(code as i32));
         self.emit(W::LocalGet(self.fault_eip));
-        self.emit(W::LocalGet(self.fault_info()));
+        self.emit(W::LocalGet(if port_dispatch { self.tmp_i32 } else { self.fault_info() }));
         self.emit(W::Call(F_FAULT));
         self.emit(W::Return);
     }
@@ -1340,6 +1462,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
         }
         self.compute_max_of(&order);
+        // A cycle can cross translated function boundaries without traversing
+        // an internal back edge (e.g. dispatcher exits or indirect tail jumps).
+        // Incoming state is already in the CPU record at this point.
+        self.preempt_at(f.entry, 0);
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
@@ -1481,17 +1607,27 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// if so, the loop's frames return the yield address and the thread
     /// resumes at the loop header later. Two loads and a compare otherwise.
     fn preempt_check(&mut self, src: BlockId, tgt: BlockId) {
-        let Some(resume) = self.resume_addr(src, tgt) else {
-            return;
-        };
-        self.emit(W::GlobalGet(G_TICK));
-        self.emit(W::I32Load(memarg(0, 2)));
+        if let Some(resume) = self.resume_addr(src, tgt) {
+            self.preempt_at(resume, self.a.dirty_end[src as usize]);
+        }
+    }
+
+    fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
+        if dirty & opt::state_bit(RETIRED) != 0 {
+            self.get(RETIRED);
+        } else {
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::RETIRED_INSNS, 2)));
+        }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
-        self.emit(W::I32GeU);
+        // Signed distance permits instruction counter wrap during a short timeslice.
+        self.emit(W::I32Sub);
+        self.emit(W::I32Const(0));
+        self.emit(W::I32GeS);
         self.emit(W::If(BlockType::Empty));
         self.ctx.push(Ctx::If);
-        self.sync(self.a.dirty_end[src as usize]);
+        self.sync(dirty);
         self.emit(W::LocalGet(0));
         self.code_const(resume);
         self.emit(W::Call(F_PREEMPT));
@@ -1577,6 +1713,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn terminator(&mut self, x: BlockId) {
         let blk = &self.f.blocks[x as usize];
         let dirty = self.a.dirty_end[x as usize] & opt::term_sync(self.f, x);
+        if self.osr_latches.contains(&x) {
+            // Resume at the actual x86 loop header even if the next edge
+            // would re-enter this WASM function through the OSR selector.
+            self.preempt_at(blk.addr, self.a.dirty_end[x as usize]);
+        }
         match blk.term.clone() {
             Term::Jump(t) => self.do_branch(x, t),
             Term::Branch { t, f, .. } if t == f => self.do_branch(x, t),
@@ -2027,6 +2168,394 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
+    fn tlb_tag(&mut self, address: u32) {
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32Const(!0xfff));
+        self.emit(W::I32And);
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Or);
+    }
+
+    /// Skip the slow walk when this access has a matching identity tag.
+    fn tlb_probe(&mut self, address: u32, write: bool, skip: u32) {
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_TLB, 2)));
+        self.emit(W::LocalTee(self.tlb_slot));
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(self.tlb_slot));
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32Const(9));
+        self.emit(W::I32ShrU);
+        self.emit(W::I32Const((abi::page_tlb::BYTES - 8) as i32));
+        self.emit(W::I32And);
+        self.emit(W::I32Add);
+        self.emit(W::LocalTee(self.tlb_slot));
+        self.emit(W::I32Load(memarg(if write { 4 } else { 0 }, 2)));
+        self.tlb_tag(address);
+        self.emit(W::I32Eq);
+        self.emit(W::BrIf(skip));
+        self.emit(W::End);
+    }
+
+    /// A guest can modify its directory or tables directly. Drop cached entries
+    /// before publishing a store to the contiguous page-table reservation.
+    fn tlb_before_write(&mut self, last: u32) {
+        self.emit(W::LocalGet(last));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+        self.emit(W::I32GeU);
+        self.emit(W::LocalGet(self.tlb_write_start));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+        self.emit(W::I32Const(abi::page_tlb::TABLE_BYTES as i32));
+        self.emit(W::I32Add);
+        self.emit(W::I32LtU);
+        self.emit(W::I32And);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_TLB, 2)));
+        self.emit(W::LocalTee(self.tlb_slot));
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(self.tlb_slot));
+        self.emit(W::I32Const(0));
+        self.emit(W::I32Const(abi::page_tlb::BYTES as i32));
+        self.emit(W::MemoryFill(0));
+        self.emit(W::End);
+        self.emit(W::End);
+    }
+
+    fn dense_page_probe(&mut self, address: u32, last: u32, size: u8, write: bool) {
+        if self.tlb_slot == UNASSIGNED {
+            return;
+        }
+        // A managed directory supplies this pointer. Unmanaged and unpaged
+        // execution pass zero and take the normal directory check below.
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_TLB, 2)));
+        self.emit(W::LocalTee(self.tlb_slot));
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(self.tlb_slot));
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32Const(12));
+        self.emit(W::I32ShrU);
+        self.emit(W::I32Add);
+        self.emit(W::I32Load8U(memarg(0, 0)));
+        self.emit(W::I32Const(if write { abi::page_tlb::WRITE } else { abi::page_tlb::READ }));
+        self.emit(W::I32And);
+        if size > 1 {
+            if write {
+                self.emit(W::I32Const(1));
+                self.emit(W::I32ShrU);
+            }
+            self.emit(W::LocalGet(address));
+            self.emit(W::LocalGet(last));
+            self.emit(W::I32Xor);
+            self.emit(W::I32Const(0x1000));
+            self.emit(W::I32LtU);
+            self.emit(W::I32And);
+        }
+        self.emit(W::BrIf(1));
+        self.emit(W::End);
+    }
+
+    fn walk_pages_outlined(
+        &mut self, address: u32, last: u32, write: bool,
+        mmio: bool, dirty: StateMask, code: u32, eip: u64,
+    ) {
+        let permission = if write { 3 } else { 1 };
+        let mode = permission | if mmio { page_walk::ALLOW_MMIO } else { 0 }
+            | if self.tlb_slot != UNASSIGNED { page_walk::USE_TLB } else { 0 };
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(address));
+        self.emit(W::LocalGet(last));
+        self.emit(W::I32Const(mode));
+        self.emit(W::Call(self.m.page_walk_index()));
+        self.emit(W::LocalTee(self.tmp_map));
+        self.emit(W::I32Const(0));
+        self.emit(W::I32LtS);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::FAULT_ADDR, 2)));
+        self.emit(W::LocalSet(self.tmp_i32b));
+        self.raise(dirty & FAULT_SYNC, code, eip);
+        self.emit(W::End);
+        if mmio {
+            self.emit(W::LocalGet(self.tmp_map));
+            self.emit(W::LocalSet(self.mmio_access));
+        }
+    }
+
+    /// Validate a guest address range against both levels of the 32-bit page
+    /// tables. The fault address advances to the first failing byte. External
+    /// mappings are eligible only for data operations serviced by MMIO.
+
+    fn check_paged_range(
+        &mut self,
+        addr: Option<V>,
+        offset: u32,
+        size: u8,
+        len: Option<V>,
+        code: u32,
+        mmio: bool,
+        dirty: StateMask,
+        eip: u64,
+    ) {
+        if self.m.cfg.guest_flat || self.mem64() || addr.is_some_and(|v| self.f.ty(v) != Ty::I32) {
+            return;
+        }
+
+        let address = self.tmp_i32b;
+        let last = self.tmp_i32;
+        let entry = self.tmp_map;
+        let write = code == fault::ACCESS_VIOLATION_WRITE;
+        let permission = if write { 3 } else { 1 };
+        let use_tlb = self.tlb_slot != UNASSIGNED;
+        let frame_mask = !0xfff;
+
+        if mmio {
+            self.emit(W::I32Const(0));
+            self.emit(W::LocalSet(self.mmio_access));
+        }
+        let outlined = self.m.outlines_page_walk();
+        if !outlined {
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+            self.emit(W::If(BlockType::Empty));
+        }
+
+        if let Some(addr) = addr {
+            self.get(addr);
+            if offset != 0 {
+                self.emit(W::I32Const(offset as i32));
+                self.emit(W::I32Add);
+            }
+        } else {
+            self.emit(W::I32Const(eip as i32));
+        }
+        if mmio {
+            self.emit(W::LocalTee(self.mmio_address));
+        }
+        if !outlined && use_tlb && write {
+            self.emit(W::LocalTee(self.tlb_write_start));
+        }
+        self.emit(W::LocalSet(address));
+
+        if let Some(len) = len {
+            self.get(len);
+            self.emit(W::If(BlockType::Empty));
+        }
+
+        self.emit(W::LocalGet(address));
+        if let Some(len) = len {
+            self.get(len);
+            self.emit(W::I32Const(1));
+            self.emit(W::I32Sub);
+            self.emit(W::I32Add);
+        } else if size != 1 {
+            self.emit(W::I32Const(size as i32 - 1));
+            self.emit(W::I32Add);
+        }
+        if outlined {
+            self.emit(W::LocalSet(last));
+            self.emit(W::Block(BlockType::Empty));
+            if len.is_none() {
+                self.dense_page_probe(address, last, size, write);
+            }
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+            self.emit(W::If(BlockType::Empty));
+            self.walk_pages_outlined(address, last, write, mmio, dirty, code, eip);
+            self.emit(W::End);
+            if len.is_some() {
+                self.emit(W::End);
+            }
+            self.emit(W::End);
+            return;
+        }
+
+        self.emit(W::LocalTee(last));
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32LtU);
+        self.emit(W::If(BlockType::Empty));
+        self.raise(dirty & FAULT_SYNC, code, eip);
+        self.emit(W::End);
+
+        self.emit(W::Loop(BlockType::Empty));
+        if use_tlb {
+            self.emit(W::Block(BlockType::Empty));
+            self.tlb_probe(address, write, 1);
+        }
+
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_RAM_SIZE, 2)));
+        self.emit(W::I32GeU);
+        self.emit(W::If(BlockType::Empty));
+        self.raise(dirty & FAULT_SYNC, code, eip);
+        self.emit(W::End);
+
+        self.emit(W::LocalGet(address));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_RAM_SIZE, 2)));
+        self.emit(W::I32GeU);
+        if NULL_LIMIT != 0 {
+            self.emit(W::LocalGet(address));
+            self.emit(W::I32Const(NULL_LIMIT as i32));
+            self.emit(W::I32LtU);
+            self.emit(W::I32Or);
+        }
+        self.emit(W::If(BlockType::Empty));
+        self.raise(dirty & FAULT_SYNC, code, eip);
+        self.emit(W::End);
+
+        // PDE = page_directory[(address >> 22)]. The runtime supplies a
+        // page-aligned directory. PS entries require another MMU mode.
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32Const(22));
+        self.emit(W::I32ShrU);
+        self.emit(W::I32Const(2));
+        self.emit(W::I32Shl);
+        self.emit(W::I32Add);
+        self.emit(W::I32Load(memarg(0, 2)));
+        self.emit(W::LocalTee(entry));
+        self.emit(W::I32Const(permission | 0x80));
+        self.emit(W::I32And);
+        self.emit(W::I32Const(permission));
+        self.emit(W::I32Ne);
+        self.emit(W::LocalGet(entry));
+        self.emit(W::I32Const(frame_mask));
+        self.emit(W::I32And);
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_RAM_SIZE, 2)));
+        self.emit(W::I32GeU);
+        self.emit(W::I32Or);
+        self.emit(W::If(BlockType::Empty));
+        self.raise(dirty & FAULT_SYNC, code, eip);
+        self.emit(W::End);
+
+        if use_tlb {
+            // Cache only PDEs that still point into the managed contiguous tables.
+            self.emit(W::LocalGet(entry));
+            self.emit(W::I32Const(frame_mask));
+            self.emit(W::I32And);
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
+            self.emit(W::LocalGet(address));
+            self.emit(W::I32Const(22));
+            self.emit(W::I32ShrU);
+            self.emit(W::I32Const(12));
+            self.emit(W::I32Shl);
+            self.emit(W::I32Add);
+            self.emit(W::I32Const(0x1000));
+            self.emit(W::I32Add);
+            self.emit(W::I32Ne);
+            self.emit(W::If(BlockType::Empty));
+            self.emit(W::I32Const(0));
+            self.emit(W::LocalSet(self.tlb_slot));
+            self.emit(W::End);
+        }
+
+        // PTE = page_table[(address >> 12) & 1023]. Check permissions before
+        // selecting identity RAM or a host-owned external data mapping.
+        self.emit(W::LocalGet(entry));
+        self.emit(W::I32Const(frame_mask));
+        self.emit(W::I32And);
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32Const(10));
+        self.emit(W::I32ShrU);
+        self.emit(W::I32Const(0xffc));
+        self.emit(W::I32And);
+        self.emit(W::I32Add);
+        self.emit(W::I32Load(memarg(0, 2)));
+        if mmio {
+            self.emit(W::LocalTee(entry));
+            self.emit(W::I32Const(permission));
+            self.emit(W::I32And);
+            self.emit(W::I32Const(permission));
+            self.emit(W::I32Ne);
+            self.emit(W::If(BlockType::Empty));
+            self.raise(dirty & FAULT_SYNC, code, eip);
+            self.emit(W::End);
+            self.emit(W::LocalGet(entry));
+        }
+        self.emit(W::I32Const(if mmio { frame_mask } else { frame_mask | permission }));
+        self.emit(W::I32And);
+        self.emit(W::LocalGet(address));
+        self.emit(W::I32Const(frame_mask));
+        self.emit(W::I32And);
+        if !mmio {
+            self.emit(W::I32Const(permission));
+            self.emit(W::I32Or);
+        }
+        self.emit(W::I32Ne);
+        self.emit(W::If(BlockType::Empty));
+        if mmio {
+            // Non-identity mappings inside RAM are outside the supported layout.
+            // External data pages require an MMIO bus; the host validates every
+            // byte belongs to a registered aperture before the actual access.
+            self.emit(W::LocalGet(entry));
+            self.emit(W::I32Const(frame_mask));
+            self.emit(W::I32And);
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PAGE_RAM_SIZE, 2)));
+            self.emit(W::I32LtU);
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PAGE_HAS_MMIO, 2)));
+            self.emit(W::I32Eqz);
+            self.emit(W::I32Or);
+            self.emit(W::If(BlockType::Empty));
+            self.raise(dirty & FAULT_SYNC, code, eip);
+            self.emit(W::End);
+            self.emit(W::I32Const(1));
+            self.emit(W::LocalSet(self.mmio_access));
+        } else {
+            self.raise(dirty & FAULT_SYNC, code, eip);
+        }
+        if use_tlb {
+            self.emit(W::Else);
+            self.emit(W::LocalGet(self.tlb_slot));
+            self.emit(W::If(BlockType::Empty));
+            // A successful write walk also establishes readability.
+            self.emit(W::LocalGet(self.tlb_slot));
+            self.tlb_tag(address);
+            self.emit(W::I32Store(memarg(0, 2)));
+            if write {
+                self.emit(W::LocalGet(self.tlb_slot));
+                self.tlb_tag(address);
+                self.emit(W::I32Store(memarg(4, 2)));
+            }
+            self.emit(W::End);
+        }
+        self.emit(W::End);
+        if use_tlb {
+            self.emit(W::End);
+        }
+
+        if size != 1 || len.is_some() {
+            self.emit(W::LocalGet(address));
+            self.emit(W::I32Const(frame_mask));
+            self.emit(W::I32And);
+            self.emit(W::I32Const(0x1000));
+            self.emit(W::I32Add);
+            self.emit(W::LocalTee(address));
+            self.emit(W::LocalGet(last));
+            self.emit(W::I32LeU);
+            self.emit(W::BrIf(0));
+        }
+        self.emit(W::End);
+        if use_tlb && write {
+            self.tlb_before_write(last);
+        }
+
+        if len.is_some() {
+            self.emit(W::End);
+        }
+        self.emit(W::End);
+    }
+
     /// Emits an address check for the access at vreg `v` + `off`.
     fn check_addr(&mut self, v: V, off: u32, write: bool, dirty: StateMask, eip: u64) {
         self.residue.checks += 1;
@@ -2090,6 +2619,64 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// `ma` is a local holding the address in the memory's address type;
     /// with 64-bit memory it must have passed the address check (the store
     /// map covers the guest region).
+    fn smc_store_end(&mut self, ma: u32, off: u32, size: u8) {
+        if self.smc_pending == UNASSIGNED || size <= 1 {
+            return;
+        }
+        self.emit(W::LocalGet(ma));
+        // A wrapped end must fail the normal guest-range check before this.
+        if off != 0 {
+            self.emit(W::I32Const(off as i32));
+            self.emit(W::I32Add);
+        }
+        self.emit(W::I32Const(0xfff));
+        self.emit(W::I32And);
+        self.emit(W::I32Const(0x1000 - size as i32));
+        self.emit(W::I32GtU);
+        self.emit(W::If(BlockType::Empty));
+        self.check_code_write(ma, off + size as u32 - 1);
+        self.emit(W::End);
+    }
+
+    fn smc_atomic_write(&mut self, addr: V, mem: &Mem, dirty: StateMask, eip: u64) {
+        if self.smc_pending == UNASSIGNED || mem.space == Space::Native {
+            return;
+        }
+        self.check_addr(addr, mem.offset, true, dirty, eip);
+        self.check_store_map(addr, mem.offset, mem.size, dirty, eip);
+    }
+
+    /// Accumulate a pending code write without introducing a call at every store.
+    fn smc_note_page(&mut self, page: u32) {
+        self.emit(W::I32Const(1));
+        self.emit(W::LocalSet(self.smc_pending));
+        let end = self.tmp_map;
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::SMC_END_PAGE, 2)));
+        self.emit(W::LocalTee(end));
+        self.emit(W::I32Eqz);
+        self.emit(W::LocalGet(page));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::SMC_FIRST_PAGE, 2)));
+        self.emit(W::I32LtU);
+        self.emit(W::I32Or);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(page));
+        self.emit(W::I32Store(memarg(cpu::SMC_FIRST_PAGE, 2)));
+        self.emit(W::End);
+        self.emit(W::LocalGet(page));
+        self.emit(W::LocalGet(end));
+        self.emit(W::I32GeU);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(page));
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Add);
+        self.emit(W::I32Store(memarg(cpu::SMC_END_PAGE, 2)));
+        self.emit(W::End);
+    }
+
     fn check_code_write(&mut self, ma: u32, off: u32) {
         if self.mem64() {
             // page = (ma + off) >> 12; L1 entries are 8 bytes. A page with
@@ -2162,10 +2749,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Const(!(store_map::CODE as i32)));
         self.emit(W::I32And);
         self.emit(W::I32Store8(memarg(o, 0)));
+        if self.smc_pending != UNASSIGNED {
+            self.smc_note_page(a);
+        }
         self.emit(W::End);
     }
 
-    /// The checks before a plain store: one store-map lookup on the fast
+    /// Checks before a plain store: one store-map lookup on the fast
     /// path; pages that need more (code, the null region, the guest limit)
     /// get the precise address check and the code-write notification.
     /// The host hears about a code write before the store happens, which is
@@ -2177,7 +2767,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// 64-bit addresses (x86-64 code, or a 64-bit memory) have no fast
     /// path: the map covers only the guest region, so the address is
     /// checked first, then the map's CODE bit.
-    fn check_store(&mut self, v: V, off: u32, covered: bool, dirty: StateMask, eip: u64) {
+    fn check_store(&mut self, v: V, off: u32, size: u8, covered: bool, dirty: StateMask, eip: u64) {
         let (mem, smc) = (self.m.cfg.mem_checks, self.m.cfg.smc_checks);
         let plain = mem && !covered;
         if !smc {
@@ -2194,9 +2784,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.check_code_write(la, off);
             return;
         }
+        if self.smc_pending != UNASSIGNED {
+            // This embedder may execute writable pages. The map is always authoritative.
+            self.check_store_map(v, off, size, dirty, eip);
+            return;
+        }
         self.code_writable();
         self.emit(W::If(BlockType::Empty));
-        self.check_store_map(v, off, dirty, eip);
+        self.check_store_map(v, off, size, dirty, eip);
         if plain {
             self.emit(W::Else);
             self.check_addr(v, off, true, dirty, eip);
@@ -2212,7 +2807,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// The store-map path of a 32-bit store: one lookup; pages that need
     /// more get the precise address check and the code-write notification.
-    fn check_store_map(&mut self, v: V, off: u32, dirty: StateMask, eip: u64) {
+    fn check_store_map(&mut self, v: V, off: u32, size: u8, dirty: StateMask, eip: u64) {
         self.residue.store_maps += 1;
         let mem = self.m.cfg.mem_checks;
         let addr = self.local_of[v as usize];
@@ -2231,6 +2826,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.residue.checks -= 1;
         }
         self.check_code_write(addr, off);
+        self.smc_store_end(addr, off, size);
         self.emit(W::End);
     }
 
@@ -2272,6 +2868,41 @@ impl<'g, 'a> FnGen<'g, 'a> {
         mem.space == Space::Guest && self.m.cfg.mem_checks
     }
 
+    fn mmio_candidate(&self, addr: V, mem: &Mem) -> bool {
+        self.mmio_access != UNASSIGNED && self.needs_check(mem) && !mem.atomic && self.f.ty(addr) == Ty::I32
+    }
+
+    /// Calls the host after page validation, using native CPU scratch to transfer
+    /// values of any width without converting floats or SIMD lanes.
+    fn mmio_transfer(&mut self, size: u8, write: bool, dirty: StateMask, eip: u64) {
+        self.sync(dirty & opt::state_bit(RETIRED));
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(self.mmio_address));
+        self.emit(W::I32Const(size as i32));
+        self.emit(W::I32Const(i32::from(write)));
+        self.emit(W::Call(F_MMIO));
+        self.emit(W::LocalTee(self.tmp_i32b));
+        self.emit(W::I32Const(-1));
+        self.emit(W::I32Ne);
+        self.emit(W::If(BlockType::Empty));
+        self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+        self.emit(W::End);
+    }
+
+    fn effective_addr32(&mut self, addr: V, offset: u32) {
+        self.get(addr);
+        if offset != 0 {
+            self.emit(W::I32Const(offset as i32));
+            self.emit(W::I32Add);
+        }
+    }
+
+    fn mmio_scratch_address(&mut self) {
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Const(cpu::MMIO_DATA as i32));
+        self.emit(W::I32Add);
+    }
+
     fn inst(&mut self, inst: &Inst, dirty: StateMask) {
         self.inst_value(inst, dirty, false);
     }
@@ -2279,7 +2910,38 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// Emits `inst`; with `keep`, its value stays on the stack instead of
     /// going to its local (a stackified value, emitted at its use).
     fn inst_value(&mut self, inst: &Inst, dirty: StateMask, keep: bool) {
+        // The embedder handles engine traps outside the fault blocks.
+        if self.m.cfg.mem_traps && inst.op.may_fault() {
+            self.sync(dirty & opt::state_bit(RETIRED));
+        }
         let ty = inst.dst.map(|d| self.f.ty(d));
+        if self.m.cfg.guest_flat {
+            if let Op::Load { addr, mem } | Op::Store { addr, mem, .. } = &inst.op {
+                if matches!(mem.space, Space::Trusted | Space::GuardedTrusted) && !self.check_covered(*addr, mem.offset) {
+                    self.check_addr(*addr, mem.offset, matches!(inst.op, Op::Store { .. }), dirty, inst.eip);
+                    self.checked(*addr, mem.offset);
+                }
+            }
+        }
+        match &inst.op {
+            Op::Load { addr, mem } | Op::Store { addr, mem, .. }
+            | Op::AtomicRmw { addr, mem, .. } | Op::AtomicCmpxchg { addr, mem, .. }
+                if self.needs_check(mem) =>
+            {
+                let code = Self::av_code(!matches!(inst.op, Op::Load { .. }));
+                let mmio = self.mmio_candidate(*addr, mem)
+                    && matches!(inst.op, Op::Load { .. } | Op::Store { .. });
+                self.check_paged_range(Some(*addr), mem.offset, mem.size, None, code, mmio, dirty, inst.eip);
+            }
+            Op::MemCopy { dst, src, len } if self.m.cfg.mem_checks => {
+                self.check_paged_range(Some(*src), 0, 0, Some(*len), fault::ACCESS_VIOLATION, false, dirty, inst.eip);
+                self.check_paged_range(Some(*dst), 0, 0, Some(*len), fault::ACCESS_VIOLATION_WRITE, false, dirty, inst.eip);
+            }
+            Op::MemFill { dst, len, .. } if self.m.cfg.mem_checks => {
+                self.check_paged_range(Some(*dst), 0, 0, Some(*len), fault::ACCESS_VIOLATION_WRITE, false, dirty, inst.eip);
+            }
+            _ => {}
+        }
         match &inst.op {
             Op::Const(c) => {
                 let c = *c;
@@ -2306,6 +2968,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get(*f);
                 self.get(*cond);
                 self.emit(W::Select);
+            }
+            Op::Load { addr, mem } if self.mmio_candidate(*addr, mem) => {
+                self.emit(W::LocalGet(self.mmio_access));
+                self.emit(W::If(BlockType::Result(ValType::I32)));
+                self.mmio_transfer(mem.size, false, dirty, inst.eip);
+                self.mmio_scratch_address();
+                self.emit(W::Else);
+                if !self.check_covered(*addr, mem.offset) {
+                    self.check_addr(*addr, mem.offset, false, dirty, inst.eip);
+                    self.checked(*addr, mem.offset);
+                }
+                self.effective_addr32(*addr, mem.offset);
+                self.emit(W::End);
+                self.emit(load_instr(ty.unwrap(), &Mem { offset: 0, ..*mem }, false));
             }
             Op::Load { addr, mem }
                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
@@ -2339,10 +3015,27 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(load_instr(ty, mem, mem.atomic));
                 }
             }
+            Op::Store { addr, val, mem } if self.mmio_candidate(*addr, mem) => {
+                self.emit(W::LocalGet(self.mmio_access));
+                self.emit(W::If(BlockType::Result(ValType::I32)));
+                self.mmio_scratch_address();
+                self.emit(W::Else);
+                let covered = self.check_covered(*addr, mem.offset);
+                self.check_store(*addr, mem.offset, mem.size, covered, dirty, inst.eip);
+                self.checked(*addr, mem.offset);
+                self.effective_addr32(*addr, mem.offset);
+                self.emit(W::End);
+                self.get(*val);
+                self.emit(store_instr(self.f.ty(*val), &Mem { offset: 0, ..*mem }, false));
+                self.emit(W::LocalGet(self.mmio_access));
+                self.emit(W::If(BlockType::Empty));
+                self.mmio_transfer(mem.size, true, dirty, inst.eip);
+                self.emit(W::End);
+            }
             Op::Store { addr, val, mem }
                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
             {
-                self.check_store(*addr, mem.offset, true, dirty, inst.eip);
+                self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
                 let la = self.addr_local(*addr);
                 self.trap_addr(la, mem.offset);
                 self.get(*val);
@@ -2353,12 +3046,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Op::Store { addr, val, mem } => {
                 if mem.space == Space::Guest {
                     let covered = self.check_covered(*addr, mem.offset);
-                    self.check_store(*addr, mem.offset, covered, dirty, inst.eip);
+                    self.check_store(*addr, mem.offset, mem.size, covered, dirty, inst.eip);
                     if self.m.cfg.mem_checks {
                         self.checked(*addr, mem.offset);
                     }
                 }
                 let la = self.addr_local(*addr);
+                if self.smc_pending != UNASSIGNED && matches!(mem.space, Space::Trusted | Space::GuardedTrusted) {
+                    self.check_store(*addr, mem.offset, mem.size, false, dirty, inst.eip);
+                }
                 let vty = self.f.ty(*val);
                 if mem.atomic && mem.size > 1 {
                     self.misaligned(la, mem.offset, mem.size);
@@ -2379,9 +3075,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
             Op::AtomicRmw { op, addr, val, mem } => {
-                if mem.space == Space::Guest && self.m.cfg.mem_checks {
+                if self.smc_pending == UNASSIGNED && mem.space == Space::Guest && self.m.cfg.mem_checks {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
+                self.smc_atomic_write(*addr, mem, dirty, inst.eip);
                 let mut la = self.addr_local(*addr);
                 // The result may take over the address's local (the address
                 // dies here), but the code-write check below still needs the
@@ -2439,7 +3136,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(rmw_instr(*op, mem, wide));
                     self.emit(W::End);
                 }
-                if mem.space == Space::Guest && self.m.cfg.smc_checks {
+                if mem.space == Space::Guest && self.m.cfg.smc_checks && self.smc_pending == UNASSIGNED {
                     if let Some(d) = inst.dst {
                         self.set(d);
                     } else {
@@ -2458,9 +3155,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 new,
                 mem,
             } => {
-                if mem.space == Space::Guest && self.m.cfg.mem_checks {
+                if self.smc_pending == UNASSIGNED && mem.space == Space::Guest && self.m.cfg.mem_checks {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
+                self.smc_atomic_write(*addr, mem, dirty, inst.eip);
                 let la = self.addr_local(*addr);
                 let ty = ty.unwrap_or(Ty::I32);
                 let (tmp, eq) = if ty == Ty::I64 {
@@ -2563,6 +3261,21 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(vec_instr(op));
                 }
             }
+            Op::SmcBarrier(next) => {
+                self.emit(W::LocalGet(self.smc_pending));
+                self.emit(W::If(BlockType::Empty));
+                self.sync(dirty);
+                self.emit(W::LocalGet(0));
+                self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
+                self.get_code(*next);
+                self.emit(W::I32Const(0));
+                self.emit(W::Call(F_FAULT));
+                self.emit(W::Return);
+                self.emit(W::End);
+            }
+            Op::CheckFetch { size } => {
+                self.check_paged_range(None, 0, *size, None, fault::ACCESS_VIOLATION_EXECUTE, false, dirty, inst.eip);
+            }
             Op::FaultIf { cond, code, info } => {
                 self.get(*cond);
                 self.emit(W::If(BlockType::Empty));
@@ -2653,7 +3366,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
                 deferred[j] = true;
                 let (sub, sub_effects) = FnGen::stack_operands(&p.op);
-                cursor = claim(blk, deferred, one_use, &sub, sub_effects, j);
+                cursor = claim(blk, deferred, one_use, &sub, effects && sub_effects, j);
             }
             cursor
         }
@@ -2701,20 +3414,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::End);
             return;
         }
-        // fault if addr < NULL_LIMIT || addr + len > guest_limit || overflow
+        // Widen before adding: a wrapping REP length must never reach native memory.
         self.get(addr);
-        self.emit(W::LocalSet(self.tmp_i32b));
-        self.get(addr);
-        self.emit(W::I32Const(NULL_LIMIT as i32));
-        self.emit(W::I32LtU);
-        self.get(addr);
+        self.emit(W::LocalTee(self.tmp_i32b));
+        self.emit(W::I64ExtendI32U);
         self.get(len);
-        self.emit(W::I32Add);
-        self.emit(W::I32Const(NULL_LIMIT as i32));
-        self.emit(W::I32Sub);
-        self.guest_check_value();
-        self.emit(W::I32GtU);
-        self.emit(W::I32Or);
+        self.emit(W::I64ExtendI32U);
+        self.emit(W::I64Add);
+        self.guest_check_i64();
+        self.emit(W::I64GtU);
         self.emit(W::If(BlockType::Empty));
         self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
         self.emit(W::End);

@@ -62,13 +62,43 @@ pub mod cpu {
     /// Translated calls currently nested in WebAssembly calls on this
     /// thread: past a limit a call unwinds to the dispatch loop instead.
     pub const CALL_DEPTH: u32 = 376;
+    /// Cumulative retired i386 instructions, wrapping as a u32. PREEMPT_AT uses the same units.
+    pub const RETIRED_INSNS: u32 = 380;
     /// Scratch space for the host and kernel.
     pub const SCRATCH: u32 = 384;
+    /// Physical address of the 32-bit guest page directory, or zero for flat memory.
+    pub const PAGE_DIRECTORY: u32 = 416;
+    /// Guest RAM size under paging. The runtime's native memory follows guest RAM.
+    pub const PAGE_RAM_SIZE: u32 = 420;
+    /// Non-zero if the host has an MMIO aperture to service non-identity data.
+    pub const PAGE_HAS_MMIO: u32 = 424;
+    /// Scratch for up to 16 bytes transferred by one checked MMIO access.
+    pub const MMIO_DATA: u32 = 432;
+    /// Native identity-page cache; zero disables caching.
+    pub const PAGE_TLB: u32 = 448;
+    /// Bounds of code pages written by the instruction currently executing.
+    /// A zero end page means the range is empty.
+    pub const SMC_FIRST_PAGE: u32 = 456;
+    pub const SMC_END_PAGE: u32 = 460;
     pub const SIZE: u32 = 512;
 
     pub const fn gpr(i: u32) -> u32 {
         GPR + i * 4
     }
+}
+
+pub mod page_tlb {
+    /// Two u32 cache tags per slot (read/execute and write), indexed by guest page.
+    pub const SLOTS: u32 = 1024;
+    pub const BYTES: u32 = SLOTS * 8;
+    // One byte per possible i386 linear page. The host allocates the buffer
+    // from PAGE_TLB_SLOTS in units of eight bytes, including for inline mode.
+    pub const DENSE_BYTES: u32 = 1 << 20;
+    pub const ALLOCATION_SLOTS: u32 = DENSE_BYTES / 8;
+    pub const READ: i32 = 1;
+    pub const WRITE: i32 = 2;
+    /// A 4 KiB directory followed by 1024 contiguous 4 KiB page tables.
+    pub const TABLE_BYTES: u32 = 0x401000;
 }
 
 /// The x86-64 CPU struct. It keeps every field of [`cpu`] that does not
@@ -186,6 +216,11 @@ pub mod fault {
     /// Not a Windows code: a general protection fault (far transfers and
     /// selector loads); the host raises ACCESS_VIOLATION [0, 0xffffffff].
     pub const GENERAL_PROTECTION: u32 = 0xE057_0005;
+    /// Plain i386 OUT DX,EAX: the portable handler can complete it without JS.
+    /// When the instruction exits via fault, info is 0 (not attempted) or -1 (declined).
+    pub const PORT_OUT32: u32 = 0xE057_0006;
+    pub const SMC_EVICT: u32 = 0xE057_0007;
+    pub const SMC_RESUME: u32 = 0xE057_0008;
 }
 
 /// Flags of an access in `TRAPS_SECTION`. With `OPERAND`, the x86
@@ -204,8 +239,8 @@ pub mod trap {
 
 /// Addresses with special meaning to the dispatcher.
 pub mod addr {
-    /// Lowest valid guest address; everything below is the null region.
-    pub const NULL_LIMIT: u32 = 0x0001_0000;
+    /// BottleShip's page tables decide whether page zero is accessible.
+    pub const NULL_LIMIT: u32 = 0;
     /// Returning to this address stops the dispatcher loop (used as the
     /// return address of thread entry points).
     pub const STOP: u32 = 0xFFFF_FFF0;
@@ -269,6 +304,10 @@ pub mod imports {
     /// points at an empty second-level table.
     pub const CODE_PAGES: &str = "code_pages";
     pub const FAULT: &str = "fault";
+    /// mmio(cpu, linear, size, write) -> failing linear address, or -1 for success.
+    pub const MMIO: &str = "mmio";
+    pub const HLE_OUT32: &str = "hle_out32";
+    pub const HLE_OUT32_CONFIG: &str = "hle_out32_config";
     pub const MATH: &str = "math";
     pub const SIN: &str = "sin";
     pub const COS: &str = "cos";
@@ -296,7 +335,7 @@ pub const RESIDUE_SECTION: &str = "wwt.residue";
 /// address, flags (`trap`) and the x86 memory operand's displacement.
 pub const TRAPS_SECTION: &str = "wwt.traps";
 /// Bumped whenever generated code changes incompatibly, to invalidate caches.
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 /// Every translated module exports its lazy-flags evaluator under this
 /// name: `(fk, fr, fa, fb, fc) -> eflags` (the arithmetic flags).
 pub const EFLAGS_EXPORT: &str = "eflags";
@@ -349,9 +388,18 @@ pub fn abi_json() -> String {
         ("FAULT_ADDR", FAULT_ADDR),
         ("RESUME", RESUME),
         ("PREEMPT_AT", PREEMPT_AT),
+        ("RETIRED_INSNS", RETIRED_INSNS),
         ("CODE_WRITABLE", CODE_WRITABLE),
         ("CALL_DEPTH", CALL_DEPTH),
         ("SCRATCH", SCRATCH),
+        ("PAGE_DIRECTORY", PAGE_DIRECTORY),
+        ("PAGE_RAM_SIZE", PAGE_RAM_SIZE),
+        ("PAGE_HAS_MMIO", PAGE_HAS_MMIO),
+        ("MMIO_DATA", MMIO_DATA),
+        ("PAGE_TLB", PAGE_TLB),
+        ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),
+        ("SMC_END_PAGE", SMC_END_PAGE),
+        ("PAGE_TLB_SLOTS", page_tlb::ALLOCATION_SLOTS),
         ("SIZE", SIZE),
     ]
     .into_iter()
@@ -397,6 +445,9 @@ pub fn abi_json() -> String {
         ("ACCESS_VIOLATION_WRITE", fault::ACCESS_VIOLATION_WRITE),
         ("ACCESS_VIOLATION_EXECUTE", fault::ACCESS_VIOLATION_EXECUTE),
         ("GENERAL_PROTECTION", fault::GENERAL_PROTECTION),
+        ("PORT_OUT32", fault::PORT_OUT32),
+        ("SMC_EVICT", fault::SMC_EVICT),
+        ("SMC_RESUME", fault::SMC_RESUME),
     ]
     .into_iter()
     .collect();

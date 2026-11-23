@@ -60,6 +60,7 @@ pub struct LiftConfig {
     pub mem_checks: bool,
     /// Emit code-page checks on stores that might modify translated code.
     pub smc_checks: bool,
+    pub smc_deopt: bool,
     /// Make every guest memory access atomic (strict memory ordering).
     pub strict_ordering: bool,
     /// Upper bound on x86 basic blocks per function before splitting.
@@ -81,6 +82,7 @@ impl Default for LiftConfig {
         LiftConfig {
             mem_checks: true,
             smc_checks: true,
+            smc_deopt: false,
             strict_ordering: false,
             max_blocks: 4000,
             mode: Mode::X86,
@@ -1110,14 +1112,63 @@ impl<'a> Lifter<'a> {
             });
             return;
         }
+        let mut pending = 0;
+        let mut checked_page = None;
         for i in &insts {
             self.eip = i.ip();
             self.next = i.next_ip();
-            if !self.lift_inst(i) {
-                // The instruction ended the block (control flow or fault).
+            let first_page = self.eip >> 12;
+            let last_page = (self.eip + i.len() as u64 - 1) >> 12;
+            if !self.x64() && !self.f.mem64 && (checked_page != Some(first_page) || first_page != last_page) {
+                self.retire_group(pending);
+                pending = 0;
+                self.effect(Op::CheckFetch { size: i.len() as u8 });
+                checked_page = Some(last_page);
+            }
+            // Retire a straight-line group together. Flush before anything that can
+            // fault or create internal IR branches, so a fault observes its prefix.
+            let simple = matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Add | Mnemonic::Sub |
+                Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test |
+                Mnemonic::Cmp | Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Nop)
+                && i.op_kinds().all(|op| matches!(op, OpKind::Register | OpKind::Immediate8 |
+                    OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate8to16 | OpKind::Immediate8to32))
+                && (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_gpr());
+            if !simple {
+                self.retire_group(pending);
+                pending = 0;
+            }
+            let before = self.cur as usize;
+            let before_ops = self.f.blocks[before].insts.len();
+            let before_blocks = self.f.blocks.len();
+            let continues = self.lift_inst(i);
+            if continues && self.smc_deopt() {
+                let writes = |inst: &Inst| match inst.op {
+                    Op::Store { mem, .. } | Op::AtomicRmw { mem, .. }
+                    | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
+                    Op::MemCopy { .. } | Op::MemFill { .. } => true,
+                    _ => false,
+                };
+                if self.f.blocks[before].insts[before_ops..].iter().any(writes)
+                    || self.f.blocks[before_blocks..].iter().any(|b| b.insts.iter().any(writes))
+                {
+                    self.retire_group(pending + 1);
+                    pending = 0;
+                    let resume = self.ac(i.next_ip());
+                    self.effect(Op::SmcBarrier(resume));
+                    continue;
+                }
+            }
+            if !continues {
+                if !matches!(self.f.blocks[self.cur as usize].term, Term::Fault { .. }) {
+                    if !(self.smc_deopt() && i.mnemonic() == Mnemonic::Call) {
+                        self.retire_group(pending + 1);
+                    }
+                }
                 return;
             }
+            pending += 1;
         }
+        self.retire_group(pending);
         match fall {
             Some(n) => {
                 let t = self.target_block(n);
@@ -1133,10 +1184,25 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    fn smc_deopt(&self) -> bool {
+        self.cfg.smc_deopt && self.cfg.smc_checks && !self.x64() && !self.f.mem64
+    }
+
+    fn retire_group(&mut self, amount: u32) {
+        if amount == 0 { return; }
+        let amount = self.c32(amount);
+        self.emit_to(RETIRED, Op::Bin(BinOp::I32Add, RETIRED, amount));
+    }
+
     /// Lifts one instruction. Returns false when it terminated the block.
     fn lift_inst(&mut self, i: &Instruction) -> bool {
         use Mnemonic as M;
         let m = i.mnemonic();
+        if !self.x64() && !self.cfg.mem64 && m == M::Out && i.len() == 1 &&
+            i.op0_register() == Register::DX && i.op1_register() == Register::EAX {
+            self.terminate(Term::Fault { code: fault::PORT_OUT32, eip: self.eip });
+            return false;
+        }
         if i.is_privileged() && !matches!(m, M::Hlt) {
             self.terminate(Term::Fault {
                 code: fault::PRIVILEGED_INSTRUCTION,
@@ -3299,6 +3365,36 @@ impl<'a> Lifter<'a> {
                 let same = self.wop(BinOp::I32Eq, w, rep_, v);
                 self.bin(BinOp::I32And, fwd, same)
             };
+            // REP faults after retiring every element before the failing page.
+            // Bulk operations are all-or-nothing, so on a paged CPU use them only
+            // where the complete operand(s) fit in a single page.
+            let ok = if !self.x64() && !self.f.mem64 {
+                let directory = self.load_native(Ty::I32, 4, crate::abi::cpu::PAGE_DIRECTORY);
+                let flat = self.is_zero(directory);
+                let size_bits = size.trailing_zeros();
+                let dst_offset = self.bini(BinOp::I32And, EDI, 0xfff);
+                let dst_room = self.c32(0x1000);
+                let dst_room = self.bin(BinOp::I32Sub, dst_room, dst_offset);
+                let dst_count = self.bini(BinOp::I32ShrU, dst_room, size_bits);
+                let dst_fits = self.bin(BinOp::I32LeU, ECX, dst_count);
+                let fits = if matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq) {
+                    let src_offset = self.bini(BinOp::I32And, ESI, 0xfff);
+                    let src_room = self.c32(0x1000);
+                    let src_room = self.bin(BinOp::I32Sub, src_room, src_offset);
+                    let src_count = self.bini(BinOp::I32ShrU, src_room, size_bits);
+                    let src_fits = self.bin(BinOp::I32LeU, ECX, src_count);
+                    self.bin(BinOp::I32And, dst_fits, src_fits)
+                } else {
+                    dst_fits
+                };
+                let mapped_bus = self.load_native(Ty::I32, 4, crate::abi::cpu::PAGE_HAS_MMIO);
+                let no_mmio = self.is_zero(mapped_bus);
+                let paged = self.bin(BinOp::I32And, fits, no_mmio);
+                let can_batch = self.bin(BinOp::I32Or, flat, paged);
+                self.bin(BinOp::I32And, ok, can_batch)
+            } else {
+                ok
+            };
             let fast = self.new_block();
             self.terminate(Term::Branch {
                 cond: ok,
@@ -3535,6 +3631,11 @@ impl<'a> Lifter<'a> {
                 let t = branch_target(i, 0).unwrap();
                 let r = self.ac(ret);
                 self.push_val(r, ws);
+                if self.smc_deopt() {
+                    self.retire_group(1);
+                    let resume = self.ac(t);
+                    self.effect(Op::SmcBarrier(resume));
+                }
                 if t == ret {
                     // get-PC idiom.
                     let b = self.target_block(ret);
@@ -3554,6 +3655,10 @@ impl<'a> Lifter<'a> {
                 let target = self.read_op(i, 0);
                 let r = self.ac(ret);
                 self.push_val(r, ws);
+                if self.smc_deopt() {
+                    self.retire_group(1);
+                    self.effect(Op::SmcBarrier(target));
+                }
                 let cont = self.target_block(ret);
                 self.terminate(Term::Call {
                     target: CallTarget::Indirect(target),

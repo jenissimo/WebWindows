@@ -490,10 +490,8 @@ pub fn state_bit(v: V) -> StateMask {
     }
 }
 
-/// State written back at fault points: everything except the lazy flag
-/// state, whose precision at faults we do not guarantee.
-pub const FAULT_SYNC: StateMask =
-    !(1u64 << FK | 1u64 << FR | 1u64 << FA | 1u64 << FB | 1u64 << FC | 1u64 << CPU);
+/// A guest fault exposes the complete architectural register state.
+pub const FAULT_SYNC: StateMask = ALL_STATE;
 pub const ALL_STATE: StateMask = !(1u64 << CPU);
 
 /// The import slot `v` was loaded from, when block `b` loads it from a
@@ -834,7 +832,7 @@ fn block_live_in(
             }
         }
         if inst.op.may_fault() {
-            add_mask(&mut live, trace[k] & FAULT_SYNC);
+            add_mask(&mut live, trace[k] & if matches!(inst.op, Op::SmcBarrier(_)) { ALL_STATE } else { FAULT_SYNC });
         }
     }
     live
@@ -901,7 +899,7 @@ pub fn dce(f: &mut Function) -> usize {
                     }
                 }
                 if inst.op.may_fault() {
-                    add_mask(&mut live_g, trace[k] & FAULT_SYNC);
+                    add_mask(&mut live_g, trace[k] & if matches!(inst.op, Op::SmcBarrier(_)) { ALL_STATE } else { FAULT_SYNC });
                 }
             }
             if round > 0 {
