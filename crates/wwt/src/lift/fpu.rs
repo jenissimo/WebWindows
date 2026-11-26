@@ -95,10 +95,14 @@ impl<'a> Lifter<'a> {
         self.emit_to(FPU_TOP, Op::Copy(t));
         self.set_st(0, v);
         self.tag_update(true);
+        self.fpu_int64.rotate_right(1);
+        self.fpu_int64[0] = None;
     }
 
     fn fpop(&mut self) {
         self.tag_update(false);
+        self.fpu_int64.rotate_left(1);
+        self.fpu_int64[7] = None;
         let t = self.bini(BinOp::I32Add, FPU_TOP, 1);
         let t = self.bini(BinOp::I32And, t, 7);
         self.emit_to(FPU_TOP, Op::Copy(t));
@@ -165,16 +169,6 @@ impl<'a> Lifter<'a> {
                     },
                 );
                 self.un(UnOp::F64ConvertI32S, v)
-            }
-            MemorySize::Int64 => {
-                let v = self.emit(
-                    Ty::I64,
-                    Op::Load {
-                        addr: a,
-                        mem: m(self, 8),
-                    },
-                );
-                self.un(UnOp::F64ConvertI64S, v)
             }
             _ => return None,
         })
@@ -246,6 +240,12 @@ impl<'a> Lifter<'a> {
             }
             MemorySize::Int16 | MemorySize::Int32 | MemorySize::Int64 => {
                 let size = i.memory_size().size() as u32;
+                if size == 8 {
+                    if let Some(exact) = self.fpu_int64[0] {
+                        self.effect(Op::Store { addr: a, val: exact, mem: mem(self, 8) });
+                        return true;
+                    }
+                }
                 let r = if i.mnemonic() == Mnemonic::Fisttp {
                     self.un(UnOp::F64Trunc, v)
                 } else {
@@ -369,11 +369,21 @@ impl<'a> Lifter<'a> {
                 self.fpush(v);
             }
             M::Fild => {
-                let v = match self.fload_mem(i) {
-                    Some(v) => v,
-                    None => bail!(),
-                };
-                self.fpush(v);
+                if i.memory_size() == MemorySize::Int64 {
+                    let (addr, space) = self.ea(i);
+                    let exact = self.emit(Ty::I64, Op::Load { addr, mem: self.mem(8, space) });
+                    let v = self.un(UnOp::F64ConvertI64S, exact);
+                    self.fpush(v);
+                    // x87 loads a signed qword exactly. Retain its bits for an
+                    // integer store reached before any intervening computation.
+                    self.fpu_int64[0] = Some(exact);
+                } else {
+                    let v = match self.fload_mem(i) {
+                        Some(v) => v,
+                        None => bail!(),
+                    };
+                    self.fpush(v);
+                }
             }
             M::Fld1 | M::Fldz | M::Fldpi | M::Fldl2e | M::Fldl2t | M::Fldlg2 | M::Fldln2 => {
                 let c = match m {
@@ -426,6 +436,7 @@ impl<'a> Lifter<'a> {
                 let b = self.st(j);
                 self.set_st(0, b);
                 self.set_st(j, a);
+                self.fpu_int64.swap(0, j as usize);
                 // Both registers become valid (exchanging with an empty
                 // register would raise a stack fault).
                 let z = self.c32(0);

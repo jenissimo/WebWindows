@@ -127,6 +127,8 @@ struct Lifter<'a> {
     /// For each GPR, the address vreg it was last loaded from in the current
     /// x86 block (used to lower jump tables reached through a register).
     loaded_from: [Option<V>; 16],
+    /// Integer values carried through a straight-line x87 copy in this block.
+    fpu_int64: [Option<V>; 8],
     unsupported: Vec<(u64, String)>,
     extra_entries: Vec<u64>,
 }
@@ -249,6 +251,7 @@ pub fn lift_function(
         eip: entry,
         next: entry,
         loaded_from: [None; 16],
+        fpu_int64: [None; 8],
         unsupported: vec![],
         extra_entries: vec![],
     };
@@ -1053,7 +1056,8 @@ impl<'a> Lifter<'a> {
     /// Programs run in Windows' flat segments: the selectors Windows gives
     /// user code (0x23 code, 0x2b data, 0x53 the TEB, or null) load and read
     /// back; anything else raises a general protection fault, with the
-    /// selector as the fault information when it names an LDT entry. Only
+    /// selector as the fault information when it names an LDT entry. The
+    /// flat BottleShip data selector is also valid for ES and DS. Only
     /// the TEB segment has a base (fs), so loads do not change addressing.
     fn load_segment(&mut self, idx: u32, v: V) {
         let sel = self.bini(BinOp::I32And, v, 0xffff);
@@ -1066,6 +1070,16 @@ impl<'a> Lifter<'a> {
         for &a in allowed {
             let e = self.bini(BinOp::I32Eq, sel, a);
             ok = self.bin(BinOp::I32Or, ok, e);
+        }
+        // BottleShip's boot GDT pairs SS=0x10 with flat ES and DS. The
+        // Wine selectors above still apply to callers using the upstream GDT.
+        if matches!(idx, 0 | 3) {
+            const BOTTLESHIP_DATA: u32 = 0x10;
+            let ss = self.load_native(Ty::I32, 2, crate::abi::cpu::SEG_SEL + 2 * 2);
+            let bottleship_stack = self.bini(BinOp::I32Eq, ss, BOTTLESHIP_DATA);
+            let bottleship_data = self.bini(BinOp::I32Eq, sel, BOTTLESHIP_DATA);
+            let valid = self.bin(BinOp::I32And, bottleship_stack, bottleship_data);
+            ok = self.bin(BinOp::I32Or, ok, valid);
         }
         let bad = self.bini(BinOp::I32Xor, ok, 1);
         // info = sel & ~7 for an LDT selector (TI set), else 0.
@@ -1101,6 +1115,7 @@ impl<'a> Lifter<'a> {
     fn lift_block(&mut self, start: u64) {
         self.cur = self.blocks[&start];
         self.loaded_from = [None; 16];
+        self.fpu_int64 = [None; 8];
         let (insts, fall) = self.disc.block(start);
         if insts.is_empty() {
             self.eip = start;
@@ -1113,6 +1128,9 @@ impl<'a> Lifter<'a> {
         for i in &insts {
             self.eip = i.ip();
             self.next = i.next_ip();
+            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp) {
+                self.fpu_int64 = [None; 8];
+            }
             if !self.lift_inst(i) {
                 // The instruction ended the block (control flow or fault).
                 return;

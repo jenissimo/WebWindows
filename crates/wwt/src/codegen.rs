@@ -555,6 +555,7 @@ impl<'a> ModuleGen<'a> {
     /// The function, the emulation left in it and its trapping accesses.
     fn gen_function_full(&self, f: &Function) -> (wasm_encoder::Function, Residue, Vec<TrapSite>) {
         let fixed;
+        let mut osr_reentry = None;
         // Blocks from here on are made by the passes below, not lifted.
         let lifted = f.blocks.len();
         // Where the optimizer kept the state a preemption check writes back.
@@ -569,7 +570,7 @@ impl<'a> ModuleGen<'a> {
             }
             reducible::make_reducible(&mut c);
             if self.cfg.osr {
-                crate::osr::add_reentry(&mut c);
+                osr_reentry = crate::osr::add_reentry(&mut c);
             }
             fixed = c;
             &fixed
@@ -578,6 +579,7 @@ impl<'a> ModuleGen<'a> {
         let mut g = FnGen::new(self, f, &a);
         g.lifted = lifted;
         g.preempt = preempt;
+        g.osr_reentry = osr_reentry;
         g.irreducible = irreducible;
         g.run();
         let r = g.residue;
@@ -717,6 +719,7 @@ struct FnGen<'g, 'a> {
     /// `opt::preempt_points` of the lifted function, and whether it was
     /// irreducible: where its back edges' state survived the optimizer.
     preempt: Vec<bool>,
+    osr_reentry: Option<crate::osr::Reentry>,
     irreducible: bool,
     emitted: Vec<bool>,
     /// Addresses whose guest-limit check passed, as (vreg, lo, hi): some
@@ -781,6 +784,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             label_local: 0,
             lifted: n,
             preempt: vec![],
+            osr_reentry: None,
             irreducible: false,
             emitted: vec![false; n],
             facts_local: vec![],
@@ -1484,6 +1488,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let Some(resume) = self.resume_addr(src, tgt) else {
             return;
         };
+        self.preempt_at(resume, self.a.dirty_end[src as usize]);
+    }
+
+    fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
         self.emit(W::GlobalGet(G_TICK));
         self.emit(W::I32Load(memarg(0, 2)));
         self.emit(W::LocalGet(0));
@@ -1491,7 +1499,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32GeU);
         self.emit(W::If(BlockType::Empty));
         self.ctx.push(Ctx::If);
-        self.sync(self.a.dirty_end[src as usize]);
+        self.sync(dirty);
         self.emit(W::LocalGet(0));
         self.code_const(resume);
         self.emit(W::Call(F_PREEMPT));
@@ -1521,9 +1529,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// setter, whose predecessors' edges into the loop entry it marked.
     fn resume_addr(&self, src: BlockId, tgt: BlockId) -> Option<u64> {
         let s = &self.f.blocks[src as usize];
-        if (src as usize) < self.lifted {
-            if !self.preempt.get(src as usize).copied().unwrap_or(false)
-                || tgt as usize >= self.lifted
+        let moved_entry = self.osr_reentry.as_ref().map(|reentry| reentry.moved_entry);
+        // OSR replaces block zero with a dispatcher. Its moved entry still
+        // represents the original lifted x86 block at both ends of an edge.
+        if src == 0 && moved_entry.is_some() {
+            return None;
+        }
+        let lifted_src = if Some(src) == moved_entry { 0 } else { src as usize };
+        if lifted_src < self.lifted {
+            if !self.preempt.get(lifted_src).copied().unwrap_or(false)
+                || (tgt as usize >= self.lifted && Some(tgt) != moved_entry)
             {
                 return None;
             }
@@ -1577,6 +1592,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn terminator(&mut self, x: BlockId) {
         let blk = &self.f.blocks[x as usize];
         let dirty = self.a.dirty_end[x as usize] & opt::term_sync(self.f, x);
+        if self.osr_reentry.as_ref().is_some_and(|reentry| reentry.latches.contains(&x)) {
+            // The synthetic latch replaced a checked x86 back edge. At this
+            // point RESUME is still clear and blk.addr is the x86 loop header.
+            self.preempt_at(blk.addr, self.a.dirty_end[x as usize]);
+        }
         match blk.term.clone() {
             Term::Jump(t) => self.do_branch(x, t),
             Term::Branch { t, f, .. } if t == f => self.do_branch(x, t),
@@ -1694,6 +1714,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.do_branch(x, cont);
             }
             Term::Exit(addr) => {
+                // Demand translation can split a loop across modules at a
+                // known code entry. Its backward exit is still a back edge.
+                if addr <= blk.addr {
+                    self.preempt_at(addr, dirty);
+                }
                 self.sync(dirty);
                 match self.m.direct_target(addr) {
                     Some(fi) => {
