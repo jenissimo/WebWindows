@@ -179,12 +179,20 @@ impl Discovery {
     /// Explores everything reachable from the current functions and leaders.
     /// `region` restricts decoding to `[start, end)` when given.
     pub fn explore(&mut self, src: &dyn CodeSource) {
+        self.explore_reporting(src, &mut None);
+    }
+
+    pub(crate) fn explore_reporting(
+        &mut self,
+        src: &dyn CodeSource,
+        progress: &mut Option<&mut dyn FnMut(usize)>,
+    ) {
         let mut work: VecDeque<u64> = self.leaders.iter().copied().collect();
         let mut done: BTreeSet<u64> = BTreeSet::new();
         // Indirect jumps whose table bound was not found when first seen.
         let mut deferred: Vec<(u64, Instruction)> = vec![];
         loop {
-            self.explore_from(src, &mut work, &mut done, &mut deferred);
+            self.explore_from(src, &mut work, &mut done, &mut deferred, progress);
             if deferred.is_empty() {
                 break;
             }
@@ -262,6 +270,7 @@ impl Discovery {
         work: &mut VecDeque<u64>,
         done: &mut BTreeSet<u64>,
         deferred: &mut Vec<(u64, Instruction)>,
+        progress: &mut Option<&mut dyn FnMut(usize)>,
     ) {
         while let Some(start) = work.pop_front() {
             if !done.insert(start) || self.external.contains(&start) {
@@ -278,6 +287,12 @@ impl Discovery {
                     None => match decode_one_in(src, va, self.mode) {
                         Some(i) => {
                             self.insts.insert(va, i);
+                            if let Some(report) = progress {
+                                let decoded = self.insts.len();
+                                if decoded % 4096 == 0 {
+                                    report(decoded);
+                                }
+                            }
                             i
                         }
                         None => {

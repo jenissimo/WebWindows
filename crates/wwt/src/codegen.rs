@@ -269,7 +269,16 @@ impl<'a> ModuleGen<'a> {
     }
 
     /// Generates the module bytes.
-    pub fn build(mut self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
+    pub fn build(self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
+        self.build_reporting(funcs, meta_json, None)
+    }
+
+    pub(crate) fn build_reporting(
+        mut self,
+        funcs: &[Function],
+        meta_json: &str,
+        mut progress: Option<&mut dyn FnMut(usize)>,
+    ) -> Vec<u8> {
         let mut module = Module::new();
         let at = self.addr_type();
         let ct = self.code_type();
@@ -458,7 +467,7 @@ impl<'a> ModuleGen<'a> {
         // Trapping accesses, at first by their offset in the code section's
         // entries.
         let mut traps = Vec::new();
-        for f in funcs {
+        for (index, f) in funcs.iter().enumerate() {
             let (body, r, t) = self.gen_function_full(f);
             let start = code.byte_len() + leb_len(body.byte_len());
             traps.extend(t.into_iter().map(|t| TrapSite {
@@ -467,6 +476,11 @@ impl<'a> ModuleGen<'a> {
             }));
             code.function(&body);
             residue.push(r);
+            if (index + 1) % 64 == 0 || index + 1 == funcs.len() {
+                if let Some(progress) = &mut progress {
+                    progress(index + 1);
+                }
+            }
         }
         // The entries start after the section's id, size and count.
         let count = (self.helpers.len() + funcs.len()) as u32;

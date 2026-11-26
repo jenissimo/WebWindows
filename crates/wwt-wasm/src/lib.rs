@@ -129,6 +129,42 @@ pub unsafe extern "C" fn wwt_translate_pe(
     opt_level: u32,
     flags: u32,
 ) -> *mut u8 {
+    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags, None)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "bottleship")]
+extern "C" {
+    fn pe_progress(phase: u32, completed: usize, total: usize);
+}
+
+/// Translates a PE with progress reported through the host import.
+///
+/// # Safety
+/// The pointers follow the same contract as `wwt_translate_pe`.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub unsafe extern "C" fn wwt_translate_pe_with_progress(
+    file: *const u8,
+    file_len: usize,
+    profile: *const u64,
+    n_profile: usize,
+    opt_level: u32,
+    flags: u32,
+) -> *mut u8 {
+    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags,
+        Some(&mut |phase, completed, total| pe_progress(phase as u32, completed, total)))
+}
+
+unsafe fn translate_pe_impl(
+    file: *const u8,
+    file_len: usize,
+    profile: *const u64,
+    n_profile: usize,
+    opt_level: u32,
+    flags: u32,
+    progress: Option<&mut wwt::translate::PeProgress<'_>>,
+) -> *mut u8 {
     let data = std::slice::from_raw_parts(file, file_len).to_vec();
     let profile = if n_profile == 0 {
         vec![]
@@ -147,7 +183,7 @@ pub unsafe extern "C" fn wwt_translate_pe(
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };
-    match wwt::translate_pe(&pe, &cfg, &profile) {
+    match wwt::translate::translate_pe_with_progress(&pe, &cfg, &profile, progress) {
         Ok(t) => result(t.wasm),
         Err(_) => result(vec![]),
     }

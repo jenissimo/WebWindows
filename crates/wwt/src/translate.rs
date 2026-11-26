@@ -185,6 +185,16 @@ const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 /// Discovers code in a PE image from all static seeds plus `profile` (code
 /// found at run time on earlier launches).
 pub fn discover_pe(pe: &PeFile, img: &dyn CodeSource, profile: &[u64], cfg: &Config) -> Discovery {
+    discover_pe_reporting(pe, img, profile, cfg, None)
+}
+
+fn discover_pe_reporting(
+    pe: &PeFile,
+    img: &dyn CodeSource,
+    profile: &[u64],
+    cfg: &Config,
+    mut decoded: Option<&mut dyn FnMut(usize)>,
+) -> Discovery {
     let mut d = Discovery::new_in(pe.mode);
     if let Some(e) = pe.entry_point() {
         d.add_function_seed(e, SeedKind::Entry);
@@ -226,7 +236,7 @@ pub fn discover_pe(pe: &PeFile, img: &dyn CodeSource, profile: &[u64], cfg: &Con
             }
         }
     }
-    d.explore(img);
+    d.explore_reporting(img, &mut decoded);
     // Code pointers in data: relocation targets (always present in DLLs),
     // otherwise a scan of data sections. Addresses already known as
     // instruction starts are reached some other way (jump tables, calls).
@@ -276,7 +286,7 @@ pub fn discover_pe(pe: &PeFile, img: &dyn CodeSource, profile: &[u64], cfg: &Con
             d.add_function_seed(v, kind);
         }
     }
-    d.explore(img);
+    d.explore_reporting(img, &mut decoded);
     // setjmp returns a second time through longjmp, after its caller's
     // frame has moved on: its return sites must be entry points.
     let setjmp_slots: Vec<u64> = pe
@@ -317,20 +327,43 @@ pub fn discover_pe(pe: &PeFile, img: &dyn CodeSource, profile: &[u64], cfg: &Con
         for r in returns {
             d.add_function_seed(r, SeedKind::Call);
         }
-        d.explore(img);
+        d.explore_reporting(img, &mut decoded);
+    }
+    if let Some(report) = decoded {
+        report(d.insts.len());
     }
     d
 }
+
+#[repr(u32)]
+pub enum PePhase {
+    Discover,
+    Lift,
+    Optimize,
+    Emit,
+}
+
+/// Reports phase, completed work and total work (zero when still unknown).
+pub type PeProgress<'a> = dyn FnMut(PePhase, usize, usize) + 'a;
 
 /// Translates a PE file ahead of time. The mode (x86 or x86-64) comes from
 /// the file. A 64-bit image preferred above 4 GB is folded below it when the
 /// target is a 32-bit memory.
 pub fn translate_pe(pe: &PeFile, cfg: &Config, profile: &[u64]) -> Result<Translation> {
+    translate_pe_with_progress(pe, cfg, profile, None)
+}
+
+pub fn translate_pe_with_progress(
+    pe: &PeFile,
+    cfg: &Config,
+    profile: &[u64],
+    mut progress: Option<&mut PeProgress<'_>>,
+) -> Result<Translation> {
     let mut cfg = cfg.clone().with_mode(pe.mode);
     if !cfg.codegen.mem64 && pe.image_base >> 32 != 0 {
         let mut low = pe.clone();
         low.fold_below_4gb()?;
-        return translate_pe(&low, &cfg, profile);
+        return translate_pe_with_progress(&low, &cfg, profile, progress);
     }
     match cfg.c_abi {
         Some(true) => cfg.lift.abi = CallAbi::c(),
@@ -353,7 +386,12 @@ pub fn translate_pe(pe: &PeFile, cfg: &Config, profile: &[u64]) -> Result<Transl
     }
     let cfg = &cfg;
     let img = pe.image()?;
-    let mut d = discover_pe(pe, &img, profile, cfg);
+    let mut d = if let Some(report) = &mut progress {
+        report(PePhase::Discover, 0, 0);
+        discover_pe_reporting(pe, &img, profile, cfg, Some(&mut |n| report(PePhase::Discover, n, 0)))
+    } else {
+        discover_pe(pe, &img, profile, cfg)
+    };
     let meta = image_meta(pe);
     let names: HashMap<u64, String> = pe.code_names().into_iter().collect();
     let tried = if cfg.native_strings && pe.is_wine_builtin() {
@@ -361,7 +399,7 @@ pub fn translate_pe(pe: &PeFile, cfg: &Config, profile: &[u64]) -> Result<Transl
     } else {
         HashMap::new()
     };
-    translate_discovered(&img, &mut d, cfg, Some(&meta), &names, &tried)
+    translate_discovered_reporting(&img, &mut d, cfg, Some(&meta), &names, &tried, progress)
 }
 
 /// Native implementations to try first, by function entry: those
@@ -446,7 +484,22 @@ pub fn translate_discovered(
     names: &HashMap<u64, String>,
     tried: &HashMap<u64, (&'static str, Vec<u32>)>,
 ) -> Result<Translation> {
+    translate_discovered_reporting(src, d, cfg, meta, names, tried, None)
+}
+
+fn translate_discovered_reporting(
+    src: &dyn CodeSource,
+    d: &mut Discovery,
+    cfg: &Config,
+    meta: Option<&ImageMeta>,
+    names: &HashMap<u64, String>,
+    tried: &HashMap<u64, (&'static str, Vec<u32>)>,
+    mut progress: Option<&mut PeProgress<'_>>,
+) -> Result<Translation> {
     let mut report = Report::default();
+    if let Some(progress) = &mut progress {
+        progress(PePhase::Lift, 0, 0);
+    }
     for k in d.seed_kinds.values() {
         *report.seeds.entry(format!("{k:?}")).or_default() += 1;
     }
@@ -496,7 +549,17 @@ pub fn translate_discovered(
                 }
             };
             funcs.push(f);
+            if funcs.len() % 64 == 0 {
+                if let Some(progress) = &mut progress {
+                    progress(PePhase::Lift, funcs.len(), 0);
+                }
+            }
         }
+    }
+    let total = funcs.len();
+    if let Some(progress) = &mut progress {
+        progress(PePhase::Lift, total, 0);
+        progress(PePhase::Optimize, 0, total);
     }
     call_through_import_stubs(&mut funcs);
     if cfg.prove_flags_abi {
@@ -518,9 +581,14 @@ pub fn translate_discovered(
         }
         report.flag_free_returns = prove_flags_abi(&mut funcs, reading);
     }
-    for f in &mut funcs {
+    for (index, f) in funcs.iter_mut().enumerate() {
         opt::optimize(f, cfg.opt_level);
         report.blocks += f.blocks.len();
+        if (index + 1) % 64 == 0 || index + 1 == total {
+            if let Some(progress) = &mut progress {
+                progress(PePhase::Optimize, index + 1, total);
+            }
+        }
     }
     if cfg.opt_level > 0 && cfg.inline {
         for i in crate::inline::inline_leaves(&mut funcs) {
@@ -544,7 +612,12 @@ pub fn translate_discovered(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src);
-    let wasm = gen.build(&funcs, &meta_json);
+    let wasm = if let Some(progress) = progress {
+        progress(PePhase::Emit, 0, total);
+        gen.build_reporting(&funcs, &meta_json, Some(&mut |n| progress(PePhase::Emit, n, total)))
+    } else {
+        gen.build(&funcs, &meta_json)
+    };
     report.wasm_bytes = wasm.len();
     Ok(Translation {
         wasm,
