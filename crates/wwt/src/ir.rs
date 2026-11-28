@@ -513,6 +513,14 @@ pub enum Helper {
     /// (previous) -> the time stamp counter: the host's millisecond tick at
     /// a nominal 3 GHz, and always past the previous value.
     Tsc,
+    /// (16 packed-BCD digits) -> their value; a nibble above 9 counts at
+    /// its own weight.
+    BcdToBin,
+    /// (value) -> its 16 low decimal digits, packed BCD.
+    BinToBcd,
+    /// (value) -> the value with its significand rounded to 24 bits, half to
+    /// even, keeping the exponent (x87 precision control PC=00).
+    RoundSignificand24,
 }
 
 impl Helper {
@@ -529,6 +537,8 @@ impl Helper {
             EvalCond64 => (&[I32, I32, I64, I64, I64, I64], I32),
             DivU128 => (&[I64, I64, I64], I64),
             Tsc => (&[I64], I64),
+            BcdToBin | BinToBcd => (&[I64], I64),
+            RoundSignificand24 => (&[F64], F64),
         }
     }
 }
@@ -758,6 +768,12 @@ pub enum Op {
     /// Lowered away by the flag pass.
     Eflags,
     CallHelper(Helper, Vec<V>),
+    /// `value` (f64) with its significand rounded to 24 bits when `single` is non-zero
+    /// (x87 precision control PC=00), else `value` unchanged.
+    RoundPc {
+        single: V,
+        value: V,
+    },
     /// Host math function on f64 values.
     Math {
         op: MathOp,
@@ -798,6 +814,7 @@ impl Op {
             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
             Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
             Op::CallHelper(_, args) => args.clone(),
+            Op::RoundPc { single, value } => vec![*single, *value],
             Op::Math { a, b, .. } => vec![*a, *b],
             Op::Vec(_, args) => args.clone(),
             Op::FaultIf { cond, info, .. } => vec![*cond, *info],
@@ -822,6 +839,7 @@ impl Op {
             Op::MemCopy { dst, src, len } => vec![dst, src, len],
             Op::MemFill { dst, val, len } => vec![dst, val, len],
             Op::CallHelper(_, args) => args.iter_mut().collect(),
+            Op::RoundPc { single, value } => vec![single, value],
             Op::Math { a, b, .. } => vec![a, b],
             Op::Vec(_, args) => args.iter_mut().collect(),
             Op::FaultIf { cond, info, .. } => vec![cond, info],
@@ -1325,6 +1343,9 @@ impl fmt::Display for Op {
             ),
             Op::Cond(cc) => write!(f, "cond.{}", cc.name()),
             Op::Eflags => write!(f, "eflags"),
+            Op::RoundPc { single, value } => {
+                write!(f, "round_pc {}, {}", VName(*single), VName(*value))
+            }
             Op::CallHelper(h, args) => {
                 write!(f, "helper.{h:?}(")?;
                 for (i, a) in args.iter().enumerate() {

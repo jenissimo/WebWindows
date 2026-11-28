@@ -51,7 +51,29 @@ pub fn only_faults(i: &Instruction) -> bool {
 }
 
 mod fpu;
+mod legacy;
 mod simd;
+
+/// The CPUID feature words `lift_cpuid` reports, and so the instruction set
+/// the translator decodes: a Pentium 4-class CPU with SSE2.
+const CPUID1_EDX: u32 = 0x0781_a3bf & !(1 << 9) & !(1 << 22);
+const CPUID1_ECX: u32 = 0;
+/// Leaf 0x8000_0001 ECX: no ABM (LZCNT, bit 5).
+const CPUID_80000001_ECX: u32 = 0;
+/// Leaf 7 EBX is not reported (the highest basic leaf is 1): no BMI1 (TZCNT, bit 3).
+const CPUID7_EBX: u32 = 0;
+const HAS_LZCNT: bool = CPUID_80000001_ECX & (1 << 5) != 0;
+const HAS_TZCNT: bool = CPUID7_EBX & (1 << 3) != 0;
+
+/// iced decodes F3 0F BC/BD as tzcnt/lzcnt. A processor without them ignores
+/// the prefix and executes bsf/bsr, which compilers rely on for `rep bsf`.
+fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
+    match m {
+        Mnemonic::Tzcnt if !HAS_TZCNT => Mnemonic::Bsf,
+        Mnemonic::Lzcnt if !HAS_LZCNT => Mnemonic::Bsr,
+        m => m,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LiftConfig {
@@ -1537,8 +1559,7 @@ impl<'a> Lifter<'a> {
                 let size = i.immediate16() as u32;
                 let level = i.immediate8_2nd() as u32 & 31;
                 if level != 0 {
-                    self.unsupported(i, "enter with nesting level");
-                    return false;
+                    return self.lift_legacy(i);
                 }
                 let ebp = self.copy(EBP);
                 self.push_val(ebp, self.word());
@@ -1709,6 +1730,9 @@ impl<'a> Lifter<'a> {
                     eip: self.eip,
                 });
                 return false;
+            }
+            M::Daa | M::Das | M::Aaa | M::Aas | M::Aam | M::Aad | M::Salc | M::Arpl | M::Bound => {
+                return self.lift_legacy(i);
             }
             _ => {
                 if simd::is_simd(i) {
@@ -2894,7 +2918,7 @@ impl<'a> Lifter<'a> {
 
     fn lift_bitscan64(&mut self, i: &Instruction) {
         use Mnemonic as M;
-        let m = i.mnemonic();
+        let m = advertised_bitscan(i.mnemonic());
         let src = self.read_op(i, 1);
         let r = i.op0_register();
         let z = self.un(UnOp::I64Eqz, src);
@@ -2935,7 +2959,7 @@ impl<'a> Lifter<'a> {
 
     fn lift_bitscan(&mut self, i: &Instruction) {
         use Mnemonic as M;
-        let m = i.mnemonic();
+        let m = advertised_bitscan(i.mnemonic());
         let w = self.op_width(i, 0);
         if w == 64 {
             return self.lift_bitscan64(i);
@@ -3216,8 +3240,8 @@ impl<'a> Lifter<'a> {
         // "GenuineIntel"
         let eax = pick(self, 1, 0x0000_0f29);
         let ebx = pick(self, 0x756e_6547, 0x0001_0800);
-        let ecx = pick(self, 0x6c65_746e, 0);
-        let edx = pick(self, 0x4965_6e69, 0x0781_a3bf & !(1 << 9) & !(1 << 22));
+        let ecx = pick(self, 0x6c65_746e, CPUID1_ECX);
+        let edx = pick(self, 0x4965_6e69, CPUID1_EDX);
         self.set_gpr(EAX, eax);
         self.set_gpr(EBX, ebx);
         self.set_gpr(ECX, ecx);
@@ -3242,12 +3266,12 @@ impl<'a> Lifter<'a> {
         };
         let eax = pick(self, [1, 0x0000_0f29, 0x8000_0001, 0]);
         let ebx = pick(self, [0x756e_6547, 0x0001_0800, 0, 0]);
-        let ecx = pick(self, [0x6c65_746e, 0, 0, 0]);
+        let ecx = pick(self, [0x6c65_746e, CPUID1_ECX, 0, CPUID_80000001_ECX]);
         let edx = pick(
             self,
             [
                 0x4965_6e69,
-                0x0781_a3bf & !(1 << 9) & !(1 << 22),
+                CPUID1_EDX,
                 0,
                 (1 << 29) | (1 << 20) | (1 << 11),
             ],
