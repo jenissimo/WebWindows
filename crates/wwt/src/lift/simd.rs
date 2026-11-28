@@ -1053,6 +1053,31 @@ impl<'a> Lifter<'a> {
             }
             M::Fxsave | M::Fxsave64 => self.lift_fxsave(i, true),
             M::Fxrstor | M::Fxrstor64 => self.lift_fxsave(i, false),
+            M::Maskmovq | M::Maskmovdqu if !self.x64() => {
+                // Stores the bytes of the first register whose mask byte (in
+                // the second) has its top bit set, at ds:[edi].
+                let regs: Vec<u32> =
+                    (0..i.op_count()).filter(|&n| i.op_kind(n) == OpKind::Register).collect();
+                let data = src!(regs[0]);
+                let mask = src!(regs[1]);
+                let n = if m == M::Maskmovq { 8 } else { 16 };
+                let mut a = self.copy(EDI);
+                let seg = i.memory_segment();
+                if seg == Register::FS || seg == Register::GS {
+                    let base = if seg == Register::FS { FS_BASE } else { GS_BASE };
+                    a = self.bin(BinOp::I32Add, a, base);
+                }
+                let mem = self.mem(n, Space::Guest);
+                let old = self.emit(Ty::V128, Op::Load { addr: a, mem });
+                let z = self.vzero();
+                let sel = self.vbin(VBin::I8x16GtS, z, mask);
+                let v = self.vblend(sel, data, old);
+                let val = if n == 8 { self.vop(VecOp::Extract(Lane::I64, 0), &[v]) } else { v };
+                self.effect(Op::Store { addr: a, val, mem });
+                if Self::uses_mmx(i) {
+                    self.mmx_touch();
+                }
+            }
             M::Maskmovq | M::Maskmovdqu => bail!("masked stores"),
             _ => bail!("SIMD instruction not supported"),
         }

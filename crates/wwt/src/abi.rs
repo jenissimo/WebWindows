@@ -169,6 +169,8 @@ pub mod fault {
     pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
     pub const INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
     pub const INTEGER_OVERFLOW: u32 = 0xC000_0095;
+    /// `bound` with an index outside the bounds (#BR).
+    pub const ARRAY_BOUNDS_EXCEEDED: u32 = 0xC000_008C;
     pub const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
     pub const PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096;
     pub const BREAKPOINT: u32 = 0x8000_0003;
@@ -388,6 +390,7 @@ pub fn abi_json() -> String {
         ("ACCESS_VIOLATION", fault::ACCESS_VIOLATION),
         ("INTEGER_DIVIDE_BY_ZERO", fault::INTEGER_DIVIDE_BY_ZERO),
         ("INTEGER_OVERFLOW", fault::INTEGER_OVERFLOW),
+        ("ARRAY_BOUNDS_EXCEEDED", fault::ARRAY_BOUNDS_EXCEEDED),
         ("ILLEGAL_INSTRUCTION", fault::ILLEGAL_INSTRUCTION),
         ("PRIVILEGED_INSTRUCTION", fault::PRIVILEGED_INSTRUCTION),
         ("BREAKPOINT", fault::BREAKPOINT),

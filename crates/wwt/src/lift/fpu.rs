@@ -199,6 +199,18 @@ impl<'a> Lifter<'a> {
         self.select(is1, down, x)
     }
 
+    /// Stores an add, subtract, multiply, divide or square root result in st(i), rounded to
+    /// the control word's precision as BottleShip's v86 JIT does. PC=00 keeps 24 significand
+    /// bits and the register's exponent range; 53 and 64 bits are what binary64 holds.
+    /// Direct3D sets PC=00 for the titles it serves, and they compare fresh results with
+    /// values they stored as float.
+    fn set_st_rounded(&mut self, i: u32, r: V) {
+        let pc = self.bini(BinOp::I32And, FPU_CW, 0x300);
+        let single = self.is_zero(pc);
+        let out = self.emit(Ty::F64, Op::RoundPc { single, value: r });
+        self.set_st(i, out);
+    }
+
     /// Stores st(0) to memory as float, double, extended or integer.
     fn fstore_mem(&mut self, i: &Instruction, v: V) -> bool {
         let (a, space) = self.ea(i);
@@ -328,7 +340,8 @@ impl<'a> Lifter<'a> {
             }};
         }
         match m {
-            M::Wait | M::Fnop => {}
+            // The 8087/287 mode controls execute as fnop on the 387 and later.
+            M::Wait | M::Fnop | M::Fneni | M::Fndisi | M::Fnsetpm => {}
             M::Fninit => {
                 self.emit_to(FPU_CW, Op::Const(0x37f));
                 self.emit_to(FPU_SW, Op::Const(0));
@@ -398,13 +411,13 @@ impl<'a> Lifter<'a> {
                 let v = self.f64c(c);
                 self.fpush(v);
             }
-            M::Fst | M::Fstp | M::Fist | M::Fistp | M::Fisttp => {
+            M::Fst | M::Fstp | M::Fstpnce | M::Fist | M::Fistp | M::Fisttp => {
                 let v = self.st(0);
                 match i.op0_kind() {
                     OpKind::Register => {
                         let d = sti(i.op0_register());
                         self.set_st(d, v);
-                        if d != 0 || m == M::Fstp {
+                        if d != 0 || m != M::Fst {
                             // fst st(i) marks the target valid.
                             let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                             let t = self.bini(BinOp::I32Add, FPU_TOP, d);
@@ -422,7 +435,7 @@ impl<'a> Lifter<'a> {
                     }
                     _ => bail!(),
                 }
-                if matches!(m, M::Fstp | M::Fistp | M::Fisttp) {
+                if matches!(m, M::Fstp | M::Fstpnce | M::Fistp | M::Fisttp) {
                     self.fpop();
                 }
             }
@@ -491,7 +504,7 @@ impl<'a> Lifter<'a> {
                     M::Fdiv | M::Fdivp | M::Fidiv => self.fbin(BinOp::F64Div, a, b),
                     _ => self.fbin(BinOp::F64Div, b, a),
                 };
-                self.set_st(dst, r);
+                self.set_st_rounded(dst, r);
                 if matches!(
                     m,
                     M::Faddp | M::Fsubp | M::Fsubrp | M::Fmulp | M::Fdivp | M::Fdivrp
@@ -509,7 +522,11 @@ impl<'a> Lifter<'a> {
                     M::Fsqrt => self.un(UnOp::F64Sqrt, v),
                     _ => self.fround(v),
                 };
-                self.set_st(0, r);
+                if m == M::Fsqrt {
+                    self.set_st_rounded(0, r);
+                } else {
+                    self.set_st(0, r);
+                }
                 let z = self.c32(0);
                 self.set_cc(z, C1);
             }
@@ -610,7 +627,7 @@ impl<'a> Lifter<'a> {
                 let x = self.bin(BinOp::I32Or, x, s);
                 self.set_cc(x, C0 | C1 | C2 | C3);
             }
-            M::Ffree => {
+            M::Ffree | M::Ffreep => {
                 let j = sti(i.op0_register());
                 let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                 let t = self.bini(BinOp::I32Add, FPU_TOP, j);
@@ -620,6 +637,9 @@ impl<'a> Lifter<'a> {
                 let inv = self.bini(BinOp::I32Xor, bit, 0xff);
                 let n = self.bin(BinOp::I32And, tag, inv);
                 self.store_native(n, 1, cpu::FPU_TAG);
+                if m == M::Ffreep {
+                    self.fpop();
+                }
             }
             M::Fincstp | M::Fdecstp => {
                 let t = if m == M::Fincstp {
@@ -756,6 +776,21 @@ impl<'a> Lifter<'a> {
                 self.set_st(0, ef);
                 self.fpush(sig);
             }
+            M::Fbld => {
+                let (a, sp) = self.ea(i);
+                let lo = self.emit(Ty::I64, Op::Load { addr: a, mem: self.mem(8, sp) });
+                let a8 = self.addr_add(a, 8);
+                let hi = self.load(a8, 2, sp);
+                let v = self.bcd_value(lo, hi);
+                let f = self.un(UnOp::F64ConvertI64S, v);
+                self.fpush(f);
+            }
+            M::Fbstp => {
+                let v = self.st(0);
+                let parts = self.bcd_parts(v);
+                self.store_bcd(i, parts);
+                self.fpop();
+            }
             M::Fnstenv | M::Fldenv | M::Fnsave | M::Frstor => {
                 self.lift_fpu_env(i);
             }
@@ -763,6 +798,63 @@ impl<'a> Lifter<'a> {
         }
         let _ = fl::ARITH;
         true
+    }
+
+    /// The value of an 80-bit packed-BCD integer. As in BottleShip's v86,
+    /// each nibble weighs its decimal place (so a digit above 9 loads as
+    /// that weight) and a negative zero loads as zero.
+    fn bcd_value(&mut self, lo: V, hi: V) -> V {
+        let low = self.emit(Ty::I64, Op::CallHelper(Helper::BcdToBin, vec![lo]));
+        let top = self.bini(BinOp::I32And, hi, 0xff);
+        let top = self.un(UnOp::I64ExtendI32U, top);
+        let top = self.emit(Ty::I64, Op::CallHelper(Helper::BcdToBin, vec![top]));
+        let k = self.c64(10_000_000_000_000_000);
+        let t = self.bin(BinOp::I64Mul, top, k);
+        let mag = self.bin(BinOp::I64Add, t, low);
+        let z = self.c64(0);
+        let neg = self.bin(BinOp::I64Sub, z, mag);
+        let sign = self.bini(BinOp::I32And, hi, 0x8000);
+        self.select(sign, neg, mag)
+    }
+
+    /// st(0) rounded by the control word, as (in range, negative, magnitude)
+    /// for a packed-BCD store. 18 digits stay below 10^18; NaN, infinities
+    /// and larger values are out of range. The sign is st(0)'s, so a
+    /// negative value that rounds to zero stores negative zero.
+    fn bcd_parts(&mut self, v: V) -> (V, V, V) {
+        let r = self.fround(v);
+        let abs = self.un(UnOp::F64Abs, r);
+        let lim = self.f64c(1e18);
+        let ok = self.fbin(BinOp::F64Lt, abs, lim);
+        let mag = self.un(UnOp::I64TruncSatF64S, abs);
+        let bits = self.un(UnOp::I64ReinterpretF64, v);
+        let k63 = self.c64(63);
+        let s = self.bin(BinOp::I64ShrU, bits, k63);
+        let neg = self.un(UnOp::I32WrapI64, s);
+        (ok, neg, mag)
+    }
+
+    /// fbstp's store: 18 packed digits and the sign byte, or the packed-BCD
+    /// indefinite with the invalid-operation flag when out of range.
+    fn store_bcd(&mut self, i: &Instruction, (ok, neg, mag): (V, V, V)) {
+        let (a, sp) = self.ea(i);
+        let k = self.c64(10_000_000_000_000_000);
+        let low = self.bin(BinOp::I64RemU, mag, k);
+        let low = self.emit(Ty::I64, Op::CallHelper(Helper::BinToBcd, vec![low]));
+        let top = self.bin(BinOp::I64DivU, mag, k);
+        let top = self.emit(Ty::I64, Op::CallHelper(Helper::BinToBcd, vec![top]));
+        let top = self.un(UnOp::I32WrapI64, top);
+        let sign = self.bini(BinOp::I32Shl, neg, 15);
+        let hi = self.bin(BinOp::I32Or, top, sign);
+        let ind_lo = self.c64(0xc000_0000_0000_0000);
+        let ind_hi = self.c32(0xffff);
+        let lo = self.select(ok, low, ind_lo);
+        let hi = self.select(ok, hi, ind_hi);
+        self.effect(Op::Store { addr: a, val: lo, mem: self.mem(8, sp) });
+        let a8 = self.addr_add(a, 8);
+        self.store(a8, hi, 2, sp);
+        let invalid = self.is_zero(ok);
+        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
     }
 
     /// fnstenv/fldenv (and the register-less parts of fnsave/frstor) using

@@ -177,6 +177,9 @@ impl<'a> ModuleGen<'a> {
                     }
                 }
                 for inst in &b.insts {
+                    if matches!(inst.op, Op::RoundPc { .. }) && !helpers.contains(&Helper::RoundSignificand24) {
+                        helpers.push(Helper::RoundSignificand24);
+                    }
                     if let Op::CallHelper(h, _) = &inst.op {
                         if *h == Helper::EvalCond64 && !helpers.contains(&Helper::Eflags64) {
                             helpers.push(Helper::Eflags64);
@@ -2566,6 +2569,45 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 if self.m.cfg.smc_checks {
                     self.check_code_write_range(*dst, *len);
                 }
+            }
+            // The PC test comes first, so at 53 or 64 bits the rounding is off the value's
+            // dependency chain. Rounding through binary32 is exact when that result is a
+            // normal binary32 value or a signed zero; any other result takes the helper.
+            Op::RoundPc { single, value } => {
+                self.get(*single);
+                self.emit(W::If(BlockType::Result(ValType::F64)));
+                self.get(*value);
+                self.emit(W::F32DemoteF64);
+                self.emit(W::F64PromoteF32);
+                self.emit(W::I64ReinterpretF64);
+                self.emit(W::I64Const(32));
+                self.emit(W::I64ShrU);
+                self.emit(W::I32WrapI64);
+                self.emit(W::I32Const(0x7fff_ffff));
+                self.emit(W::I32And);
+                self.emit(W::I32Const(0x3810_0000));
+                self.emit(W::I32Sub);
+                self.emit(W::I32Const(0x0fe0_0000));
+                self.emit(W::I32GeU);
+                self.get(*value);
+                self.emit(W::I64ReinterpretF64);
+                self.emit(W::I64Const(1));
+                self.emit(W::I64Shl);
+                self.emit(W::I64Const(0));
+                self.emit(W::I64Ne);
+                self.emit(W::I32And);
+                self.emit(W::If(BlockType::Result(ValType::F64)));
+                self.get(*value);
+                let fi = self.m.helper_func_index(Helper::RoundSignificand24);
+                self.emit(W::Call(fi));
+                self.emit(W::Else);
+                self.get(*value);
+                self.emit(W::F32DemoteF64);
+                self.emit(W::F64PromoteF32);
+                self.emit(W::End);
+                self.emit(W::Else);
+                self.get(*value);
+                self.emit(W::End);
             }
             Op::CallHelper(h, args) => {
                 for &a in args {
