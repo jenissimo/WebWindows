@@ -784,10 +784,15 @@ impl<'a> Lifter<'a> {
                 let v = self.bcd_value(lo, hi);
                 let f = self.un(UnOp::F64ConvertI64S, v);
                 self.fpush(f);
+                // Every 18-digit value is exact in 80 bits.
+                self.fpu_int64[0] = Some(v);
             }
             M::Fbstp => {
                 let v = self.st(0);
-                let parts = self.bcd_parts(v);
+                let parts = match self.fpu_int64[0] {
+                    Some(x) => self.bcd_parts_exact(x),
+                    None => self.bcd_parts(v),
+                };
                 self.store_bcd(i, parts);
                 self.fpop();
             }
@@ -831,6 +836,19 @@ impl<'a> Lifter<'a> {
         let k63 = self.c64(63);
         let s = self.bin(BinOp::I64ShrU, bits, k63);
         let neg = self.un(UnOp::I32WrapI64, s);
+        (ok, neg, mag)
+    }
+
+    /// `bcd_parts` of an integer the stack holds exactly.
+    fn bcd_parts_exact(&mut self, x: V) -> (V, V, V) {
+        let k63 = self.c64(63);
+        let s = self.bin(BinOp::I64ShrS, x, k63);
+        let flip = self.bin(BinOp::I64Xor, x, s);
+        let mag = self.bin(BinOp::I64Sub, flip, s);
+        let lim = self.c64(1_000_000_000_000_000_000);
+        let ok = self.bin(BinOp::I64LtU, mag, lim);
+        let sign = self.bin(BinOp::I64ShrU, x, k63);
+        let neg = self.un(UnOp::I32WrapI64, sign);
         (ok, neg, mag)
     }
 

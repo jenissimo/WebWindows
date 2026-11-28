@@ -1150,7 +1150,7 @@ impl<'a> Lifter<'a> {
         for i in &insts {
             self.eip = i.ip();
             self.next = i.next_ip();
-            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp) {
+            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fbld | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp | Mnemonic::Fbstp) {
                 self.fpu_int64 = [None; 8];
             }
             if !self.lift_inst(i) {
