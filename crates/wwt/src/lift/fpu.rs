@@ -57,17 +57,23 @@ impl<'a> Lifter<'a> {
     }
 
     pub(super) fn st(&mut self, i: u32) -> V {
+        if let Some(v) = self.x87_stack[i as usize] {
+            return v;
+        }
         let a = self.st_addr(i);
-        self.emit(
+        let value = self.emit(
             Ty::F64,
             Op::Load {
                 addr: a,
                 mem: Mem::native(8, cpu::FPU_ST),
             },
-        )
+        );
+        self.x87_stack[i as usize] = Some(value);
+        value
     }
 
     pub(super) fn set_st(&mut self, i: u32, v: V) {
+        self.x87_stack[i as usize] = Some(v);
         let a = self.st_addr(i);
         self.effect(Op::Store {
             addr: a,
@@ -147,11 +153,13 @@ impl<'a> Lifter<'a> {
         let t = self.bini(BinOp::I32Sub, FPU_TOP, 1);
         let t = self.bini(BinOp::I32And, t, 7);
         self.emit_to(FPU_TOP, Op::Copy(t));
+        self.x87_stack.rotate_right(1);
         self.set_st(0, v);
         self.tag_update(true);
     }
 
     fn fpop(&mut self) {
+        self.x87_stack.rotate_left(1);
         self.tag_update(false);
         self.set_i64_valid(0, false);
         let t = self.bini(BinOp::I32Add, FPU_TOP, 1);
@@ -397,6 +405,11 @@ impl<'a> Lifter<'a> {
     pub(super) fn lift_fpu(&mut self, i: &Instruction) -> bool {
         use Mnemonic as M;
         let m = i.mnemonic();
+        // These operations change TOP outside the push/pop helpers or replace
+        // the register file (FNSAVE reads every register, then reinitializes).
+        // Forwarded values are dropped once they complete.
+        let resets_stack = matches!(m, M::Fninit | M::Finit | M::Frstor | M::Fnsave | M::Fsave |
+            M::Fldenv | M::Fincstp | M::Fdecstp);
         macro_rules! bail {
             () => {{
                 self.unsupported(i, "x87 form not supported");
@@ -899,6 +912,9 @@ impl<'a> Lifter<'a> {
                 self.lift_fpu_env(i);
             }
             _ => bail!(),
+        }
+        if resets_stack {
+            self.x87_stack = [None; 8];
         }
         let _ = fl::ARITH;
         true
