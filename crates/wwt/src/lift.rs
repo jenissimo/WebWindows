@@ -138,6 +138,9 @@ enum Loc {
 struct Lifter<'a> {
     f: Function,
     cur: BlockId,
+    // The current IR block's logical x87 stack values. CPU memory is updated
+    // eagerly so faults and dispatcher exits still see the architectural state.
+    x87_stack: [Option<V>; 8],
     cfg: &'a LiftConfig,
     src: &'a dyn CodeSource,
     disc: &'a Discovery,
@@ -263,6 +266,7 @@ pub fn lift_function(
     let mut l = Lifter {
         f,
         cur: 0,
+        x87_stack: [None; 8],
         cfg,
         src,
         disc,
@@ -1133,6 +1137,7 @@ impl<'a> Lifter<'a> {
 
     fn lift_block(&mut self, start: u64) {
         self.cur = self.blocks[&start];
+        self.x87_stack = [None; 8];
         self.loaded_from = [None; 16];
         let (insts, fall) = self.disc.block(start);
         if insts.is_empty() {
@@ -1193,6 +1198,9 @@ impl<'a> Lifter<'a> {
         if fpu::is_fpu(i) {
             return self.lift_fpu(i);
         }
+        // Non-x87 instructions can alias the stack (MMX and FXRSTOR) or
+        // introduce control flow. Restart forwarding at the next x87 run.
+        self.x87_stack = [None; 8];
         match m {
             M::Nop
             | M::Reservednop
