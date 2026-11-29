@@ -730,6 +730,12 @@ pub enum Op {
         val: V,
         mem: Mem,
     },
+    StoreIf {
+        cond: V,
+        addr: V,
+        val: V,
+        mem: Mem,
+    },
     /// Atomic read-modify-write; produces the old value.
     AtomicRmw {
         op: RmwOp,
@@ -795,6 +801,7 @@ impl Op {
             Op::Select { cond, t, f } => vec![*cond, *t, *f],
             Op::Load { addr, .. } => vec![*addr],
             Op::Store { addr, val, .. } => vec![*addr, *val],
+            Op::StoreIf { cond, addr, val, .. } => vec![*cond, *addr, *val],
             Op::AtomicRmw { addr, val, .. } => vec![*addr, *val],
             Op::AtomicCmpxchg {
                 addr,
@@ -820,6 +827,7 @@ impl Op {
             Op::Select { cond, t, f } => vec![cond, t, f],
             Op::Load { addr, .. } => vec![addr],
             Op::Store { addr, val, .. } => vec![addr, val],
+            Op::StoreIf { cond, addr, val, .. } => vec![cond, addr, val],
             Op::AtomicRmw { addr, val, .. } => vec![addr, val],
             Op::AtomicCmpxchg {
                 addr,
@@ -841,6 +849,7 @@ impl Op {
     pub fn has_side_effects(&self) -> bool {
         match self {
             Op::Store { .. }
+            | Op::StoreIf { .. }
             | Op::AtomicRmw { .. }
             | Op::AtomicCmpxchg { .. }
             | Op::MemCopy { .. }
@@ -859,6 +868,7 @@ impl Op {
             Op::FaultIf { .. } => true,
             Op::Load { mem, .. }
             | Op::Store { mem, .. }
+            | Op::StoreIf { mem, .. }
             | Op::AtomicRmw { mem, .. }
             | Op::AtomicCmpxchg { mem, .. } => mem.space == Space::Guest,
             Op::MemCopy { .. } | Op::MemFill { .. } => true,
@@ -1355,6 +1365,9 @@ impl fmt::Display for Op {
                 }
                 write!(f, ")")
             }
+            Op::StoreIf { cond, addr, val, mem } => write!(
+                f, "store_if {} {:?}[{}] = {}", VName(*cond), mem.space, VName(*addr), VName(*val),
+            ),
             Op::FaultIf { cond, code, info } => {
                 write!(
                     f,

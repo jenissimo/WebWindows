@@ -149,8 +149,6 @@ struct Lifter<'a> {
     /// For each GPR, the address vreg it was last loaded from in the current
     /// x86 block (used to lower jump tables reached through a register).
     loaded_from: [Option<V>; 16],
-    /// Integer values carried through a straight-line x87 copy in this block.
-    fpu_int64: [Option<V>; 8],
     unsupported: Vec<(u64, String)>,
     extra_entries: Vec<u64>,
 }
@@ -273,7 +271,6 @@ pub fn lift_function(
         eip: entry,
         next: entry,
         loaded_from: [None; 16],
-        fpu_int64: [None; 8],
         unsupported: vec![],
         extra_entries: vec![],
     };
@@ -1137,7 +1134,6 @@ impl<'a> Lifter<'a> {
     fn lift_block(&mut self, start: u64) {
         self.cur = self.blocks[&start];
         self.loaded_from = [None; 16];
-        self.fpu_int64 = [None; 8];
         let (insts, fall) = self.disc.block(start);
         if insts.is_empty() {
             self.eip = start;
@@ -1150,9 +1146,6 @@ impl<'a> Lifter<'a> {
         for i in &insts {
             self.eip = i.ip();
             self.next = i.next_ip();
-            if !matches!(i.mnemonic(), Mnemonic::Fild | Mnemonic::Fbld | Mnemonic::Fxch | Mnemonic::Fistp | Mnemonic::Fisttp | Mnemonic::Fbstp) {
-                self.fpu_int64 = [None; 8];
-            }
             if !self.lift_inst(i) {
                 // The instruction ended the block (control flow or fault).
                 return;
@@ -3406,6 +3399,18 @@ impl<'a> Lifter<'a> {
         true
     }
 
+    fn implicit_addr(&mut self, reg: Register, segment: Register) -> V {
+        let mut addr = self.read_reg(reg);
+        if self.x64() {
+            addr = self.zext64(addr);
+        }
+        match segment {
+            Register::FS => self.aop(BinOp::I32Add, addr, FS_BASE),
+            Register::GS => self.aop(BinOp::I32Add, addr, GS_BASE),
+            _ => addr,
+        }
+    }
+
     /// One iteration of a string instruction, updating esi/edi by ±size.
     /// `a32`: 32-bit addressing in 64-bit code (esi/edi, zero-extended).
     fn string_iter(&mut self, m: Mnemonic, size: u32, src_seg: Register, a32: bool) {
@@ -3427,19 +3432,8 @@ impl<'a> Lifter<'a> {
             }
         };
         let src_addr = |l: &mut Self| -> V {
-            match src_seg {
-                Register::FS if a32 => {
-                    let s = ptr(l, ESI);
-                    l.aop(BinOp::I32Add, s, FS_BASE)
-                }
-                Register::GS if a32 => {
-                    let s = ptr(l, ESI);
-                    l.aop(BinOp::I32Add, s, GS_BASE)
-                }
-                Register::FS => l.aop(BinOp::I32Add, ESI, FS_BASE),
-                Register::GS => l.aop(BinOp::I32Add, ESI, GS_BASE),
-                _ => ptr(l, ESI),
-            }
+            let reg = if l.x64() && !a32 { Register::RSI } else { Register::ESI };
+            l.implicit_addr(reg, src_seg)
         };
         // esi/edi += step (a 32-bit register write with 0x67).
         let advance = |l: &mut Self, r: V| {

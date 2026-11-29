@@ -2644,6 +2644,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(vec_instr(op));
                 }
             }
+            Op::StoreIf { cond, addr, val, mem } => {
+                let local_facts = self.facts_local.len();
+                let tree_facts = self.facts_tree.len();
+                self.get(*cond);
+                self.emit(W::If(BlockType::Empty));
+                self.inst_value(&Inst {
+                    dst: None,
+                    op: Op::Store { addr: *addr, val: *val, mem: *mem },
+                    eip: inst.eip,
+                }, dirty, false);
+                self.emit(W::End);
+                self.facts_local.truncate(local_facts);
+                self.facts_tree.truncate(tree_facts);
+            }
             Op::FaultIf { cond, code, info } => {
                 self.get(*cond);
                 self.emit(W::If(BlockType::Empty));

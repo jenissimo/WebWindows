@@ -64,7 +64,9 @@ pub mod cpu {
     pub const CALL_DEPTH: u32 = 376;
     /// Scratch space for the host and kernel.
     pub const SCRATCH: u32 = 384;
-    pub const SIZE: u32 = 512;
+    pub const FPU_I64: u32 = 512;
+    pub const FPU_I64_VALID: u32 = 576;
+    pub const SIZE: u32 = 640;
 
     pub const fn gpr(i: u32) -> u32 {
         GPR + i * 4
@@ -354,6 +356,8 @@ pub fn abi_json() -> String {
         ("CODE_WRITABLE", CODE_WRITABLE),
         ("CALL_DEPTH", CALL_DEPTH),
         ("SCRATCH", SCRATCH),
+        ("FPU_I64", FPU_I64),
+        ("FPU_I64_VALID", FPU_I64_VALID),
         ("SIZE", SIZE),
     ]
     .into_iter()
