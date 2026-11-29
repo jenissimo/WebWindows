@@ -1165,7 +1165,7 @@ impl<'a> Lifter<'a> {
             let continues = self.lift_inst(i);
             if continues && self.smc_deopt() {
                 let writes = |inst: &Inst| match inst.op {
-                    Op::Store { mem, .. } | Op::AtomicRmw { mem, .. }
+                    Op::Store { mem, .. } | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
                     | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
                     Op::MemCopy { .. } | Op::MemFill { .. } => true,
                     _ => false,
@@ -3484,6 +3484,18 @@ impl<'a> Lifter<'a> {
         true
     }
 
+    fn implicit_addr(&mut self, reg: Register, segment: Register) -> V {
+        let mut addr = self.read_reg(reg);
+        if self.x64() {
+            addr = self.zext64(addr);
+        }
+        match segment {
+            Register::FS => self.aop(BinOp::I32Add, addr, FS_BASE),
+            Register::GS => self.aop(BinOp::I32Add, addr, GS_BASE),
+            _ => addr,
+        }
+    }
+
     /// One iteration of a string instruction, updating esi/edi by ±size.
     /// `a32`: 32-bit addressing in 64-bit code (esi/edi, zero-extended).
     fn string_iter(&mut self, m: Mnemonic, size: u32, src_seg: Register, a32: bool) {
@@ -3505,19 +3517,8 @@ impl<'a> Lifter<'a> {
             }
         };
         let src_addr = |l: &mut Self| -> V {
-            match src_seg {
-                Register::FS if a32 => {
-                    let s = ptr(l, ESI);
-                    l.aop(BinOp::I32Add, s, FS_BASE)
-                }
-                Register::GS if a32 => {
-                    let s = ptr(l, ESI);
-                    l.aop(BinOp::I32Add, s, GS_BASE)
-                }
-                Register::FS => l.aop(BinOp::I32Add, ESI, FS_BASE),
-                Register::GS => l.aop(BinOp::I32Add, ESI, GS_BASE),
-                _ => ptr(l, ESI),
-            }
+            let reg = if l.x64() && !a32 { Register::RSI } else { Register::ESI };
+            l.implicit_addr(reg, src_seg)
         };
         // esi/edi += step (a 32-bit register write with 0x67).
         let advance = |l: &mut Self, r: V| {

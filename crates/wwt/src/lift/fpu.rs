@@ -74,6 +74,7 @@ impl<'a> Lifter<'a> {
             val: v,
             mem: Mem::native(8, cpu::FPU_ST),
         });
+        self.set_i64_valid(i, false);
     }
 
     fn tag_update(&mut self, set: bool) {
@@ -89,6 +90,59 @@ impl<'a> Lifter<'a> {
         self.store_native(n, 1, cpu::FPU_TAG);
     }
 
+    fn phys_bit(&mut self, i: u32) -> V {
+        let t = if i == 0 {
+            self.copy(FPU_TOP)
+        } else {
+            let a = self.bini(BinOp::I32Add, FPU_TOP, i);
+            self.bini(BinOp::I32And, a, 7)
+        };
+        let one = self.c32(1);
+        self.bin(BinOp::I32Shl, one, t)
+    }
+
+    fn i64_shadow(&mut self, i: u32) -> V {
+        let a = self.st_addr(i);
+        self.emit(Ty::I64, Op::Load { addr: a, mem: Mem::native(8, cpu::FPU_I64) })
+    }
+
+    fn set_i64_shadow(&mut self, i: u32, v: V) {
+        let a = self.st_addr(i);
+        self.effect(Op::Store { addr: a, val: v, mem: Mem::native(8, cpu::FPU_I64) });
+    }
+
+    fn i64_valid_mask(&mut self) -> V {
+        self.load_native(Ty::I32, 1, cpu::FPU_I64_VALID)
+    }
+
+    fn set_i64_valid(&mut self, i: u32, set: bool) {
+        let valid = self.c32(u32::from(set));
+        self.update_i64_valid(i, valid);
+    }
+
+    fn update_i64_valid(&mut self, i: u32, valid: V) {
+        let bit = self.phys_bit(i);
+        let mask = self.i64_valid_mask();
+        let inv = self.bini(BinOp::I32Xor, bit, 0xff);
+        let cleared = self.bin(BinOp::I32And, mask, inv);
+        let set = self.bin(BinOp::I32Or, mask, bit);
+        let next = self.select(valid, set, cleared);
+        self.store_native(next, 1, cpu::FPU_I64_VALID);
+    }
+
+    fn read_i64_slot(&mut self, i: u32) -> (V, V) {
+        let exact = self.i64_shadow(i);
+        let mask = self.i64_valid_mask();
+        let bit = self.phys_bit(i);
+        let valid = self.bin(BinOp::I32And, mask, bit);
+        (exact, valid)
+    }
+
+    fn write_i64_slot(&mut self, i: u32, exact: V, valid: V) {
+        self.set_i64_shadow(i, exact);
+        self.update_i64_valid(i, valid);
+    }
+
     fn fpush(&mut self, v: V) {
         let t = self.bini(BinOp::I32Sub, FPU_TOP, 1);
         let t = self.bini(BinOp::I32And, t, 7);
@@ -99,6 +153,7 @@ impl<'a> Lifter<'a> {
 
     fn fpop(&mut self) {
         self.tag_update(false);
+        self.set_i64_valid(0, false);
         let t = self.bini(BinOp::I32Add, FPU_TOP, 1);
         let t = self.bini(BinOp::I32And, t, 7);
         self.emit_to(FPU_TOP, Op::Copy(t));
@@ -284,6 +339,15 @@ impl<'a> Lifter<'a> {
                     let x = self.un(UnOp::I64TruncSatF64S, r);
                     let ind = self.c64(1u64 << 63);
                     let x = self.select(ok, x, ind);
+                    let shadow = self.i64_shadow(0);
+                    let mask = self.i64_valid_mask();
+                    let bit = self.phys_bit(0);
+                    let valid = self.bin(BinOp::I32And, mask, bit);
+                    let valid = self.bini(BinOp::I32Ne, valid, 0);
+                    let back = self.un(UnOp::F64ConvertI64S, shadow);
+                    let same = self.fbin(BinOp::F64Eq, back, v);
+                    let use_shadow = self.bin(BinOp::I32And, valid, same);
+                    let x = self.select(use_shadow, shadow, x);
                     let mm = mem(self, 8);
                     self.effect(Op::Store {
                         addr: a,
@@ -348,6 +412,7 @@ impl<'a> Lifter<'a> {
                 self.emit_to(FPU_TOP, Op::Const(0));
                 let z = self.c32(0);
                 self.store_native(z, 1, cpu::FPU_TAG);
+                self.store_native(z, 1, cpu::FPU_I64_VALID);
             }
             M::Fnclex => {
                 let k = self.bini(BinOp::I32And, FPU_SW, 0x7f00);
@@ -379,14 +444,29 @@ impl<'a> Lifter<'a> {
                     Some(v) => v,
                     None => bail!(),
                 };
-                self.fpush(v);
+                if i.op_kind(i.op_count() - 1) == OpKind::Register {
+                    let (exact, valid) = self.read_i64_slot(sti(i.op_register(i.op_count() - 1)));
+                    self.fpush(v);
+                    self.write_i64_slot(0, exact, valid);
+                } else {
+                    self.fpush(v);
+                }
             }
             M::Fild => {
-                let v = match self.fload_mem(i) {
-                    Some(v) => v,
-                    None => bail!(),
-                };
-                self.fpush(v);
+                if i.memory_size() == MemorySize::Int64 {
+                    let (addr, space) = self.ea(i);
+                    let exact = self.emit(Ty::I64, Op::Load { addr, mem: self.mem(8, space) });
+                    let v = self.un(UnOp::F64ConvertI64S, exact);
+                    self.fpush(v);
+                    self.set_i64_shadow(0, exact);
+                    self.set_i64_valid(0, true);
+                } else {
+                    let v = match self.fload_mem(i) {
+                        Some(v) => v,
+                        None => bail!(),
+                    };
+                    self.fpush(v);
+                }
             }
             M::Fld1 | M::Fldz | M::Fldpi | M::Fldl2e | M::Fldl2t | M::Fldlg2 | M::Fldln2 => {
                 let c = match m {
@@ -437,8 +517,28 @@ impl<'a> Lifter<'a> {
                 };
                 let a = self.st(0);
                 let b = self.st(j);
+                let xa = self.i64_shadow(0);
+                let xb = self.i64_shadow(j);
+                let mask = self.i64_valid_mask();
+                let ba = self.phys_bit(0);
+                let bb = self.phys_bit(j);
+                let both = self.bin(BinOp::I32Or, ba, bb);
+                let va = self.bin(BinOp::I32And, mask, ba);
+                let va = self.bini(BinOp::I32Ne, va, 0);
+                let vb = self.bin(BinOp::I32And, mask, bb);
+                let vb = self.bini(BinOp::I32Ne, vb, 0);
+                let zero = self.c32(0);
+                let na = self.select(vb, ba, zero);
+                let nb = self.select(va, bb, zero);
+                let keep = self.bini(BinOp::I32Xor, both, 0xff);
+                let rest = self.bin(BinOp::I32And, mask, keep);
+                let rest = self.bin(BinOp::I32Or, rest, na);
+                let rest = self.bin(BinOp::I32Or, rest, nb);
                 self.set_st(0, b);
                 self.set_st(j, a);
+                self.set_i64_shadow(0, xb);
+                self.set_i64_shadow(j, xa);
+                self.store_native(rest, 1, cpu::FPU_I64_VALID);
                 // Both registers become valid (exchanging with an empty
                 // register would raise a stack fault).
                 let z = self.c32(0);
@@ -583,7 +683,12 @@ impl<'a> Lifter<'a> {
                 let a = self.st(0);
                 let b = self.st(sti(i.op1_register()));
                 let v = self.select(c, b, a);
+                let (dst_exact, dst_valid) = self.read_i64_slot(0);
+                let (src_exact, src_valid) = self.read_i64_slot(sti(i.op_register(i.op_count() - 1)));
+                let exact = self.select(c, src_exact, dst_exact);
+                let valid = self.select(c, src_valid, dst_valid);
                 self.set_st(0, v);
+                self.write_i64_slot(0, exact, valid);
             }
             M::Fxam => {
                 let v = self.st(0);
@@ -618,6 +723,7 @@ impl<'a> Lifter<'a> {
             }
             M::Ffree | M::Ffreep => {
                 let j = sti(i.op0_register());
+                self.set_i64_valid(j, false);
                 let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
                 let t = self.bini(BinOp::I32Add, FPU_TOP, j);
                 let t = self.bini(BinOp::I32And, t, 7);
@@ -773,10 +879,19 @@ impl<'a> Lifter<'a> {
                 let v = self.bcd_value(lo, hi);
                 let f = self.un(UnOp::F64ConvertI64S, v);
                 self.fpush(f);
+                self.set_i64_shadow(0, v);
+                self.set_i64_valid(0, true);
             }
             M::Fbstp => {
                 let v = self.st(0);
-                let parts = self.bcd_parts(v);
+                let (exact, valid) = self.read_i64_slot(0);
+                let (float_ok, float_neg, float_mag) = self.bcd_parts(v);
+                let (exact_ok, exact_neg, exact_mag) = self.bcd_parts_exact(exact);
+                let parts = (
+                    self.select(valid, exact_ok, float_ok),
+                    self.select(valid, exact_neg, float_neg),
+                    self.select(valid, exact_mag, float_mag),
+                );
                 self.store_bcd(i, parts);
                 self.fpop();
             }
@@ -820,6 +935,18 @@ impl<'a> Lifter<'a> {
         let k63 = self.c64(63);
         let s = self.bin(BinOp::I64ShrU, bits, k63);
         let neg = self.un(UnOp::I32WrapI64, s);
+        (ok, neg, mag)
+    }
+
+    fn bcd_parts_exact(&mut self, x: V) -> (V, V, V) {
+        let k63 = self.c64(63);
+        let s = self.bin(BinOp::I64ShrS, x, k63);
+        let flip = self.bin(BinOp::I64Xor, x, s);
+        let mag = self.bin(BinOp::I64Sub, flip, s);
+        let lim = self.c64(1_000_000_000_000_000_000);
+        let ok = self.bin(BinOp::I64LtU, mag, lim);
+        let sign = self.bin(BinOp::I64ShrU, x, k63);
+        let neg = self.un(UnOp::I32WrapI64, sign);
         (ok, neg, mag)
     }
 
@@ -900,6 +1027,7 @@ impl<'a> Lifter<'a> {
                 self.emit_to(FPU_TOP, Op::Const(0));
                 let z = self.c32(0);
                 self.store_native(z, 1, cpu::FPU_TAG);
+                self.store_native(z, 1, cpu::FPU_I64_VALID);
             }
         } else {
             let cw = self.load(a, 2, sp);
@@ -922,6 +1050,9 @@ impl<'a> Lifter<'a> {
                 tag = self.bin(BinOp::I32Or, tag, s);
             }
             self.store_native(tag, 1, cpu::FPU_TAG);
+            let valid = self.i64_valid_mask();
+            let valid = self.bin(BinOp::I32And, valid, tag);
+            self.store_native(valid, 1, cpu::FPU_I64_VALID);
             if i.mnemonic() == M::Frstor {
                 for r in 0..8u32 {
                     let p = at(self, 28 + r * 10);

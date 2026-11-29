@@ -110,6 +110,8 @@ impl<'a> Lifter<'a> {
         self.emit_to(FPU_TOP, Op::Const(0));
         let t = self.c32(0xff);
         self.store_native(t, 1, cpu::FPU_TAG);
+        let empty = self.c32(0);
+        self.store_native(empty, 1, cpu::FPU_I64_VALID);
     }
 
     /// Operand `n` as a vector (MMX values in lane 0). Memory operands are
@@ -1040,6 +1042,7 @@ impl<'a> Lifter<'a> {
             M::Emms => {
                 let z = self.c32(0);
                 self.store_native(z, 1, cpu::FPU_TAG);
+                self.store_native(z, 1, cpu::FPU_I64_VALID);
             }
             M::Ldmxcsr => {
                 let (a, sp) = self.ea(i);
@@ -1053,32 +1056,36 @@ impl<'a> Lifter<'a> {
             }
             M::Fxsave | M::Fxsave64 => self.lift_fxsave(i, true),
             M::Fxrstor | M::Fxrstor64 => self.lift_fxsave(i, false),
-            M::Maskmovq | M::Maskmovdqu if !self.x64() => {
-                // Stores the bytes of the first register whose mask byte (in
-                // the second) has its top bit set, at ds:[edi].
-                let regs: Vec<u32> =
-                    (0..i.op_count()).filter(|&n| i.op_kind(n) == OpKind::Register).collect();
+            M::Maskmovq | M::Maskmovdqu => {
+                let size = if m == M::Maskmovdqu { 16 } else { 8 };
+                let regs: Vec<u32> = (0..i.op_count())
+                    .filter(|&n| i.op_kind(n) == OpKind::Register)
+                    .collect();
+                if regs.len() != 2 {
+                    bail!("masked store form");
+                }
                 let data = src!(regs[0]);
                 let mask = src!(regs[1]);
-                let n = if m == M::Maskmovq { 8 } else { 16 };
-                let mut a = self.copy(EDI);
-                let seg = i.memory_segment();
-                if seg == Register::FS || seg == Register::GS {
-                    let base = if seg == Register::FS { FS_BASE } else { GS_BASE };
-                    a = self.bin(BinOp::I32Add, a, base);
+                let sign_bit = self.c32(0x80);
+                let index = match i.op_kind(0) {
+                    OpKind::MemorySegDI => Register::DI,
+                    OpKind::MemorySegEDI => Register::EDI,
+                    OpKind::MemorySegRDI => Register::RDI,
+                    _ => bail!("masked store address"),
+                };
+                let base = self.implicit_addr(index, i.memory_segment());
+                for lane in 0..size {
+                    let selector = self.vop(VecOp::Extract(Lane::I8, lane), &[mask]);
+                    let cond = self.emit(Ty::I32, Op::Bin(BinOp::I32And, selector, sign_bit));
+                    let val = self.vop(VecOp::Extract(Lane::I8, lane), &[data]);
+                    let addr = self.addr_add(base, lane as u32);
+                    let mem = self.mem(1, Space::Guest);
+                    self.effect(Op::StoreIf { cond, addr, val, mem });
                 }
-                let mem = self.mem(n, Space::Guest);
-                let old = self.emit(Ty::V128, Op::Load { addr: a, mem });
-                let z = self.vzero();
-                let sel = self.vbin(VBin::I8x16GtS, z, mask);
-                let v = self.vblend(sel, data, old);
-                let val = if n == 8 { self.vop(VecOp::Extract(Lane::I64, 0), &[v]) } else { v };
-                self.effect(Op::Store { addr: a, val, mem });
                 if Self::uses_mmx(i) {
                     self.mmx_touch();
                 }
             }
-            M::Maskmovq | M::Maskmovdqu => bail!("masked stores"),
             _ => bail!("SIMD instruction not supported"),
         }
         let _ = (fault::UNSUPPORTED, MemorySize::Unknown);

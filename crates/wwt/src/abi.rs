@@ -80,7 +80,9 @@ pub mod cpu {
     /// A zero end page means the range is empty.
     pub const SMC_FIRST_PAGE: u32 = 456;
     pub const SMC_END_PAGE: u32 = 460;
-    pub const SIZE: u32 = 512;
+    pub const FPU_I64: u32 = 512;
+    pub const FPU_I64_VALID: u32 = 576;
+    pub const SIZE: u32 = 640;
 
     pub const fn gpr(i: u32) -> u32 {
         GPR + i * 4
@@ -402,6 +404,8 @@ pub fn abi_json() -> String {
         ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),
         ("SMC_END_PAGE", SMC_END_PAGE),
         ("PAGE_TLB_SLOTS", page_tlb::ALLOCATION_SLOTS),
+        ("FPU_I64", FPU_I64),
+        ("FPU_I64_VALID", FPU_I64_VALID),
         ("SIZE", SIZE),
     ]
     .into_iter()
