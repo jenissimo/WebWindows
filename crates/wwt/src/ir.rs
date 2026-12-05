@@ -793,7 +793,31 @@ pub enum Op {
 
 impl Op {
     /// Registers read by the operation.
-    pub fn uses(&self) -> Vec<V> {
+    /// Registers read by the operation, without a heap allocation for
+    /// the fixed-arity operations (the passes call this per instruction).
+    pub fn uses(&self) -> Uses {
+        match self {
+            Op::Const(_) | Op::Cond(_) | Op::Eflags => Uses::new(&[]),
+            Op::Copy(a) | Op::Un(_, a) => Uses::new(&[*a]),
+            Op::Bin(_, a, b) => Uses::new(&[*a, *b]),
+            Op::Select { cond, t, f } => Uses::new(&[*cond, *t, *f]),
+            Op::Load { addr, .. } => Uses::new(&[*addr]),
+            Op::Store { addr, val, .. } => Uses::new(&[*addr, *val]),
+            Op::StoreIf { cond, addr, val, .. } => Uses::new(&[*cond, *addr, *val]),
+            Op::AtomicRmw { addr, val, .. } => Uses::new(&[*addr, *val]),
+            Op::AtomicCmpxchg { addr, expected, new, .. } => Uses::new(&[*addr, *expected, *new]),
+            Op::MemCopy { dst, src, len } => Uses::new(&[*dst, *src, *len]),
+            Op::MemFill { dst, val, len } => Uses::new(&[*dst, *val, *len]),
+            Op::RoundPc { single, value } => Uses::new(&[*single, *value]),
+            Op::Math { a, b, .. } => Uses::new(&[*a, *b]),
+            Op::FaultIf { cond, info, .. } => Uses::new(&[*cond, *info]),
+            Op::CallHelper(_, args) | Op::Vec(_, args) if args.len() <= 4 => Uses::new(args),
+            _ => Uses::heap(self.uses_vec()),
+        }
+    }
+
+    /// Registers read by the operation.
+    pub fn uses_vec(&self) -> Vec<V> {
         match self {
             Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
             Op::Copy(a) | Op::Un(_, a) => vec![*a],
@@ -983,18 +1007,18 @@ impl Term {
         }
     }
 
-    pub fn uses(&self) -> Vec<V> {
+    pub fn uses(&self) -> Uses {
         match self {
-            Term::Branch { cond, .. } => vec![*cond],
+            Term::Branch { cond, .. } => Uses::new(&[*cond]),
             Term::Switch {
                 index, fallback, ..
-            } => vec![*index, *fallback],
+            } => Uses::new(&[*index, *fallback]),
             Term::Call {
                 target: CallTarget::Indirect(v),
                 ..
-            } => vec![*v],
-            Term::Ret(v) | Term::JmpInd(v) => vec![*v],
-            _ => vec![],
+            } => Uses::new(&[*v]),
+            Term::Ret(v) | Term::JmpInd(v) => Uses::new(&[*v]),
+            _ => Uses::new(&[]),
         }
     }
 
@@ -1429,5 +1453,55 @@ impl fmt::Display for Function {
             writeln!(f, "    {t}")?;
         }
         Ok(())
+    }
+}
+
+/// The registers an operation or terminator reads: up to four inline.
+#[derive(Debug, Clone)]
+pub struct Uses {
+    inline: [V; 4],
+    len: u8,
+    heap: Option<Vec<V>>,
+}
+
+impl Uses {
+    #[inline]
+    pub fn new(vs: &[V]) -> Uses {
+        let mut inline = [0; 4];
+        inline[..vs.len()].copy_from_slice(vs);
+        Uses { inline, len: vs.len() as u8, heap: None }
+    }
+
+    pub fn heap(vs: Vec<V>) -> Uses {
+        Uses { inline: [0; 4], len: 0, heap: Some(vs) }
+    }
+}
+
+pub struct UsesIter {
+    uses: Uses,
+    at: usize,
+}
+
+impl Iterator for UsesIter {
+    type Item = V;
+
+    #[inline]
+    fn next(&mut self) -> Option<V> {
+        let v = match &self.uses.heap {
+            Some(vs) => vs.get(self.at).copied(),
+            None => (self.at < self.uses.len as usize).then(|| self.uses.inline[self.at]),
+        };
+        self.at += 1;
+        v
+    }
+}
+
+impl IntoIterator for Uses {
+    type Item = V;
+    type IntoIter = UsesIter;
+
+    #[inline]
+    fn into_iter(self) -> UsesIter {
+        UsesIter { uses: self, at: 0 }
     }
 }

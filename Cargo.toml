@@ -62,6 +62,13 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# The translator runs on the frame path: optimize it for speed.
+[profile.release-wasm.package.wwt]
+opt-level = 3
+
+[profile.release-wasm.package.wwt-wasm]
+opt-level = 3
+
 # The native heap runs on every allocation: optimize it for speed.
 [profile.release-wasm.package.wwt-heap]
 opt-level = 3

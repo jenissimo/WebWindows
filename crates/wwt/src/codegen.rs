@@ -474,7 +474,12 @@ impl<'a> ModuleGen<'a> {
                 Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
                 _ => eflags,
             };
-            code.function(&gen_helper(h, eflags, self.lazy_conditions));
+            HELPER_BODIES.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let body = cache.entry((h, eflags, self.lazy_conditions))
+                    .or_insert_with(|| gen_helper(h, eflags, self.lazy_conditions).into_raw_body());
+                code.raw(body);
+            });
         }
         let mut residue = Vec::with_capacity(funcs.len());
         // Trapping accesses, at first by their offset in the code section's
@@ -3370,6 +3375,13 @@ fn gen_eager_condition(out: &mut Vec<W<'static>>, eflags: u32) {
 }
 
 /// `eflags`: the function index of the Eflags helper.
+// Helper bodies depend only on the helper, the Eflags index and the
+// condition set, and most modules carry the same few: encode each once per
+// thread.
+thread_local! {
+    static HELPER_BODIES: std::cell::RefCell<HashMap<(Helper, u32, u8), Vec<u8>>> = std::cell::RefCell::new(HashMap::new());
+}
+
 fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Function {
     let mut out: Vec<W<'static>> = vec![];
     let mut locals: Vec<ValType> = vec![];

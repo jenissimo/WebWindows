@@ -658,16 +658,19 @@ pub fn preempt_points(f: &Function) -> Vec<bool> {
 }
 
 pub fn analyze(f: &Function) -> Analysis {
+    analyze_cfg(f, &f.rpo(), preempt_points(f))
+}
+
+/// `analyze` with the control-flow facts precomputed (DCE keeps the CFG).
+fn analyze_cfg(f: &Function, order: &[BlockId], preempt: Vec<bool>) -> Analysis {
     let n = f.blocks.len();
-    let order = f.rpo();
-    let preempt = preempt_points(f);
     // Forward: dirty state.
     let mut dirty_in = vec![0 as StateMask; n];
     let mut dirty_end = vec![0 as StateMask; n];
     let mut changed = true;
     while changed {
         changed = false;
-        for &b in &order {
+        for &b in order {
             let blk = &f.blocks[b as usize];
             let end = *dirty_trace(blk, dirty_in[b as usize]).last().unwrap();
             dirty_end[b as usize] = end;
@@ -718,15 +721,29 @@ pub fn analyze(f: &Function) -> Analysis {
     }
     let ng = global.len();
     let mut live_in = vec![BitSet::new(ng); n];
-    let mut changed = true;
-    let post: Vec<BlockId> = order.iter().rev().copied().collect();
-    while changed {
-        changed = false;
-        for &b in &post {
-            let live = block_live_in(f, b, &dirty_in, &dirty_end, &dense, &live_in, ng, &preempt);
-            if live != live_in[b as usize] {
-                live_in[b as usize] = live;
-                changed = true;
+    // The same least fixpoint as sweeping all blocks until nothing changes:
+    // a block is recomputed only after a successor's live-in set grew.
+    let traces: Vec<Vec<StateMask>> = (0..n).map(|b| dirty_trace(&f.blocks[b], dirty_in[b])).collect();
+    let mut reachable = vec![false; n];
+    for &b in order {
+        reachable[b as usize] = true;
+    }
+    let preds = f.predecessors();
+    let mut queued = vec![false; n];
+    let mut work: std::collections::VecDeque<BlockId> = order.iter().rev().copied().collect();
+    for &b in &work {
+        queued[b as usize] = true;
+    }
+    while let Some(b) = work.pop_front() {
+        queued[b as usize] = false;
+        let live = block_live_in(f, b, &traces[b as usize], &dirty_end, &dense, &live_in, ng, &preempt);
+        if live != live_in[b as usize] {
+            live_in[b as usize] = live;
+            for &p in &preds[b as usize] {
+                if reachable[p as usize] && !queued[p as usize] {
+                    queued[p as usize] = true;
+                    work.push_back(p);
+                }
             }
         }
     }
@@ -800,7 +817,7 @@ fn term_live(
 fn block_live_in(
     f: &Function,
     b: BlockId,
-    dirty_in: &[StateMask],
+    trace: &[StateMask],
     dirty_end: &[StateMask],
     dense: &[u32],
     live_in: &[BitSet],
@@ -809,7 +826,6 @@ fn block_live_in(
 ) -> BitSet {
     let blk = &f.blocks[b as usize];
     let mut live = term_live(f, b, dirty_end[b as usize], dense, live_in, ng, preempt);
-    let trace = dirty_trace(blk, dirty_in[b as usize]);
     for (k, inst) in blk.insts.iter().enumerate().rev() {
         // Strong liveness: a pure instruction whose result is dead does not
         // make its operands live (a shift by a variable count reads the old
@@ -843,8 +859,10 @@ fn block_live_in(
 /// Removes instructions whose results are never used. Repeats until stable.
 pub fn dce(f: &mut Function) -> usize {
     let mut removed = 0;
+    let order = f.rpo();
+    let preempt = preempt_points(f);
     loop {
-        let a = analyze(f);
+        let a = analyze_cfg(f, &order, preempt.clone());
         let ng = a.global.len();
         let mut round = 0;
         for b in 0..f.blocks.len() {
