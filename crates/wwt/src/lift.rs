@@ -152,6 +152,7 @@ struct Lifter<'a> {
     /// For each GPR, the address vreg it was last loaded from in the current
     /// x86 block (used to lower jump tables reached through a register).
     loaded_from: [Option<V>; 16],
+    x87_zero_mask: bool,
     unsupported: Vec<(u64, String)>,
     extra_entries: Vec<u64>,
 }
@@ -279,6 +280,7 @@ pub fn lift_function(
         eip: entry,
         next: entry,
         loaded_from: [None; 16],
+        x87_zero_mask: false,
         unsupported: vec![],
         extra_entries: vec![],
     };
@@ -1146,6 +1148,59 @@ impl<'a> Lifter<'a> {
 
     // ---- Blocks ----------------------------------------------------------
 
+    fn lift_fragment(&mut self, instructions: &[Instruction]) -> bool {
+        for inst in instructions {
+            self.eip = inst.ip();
+            self.next = inst.next_ip();
+            if !self.lift_inst(inst) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn lift_zero_mask_fragment(&mut self, instructions: &[Instruction]) -> bool {
+        self.eip = instructions[0].ip();
+        self.next = instructions[0].next_ip();
+        let mask = self.load_native(Ty::I32,1,crate::abi::cpu::FPU_I64_VALID);
+        let zero = self.un(UnOp::I32Eqz,mask);
+        let fast = self.new_block();
+        let slow = self.new_block();
+        self.terminate(Term::Branch { cond: zero, t: fast, f: slow });
+        self.f.x87_zero_fragments += 1;
+
+        let initial_stack = self.x87_stack;
+        let initial_loads = self.loaded_from;
+        self.cur = fast;
+        self.x87_zero_mask = true;
+        let fast_continues = self.lift_fragment(instructions);
+        let fast_end = self.cur;
+
+        self.cur = slow;
+        self.x87_stack = initial_stack;
+        self.loaded_from = initial_loads;
+        self.x87_zero_mask = false;
+        let slow_continues = self.lift_fragment(instructions);
+        let slow_end = self.cur;
+
+        assert_eq!(fast_continues,slow_continues);
+        if !slow_continues {
+            return false;
+        }
+        let ends = [fast_end,slow_end];
+        // Values written by each branch are in the canonical x87 state.
+        // Reload any values used after the join from that state.
+        self.x87_stack = [None; 8];
+        self.loaded_from = [None; 16];
+        let join = self.f.new_block(self.next);
+        for b in ends {
+            self.cur = b;
+            self.terminate(Term::Jump(join));
+        }
+        self.cur = join;
+        true
+    }
+
     fn lift_block(&mut self, start: u64) {
         self.cur = self.blocks[&start];
         self.loaded_from = [None; 16];
@@ -1158,13 +1213,24 @@ impl<'a> Lifter<'a> {
             });
             return;
         }
-        for i in &insts {
-            self.eip = i.ip();
-            self.next = i.next_ip();
-            if !self.lift_inst(i) {
-                // The instruction ended the block (control flow or fault).
+        let mut remaining = insts.as_slice();
+        while !remaining.is_empty() {
+            let extent = if !self.x64() && !self.f.mem64 {
+                x87_zero_fragment_len(remaining)
+            } else {
+                0
+            };
+            let length = extent.max(1);
+            let (fragment, rest) = remaining.split_at(length);
+            let continues = if extent == 0 {
+                self.lift_fragment(fragment)
+            } else {
+                self.lift_zero_mask_fragment(fragment)
+            };
+            if !continues {
                 return;
             }
+            remaining = rest;
         }
         match fall {
             Some(n) => {
@@ -3621,4 +3687,33 @@ impl<'a> Lifter<'a> {
         }
         false
     }
+}
+
+// Straight-line fragments for the zero exact-integer mask experiment.
+// The floating forms may consume and clear slots; they create no exact payload.
+fn x87_zero_fragment_len(instructions: &[Instruction]) -> usize {
+    let (mut length, mut fpu_ops) = (0, 0);
+    for (index, inst) in instructions.iter().take(64).enumerate() {
+        use Mnemonic as M;
+        if inst.is_privileged() { break; }
+        let x87 = match inst.mnemonic() {
+            M::Fld | M::Fst | M::Fstp => inst.op0_kind() == OpKind::Register
+                || matches!(inst.memory_size(), MemorySize::Float32 | MemorySize::Float64),
+            M::Fld1 | M::Fldz | M::Fldpi | M::Fldl2e | M::Fldl2t | M::Fldlg2 | M::Fldln2
+            | M::Fadd | M::Faddp | M::Fsub | M::Fsubp | M::Fsubr | M::Fsubrp
+            | M::Fmul | M::Fmulp | M::Fdiv | M::Fdivp | M::Fdivr | M::Fdivrp
+            | M::Fxch | M::Fabs | M::Fchs | M::Fsqrt => true,
+            _ => false,
+        };
+        if x87 {
+            length = index + 1;
+            fpu_ops += 1;
+        } else if index == 0 || !matches!(inst.mnemonic(), M::Nop | M::Lea | M::Cmp | M::Test)
+            && !(matches!(inst.mnemonic(), M::Mov | M::Movsx | M::Movzx)
+                && inst.op0_kind() == OpKind::Register)
+        {
+            break;
+        }
+    }
+    if fpu_ops >= 2 { length } else { 0 }
 }

@@ -696,6 +696,8 @@ pub struct Residue {
     pub lookups: u32,
     /// Direct calls between translated functions.
     pub calls: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub x87_zero_fragments: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -787,7 +789,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let n = f.blocks.len();
         let mut g = FnGen {
             m,
-            residue: Residue::default(),
+            residue: Residue { x87_zero_fragments: f.x87_zero_fragments, ..Residue::default() },
             trap_sites: Vec::new(),
             in_fault: false,
             f,
