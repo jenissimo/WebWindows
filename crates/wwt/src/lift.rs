@@ -90,6 +90,8 @@ pub struct LiftConfig {
     pub mode: Mode,
     /// The CPU pointer is i64 (64-bit memory).
     pub mem64: bool,
+    /// Specialize eligible x87 fragments for an empty exact-integer shadow.
+    pub x87_zero_mask: bool,
     /// What lifted functions may assume across calls and returns.
     pub abi: CallAbi,
     /// Every flag-setting instruction defines the whole lazy flag state,
@@ -107,6 +109,7 @@ impl Default for LiftConfig {
             max_blocks: 4000,
             mode: Mode::X86,
             mem64: false,
+            x87_zero_mask: false,
             abi: CallAbi::default(),
             define_all_flags: false,
         }
@@ -1175,6 +1178,7 @@ impl<'a> Lifter<'a> {
         self.x87_zero_mask = true;
         let fast_continues = self.lift_fragment(instructions);
         let fast_end = self.cur;
+        let fast_loads = self.loaded_from;
 
         self.cur = slow;
         self.x87_stack = initial_stack;
@@ -1182,6 +1186,7 @@ impl<'a> Lifter<'a> {
         self.x87_zero_mask = false;
         let slow_continues = self.lift_fragment(instructions);
         let slow_end = self.cur;
+        let slow_loads = self.loaded_from;
 
         assert_eq!(fast_continues,slow_continues);
         if !slow_continues {
@@ -1191,7 +1196,12 @@ impl<'a> Lifter<'a> {
         // Values written by each branch are in the canonical x87 state.
         // Reload any values used after the join from that state.
         self.x87_stack = [None; 8];
-        self.loaded_from = [None; 16];
+        // Only an address from before the branch can dominate this join.
+        self.loaded_from = std::array::from_fn(|r| {
+            initial_loads[r].filter(|addr| {
+                fast_loads[r] == Some(*addr) && slow_loads[r] == Some(*addr)
+            })
+        });
         let join = self.f.new_block(self.next);
         for b in ends {
             self.cur = b;
@@ -1215,7 +1225,7 @@ impl<'a> Lifter<'a> {
         }
         let mut remaining = insts.as_slice();
         while !remaining.is_empty() {
-            let extent = if !self.x64() && !self.f.mem64 {
+            let extent = if self.cfg.x87_zero_mask && !self.x64() && !self.f.mem64 {
                 x87_zero_fragment_len(remaining)
             } else {
                 0
@@ -3710,7 +3720,9 @@ fn x87_zero_fragment_len(instructions: &[Instruction]) -> usize {
             fpu_ops += 1;
         } else if index == 0 || !matches!(inst.mnemonic(), M::Nop | M::Lea | M::Cmp | M::Test)
             && !(matches!(inst.mnemonic(), M::Mov | M::Movsx | M::Movzx)
-                && inst.op0_kind() == OpKind::Register)
+                && inst.op0_kind() == OpKind::Register
+                && inst.op0_register().is_gpr()
+                && (inst.op1_kind() != OpKind::Register || inst.op1_register().is_gpr()))
         {
             break;
         }

@@ -9,5 +9,8 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+x87-zero-mask = []
+
 [dependencies]
 wwt = { path = "../wwt" }

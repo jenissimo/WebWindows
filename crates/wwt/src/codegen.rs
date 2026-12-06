@@ -696,6 +696,7 @@ pub struct Residue {
     pub lookups: u32,
     /// Direct calls between translated functions.
     pub calls: u32,
+    /// Guarded fragments identified during lifting, before later IR passes.
     #[serde(skip_serializing_if = "is_zero")]
     pub x87_zero_fragments: u32,
 }
