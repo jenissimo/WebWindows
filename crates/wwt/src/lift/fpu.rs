@@ -73,6 +73,11 @@ impl<'a> Lifter<'a> {
     }
 
     pub(super) fn set_st(&mut self, i: u32, v: V) {
+        self.store_st(i, v);
+        self.set_i64_valid(i, false);
+    }
+
+    fn store_st(&mut self, i: u32, v: V) {
         self.x87_stack[i as usize] = Some(v);
         let a = self.st_addr(i);
         self.effect(Op::Store {
@@ -80,7 +85,6 @@ impl<'a> Lifter<'a> {
             val: v,
             mem: Mem::native(8, cpu::FPU_ST),
         });
-        self.set_i64_valid(i, false);
     }
 
     fn tag_update(&mut self, set: bool) {
@@ -491,7 +495,13 @@ impl<'a> Lifter<'a> {
                 match i.op0_kind() {
                     OpKind::Register => {
                         let d = sti(i.op0_register());
-                        self.set_st(d, v);
+                        if d != 0 {
+                            // Copy the exact-integer shadow along with the binary64 value.
+                            // The destination still uses the old TOP for a store that pops.
+                            let (exact, valid) = self.read_i64_slot(0);
+                            self.store_st(d, v);
+                            self.write_i64_slot(d, exact, valid);
+                        }
                         if d != 0 || m != M::Fst {
                             // fst st(i) marks the target valid.
                             let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
