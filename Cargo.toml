@@ -1,20 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/wwt",
-    "crates/wwt-cli",
-    "crates/wwt-testkit",
-    "crates/wwt-wasm",
-    "crates/wwt-heap",
-    "crates/wwt-strings",
-    "crates/d3dgpu-proto",
-    "crates/d3dgpu-emu",
-    "crates/d3dgpu-shader",
-    "crates/d3dgpu-core",
-    "crates/d3dgpu-scenes",
-    "crates/d3dgpu-web",
-    "crates/d3dgpu-dxbc",
-]
+members = ["crates/wwt","crates/wwt-wasm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -56,22 +42,11 @@ codegen-units = 4
 
 [profile.release-wasm]
 inherits = "release"
-opt-level = "s"
+# The translator runs during guest code discovery. On real 16 KiB UT2004
+# windows, optimizing for speed reduced warm translation time by 30%
+# with byte-identical emitted modules and a 110 KiB gzip increase.
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# The native heap runs on every allocation: optimize it for speed.
-[profile.release-wasm.package.wwt-heap]
-opt-level = 3
-
-# So do the native string functions.
-[profile.release-wasm.package.wwt-strings]
-opt-level = 3
-
-# The d3dgpu render core in the browser: speed over size, about 40% less
-# CPU per draw than opt-level "s" for an 11% larger module.
-[profile.release-d3dgpu]
-inherits = "release-wasm"
-opt-level = 3
