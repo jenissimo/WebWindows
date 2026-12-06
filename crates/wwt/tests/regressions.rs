@@ -84,3 +84,47 @@ fn native_try() {
     );
     assert!(text.contains("i32.const 4660") && text.contains("i32.const 22136"));
 }
+
+#[test]
+fn x87_guard_keeps_dominating_jump_table_address() {
+    use wwt::discover::{Discovery, FlatCode, JumpTable, SeedKind};
+    use wwt::ir::Term;
+    use wwt::lift::{lift_function, LiftConfig};
+
+    const BASE: u64 = 0x401000;
+    const TABLE: u64 = 0x402000;
+    let mov = [0x8b, 0x04, 0x8d, 0x00, 0x20, 0x40, 0x00]; // mov eax,[ecx*4+TABLE]
+    let fld1 = [0xd9, 0xe8];
+    let fchs = [0xd9, 0xe0];
+    for mov_in_guard in [false, true] {
+        let mut bytes = if mov_in_guard {
+            [&fld1[..], &mov, &fchs].concat()
+        } else {
+            [&mov[..], &fld1, &fchs].concat()
+        };
+        let jmp = BASE + bytes.len() as u64;
+        bytes.extend([0xff, 0xe0, 0xc3, 0xc3]); // jmp eax; ret; ret
+        let src = FlatCode { base: BASE, bytes };
+        let targets = vec![jmp + 2, jmp + 3];
+        let mut d = Discovery::new();
+        d.add_function_seed(BASE, SeedKind::Profile);
+        d.leaders.extend(&targets);
+        d.jump_tables.insert(jmp, JumpTable { base: TABLE, targets, entry_size: 4 });
+        d.explore(&src);
+
+        for x87_zero_mask in [false, true] {
+            let config = LiftConfig { x87_zero_mask, ..LiftConfig::default() };
+            let lifted = lift_function(&src, &d, BASE, &config);
+            assert!(lifted.unsupported.is_empty(), "{:?}", lifted.unsupported);
+            assert_eq!(lifted.func.x87_zero_fragments, u32::from(x87_zero_mask));
+            let dispatch = lifted.func.blocks.iter().find(|block| {
+                matches!(block.term, Term::Switch { .. } | Term::JmpInd(_))
+            }).expect("indirect jump lowered");
+            // Only the pre-guard MOV supplies a vreg that dominates both paths.
+            assert_eq!(
+                matches!(dispatch.term, Term::Switch { .. }),
+                !x87_zero_mask || !mov_in_guard
+            );
+        }
+    }
+}

@@ -1078,6 +1078,7 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// Type of every vreg, including state vregs.
     pub vtypes: Vec<Ty>,
+    pub x87_zero_fragments: u32,
     /// What the code may assume about state across calls and returns.
     pub abi: CallAbi,
 }
@@ -1192,6 +1193,7 @@ impl Function {
             blocks: vec![],
             vtypes,
             abi: CallAbi::default(),
+            x87_zero_fragments: 0,
         }
     }
 

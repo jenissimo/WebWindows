@@ -35,6 +35,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     cfg.codegen.mem_checks = mc;
     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
     cfg.lift.smc_checks = sc;
+    cfg.lift.x87_zero_mask = cfg!(feature = "x87-zero-mask");
     cfg.codegen.smc_checks = sc;
     let mode = if flags & FLAG_X64 != 0 {
         wwt::ir::Mode::X64

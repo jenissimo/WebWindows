@@ -112,25 +112,41 @@ impl<'a> Lifter<'a> {
     }
 
     fn i64_shadow(&mut self, i: u32) -> V {
+        if self.x87_zero_mask {
+            return self.c64(0);
+        }
         let a = self.st_addr(i);
         self.emit(Ty::I64, Op::Load { addr: a, mem: Mem::native(8, cpu::FPU_I64) })
     }
 
     fn set_i64_shadow(&mut self, i: u32, v: V) {
+        if self.x87_zero_mask {
+            return;
+        }
         let a = self.st_addr(i);
         self.effect(Op::Store { addr: a, val: v, mem: Mem::native(8, cpu::FPU_I64) });
     }
 
     fn i64_valid_mask(&mut self) -> V {
+        if self.x87_zero_mask {
+            return self.c32(0);
+        }
         self.load_native(Ty::I32, 1, cpu::FPU_I64_VALID)
     }
 
     fn set_i64_valid(&mut self, i: u32, set: bool) {
+        if self.x87_zero_mask {
+            assert!(!set, "exact integer producer inside x87 zero mask fragment");
+            return;
+        }
         let valid = self.c32(u32::from(set));
         self.update_i64_valid(i, valid);
     }
 
     fn update_i64_valid(&mut self, i: u32, valid: V) {
+        if self.x87_zero_mask {
+            return;
+        }
         let bit = self.phys_bit(i);
         let mask = self.i64_valid_mask();
         let inv = self.bini(BinOp::I32Xor, bit, 0xff);
@@ -553,7 +569,9 @@ impl<'a> Lifter<'a> {
                 self.set_st(j, a);
                 self.set_i64_shadow(0, xb);
                 self.set_i64_shadow(j, xa);
-                self.store_native(rest, 1, cpu::FPU_I64_VALID);
+                if !self.x87_zero_mask {
+                    self.store_native(rest, 1, cpu::FPU_I64_VALID);
+                }
                 // Both registers become valid (exchanging with an empty
                 // register would raise a stack fault).
                 let z = self.c32(0);
