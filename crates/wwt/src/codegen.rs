@@ -36,6 +36,7 @@ pub struct CodegenConfig {
     /// instruction, with the registers as last written back.
     pub mem_traps: bool,
     pub smc_checks: bool,
+    pub smc_deopt: bool,
     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
     /// memory are zero-extended; with a 32-bit memory, x86-64 addresses are
     /// checked against the guest limit and wrapped.
@@ -62,6 +63,7 @@ impl Default for CodegenConfig {
             mem_checks: true,
             mem_traps: false,
             smc_checks: true,
+            smc_deopt: false,
             mem64: false,
             guest_limit: None,
             osr: true,
@@ -154,6 +156,7 @@ pub struct ModuleGen<'a> {
     /// The x86 code, to describe trapping accesses' memory operands in
     /// `wwt.traps`.
     code: Option<&'a dyn CodeSource>,
+    smc_ranges: Vec<(u32, u32)>,
 }
 
 impl<'a> ModuleGen<'a> {
@@ -211,6 +214,7 @@ impl<'a> ModuleGen<'a> {
             natives,
             names: HashMap::new(),
             code: None,
+            smc_ranges: Vec::new(),
         }
     }
 
@@ -282,6 +286,11 @@ impl<'a> ModuleGen<'a> {
     }
 
     /// Generates the module bytes.
+    pub fn with_smc_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
+        self.smc_ranges = ranges;
+        self
+    }
+
     pub fn build(self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
         self.build_reporting(funcs, meta_json, None)
     }
@@ -547,6 +556,17 @@ impl<'a> ModuleGen<'a> {
             name: Cow::Borrowed(abi::META_SECTION),
             data: Cow::Borrowed(meta_json.as_bytes()),
         });
+        if !self.smc_ranges.is_empty() {
+            let mut data = Vec::with_capacity(self.smc_ranges.len() * 8);
+            for (start, end) in &self.smc_ranges {
+                data.extend_from_slice(&start.to_le_bytes());
+                data.extend_from_slice(&end.to_le_bytes());
+            }
+            module.section(&CustomSection {
+                name: Cow::Borrowed("wwt.smc_ranges"),
+                data: Cow::Owned(data),
+            });
+        }
         // Per function, in table order (see `Residue`).
         module.section(&CustomSection {
             name: Cow::Borrowed(abi::RESIDUE_SECTION),
@@ -739,6 +759,7 @@ struct FnGen<'g, 'a> {
     pending: Vec<(V, Inst, StateMask)>,
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
+    smc_pending: u32,
     tmp_i32b: u32,
     tmp_i64: u32,
     tmp_i64b: u32,
@@ -809,6 +830,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             use_count: vec![],
             pending: vec![],
             tmp_map: 0,
+            smc_pending: UNASSIGNED,
             tmp_i32b: 0,
             tmp_i64: 0,
             tmp_i64b: 0,
@@ -837,6 +859,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         g.fault_eip = g.new_local(m.code_type());
         g.tmp_map = g.new_local(ValType::I32);
+        if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
+            g.smc_pending = g.new_local(ValType::I32);
+        }
         g.tmp_i32b = g.new_local(ValType::I32);
         g.tmp_i64 = g.new_local(ValType::I64);
         // Scratch for 64-bit addresses, only in code that has them (keeps
@@ -2147,6 +2172,37 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// `ma` is a local holding the address in the memory's address type;
     /// with 64-bit memory it must have passed the address check (the store
     /// map covers the guest region).
+    /// Accumulate a pending code write without introducing a call at every store.
+    fn smc_note_page(&mut self, page: u32) {
+        self.emit(W::I32Const(1));
+        self.emit(W::LocalSet(self.smc_pending));
+        let end = self.tmp_map;
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::SMC_END_PAGE, 2)));
+        self.emit(W::LocalTee(end));
+        self.emit(W::I32Eqz);
+        self.emit(W::LocalGet(page));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::SMC_FIRST_PAGE, 2)));
+        self.emit(W::I32LtU);
+        self.emit(W::I32Or);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(page));
+        self.emit(W::I32Store(memarg(cpu::SMC_FIRST_PAGE, 2)));
+        self.emit(W::End);
+        self.emit(W::LocalGet(page));
+        self.emit(W::LocalGet(end));
+        self.emit(W::I32GeU);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(page));
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Add);
+        self.emit(W::I32Store(memarg(cpu::SMC_END_PAGE, 2)));
+        self.emit(W::End);
+    }
+
     fn check_code_write(&mut self, ma: u32, off: u32) {
         if self.mem64() {
             // page = (ma + off) >> 12; L1 entries are 8 bytes. A page with
@@ -2202,6 +2258,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Const(store_map::CODE as i32));
         self.emit(W::I32And);
         self.emit(W::If(BlockType::Empty));
+        if self.smc_pending != UNASSIGNED {
+            self.smc_note_page(a);
+            self.emit(W::End);
+            return;
+        }
         // l1[page] = zero_l2
         self.emit(W::LocalGet(a));
         self.emit(W::I32Const(2));
@@ -2234,7 +2295,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// 64-bit addresses (x86-64 code, or a 64-bit memory) have no fast
     /// path: the map covers only the guest region, so the address is
     /// checked first, then the map's CODE bit.
-    fn check_store(&mut self, v: V, off: u32, covered: bool, dirty: StateMask, eip: u64) {
+    fn check_store(&mut self, v: V, off: u32, size: u8, covered: bool, dirty: StateMask, eip: u64) {
         let (mem, smc) = (self.m.cfg.mem_checks, self.m.cfg.smc_checks);
         let plain = mem && !covered;
         if !smc {
@@ -2253,7 +2314,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.code_writable();
         self.emit(W::If(BlockType::Empty));
-        self.check_store_map(v, off, dirty, eip);
+        self.check_store_map(v, off, size, dirty, eip);
         if plain {
             self.emit(W::Else);
             self.check_addr(v, off, true, dirty, eip);
@@ -2269,7 +2330,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// The store-map path of a 32-bit store: one lookup; pages that need
     /// more get the precise address check and the code-write notification.
-    fn check_store_map(&mut self, v: V, off: u32, dirty: StateMask, eip: u64) {
+    fn check_store_map(&mut self, v: V, off: u32, size: u8, dirty: StateMask, eip: u64) {
         self.residue.store_maps += 1;
         let mem = self.m.cfg.mem_checks;
         let addr = self.local_of[v as usize];
@@ -2287,8 +2348,33 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // It runs only on the slow path: not a check.
             self.residue.checks -= 1;
         }
-        self.check_code_write(addr, off);
+        self.note_code_store(addr, off, size);
         self.emit(W::End);
+    }
+
+    fn note_code_store(&mut self, addr: u32, off: u32, size: u8) {
+        self.check_code_write(addr, off);
+        if self.smc_pending != UNASSIGNED && size > 1 {
+            self.emit(W::LocalGet(addr));
+            self.emit(W::I32Const(off as i32));
+            self.emit(W::I32Add);
+            self.emit(W::I32Const(0xfff));
+            self.emit(W::I32And);
+            self.emit(W::I32Const(0x1000 - size as i32));
+            self.emit(W::I32GtU);
+            self.emit(W::If(BlockType::Empty));
+            self.check_code_write(addr, off + size as u32 - 1);
+            self.emit(W::End);
+        }
+    }
+
+    fn note_nonstandard_code_store(&mut self, addr: u32, off: u32, size: u8) {
+        if self.smc_pending != UNASSIGNED {
+            self.code_writable();
+            self.emit(W::If(BlockType::Empty));
+            self.note_code_store(addr, off, size);
+            self.emit(W::End);
+        }
     }
 
     /// Whether a guest access goes without an explicit check, relying on
@@ -2399,7 +2485,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Op::Store { addr, val, mem }
                 if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
             {
-                self.check_store(*addr, mem.offset, true, dirty, inst.eip);
+                self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
                 let la = self.addr_local(*addr);
                 self.trap_addr(la, mem.offset);
                 self.get(*val);
@@ -2410,12 +2496,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Op::Store { addr, val, mem } => {
                 if mem.space == Space::Guest {
                     let covered = self.check_covered(*addr, mem.offset);
-                    self.check_store(*addr, mem.offset, covered, dirty, inst.eip);
+                    self.check_store(*addr, mem.offset, mem.size, covered, dirty, inst.eip);
                     if self.m.cfg.mem_checks {
                         self.checked(*addr, mem.offset);
                     }
                 }
                 let la = self.addr_local(*addr);
+                if mem.space == Space::Trusted {
+                    self.note_nonstandard_code_store(la, mem.offset, mem.size);
+                }
                 let vty = self.f.ty(*val);
                 if mem.atomic && mem.size > 1 {
                     self.misaligned(la, mem.offset, mem.size);
@@ -2440,6 +2529,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
                 let mut la = self.addr_local(*addr);
+                if mem.space != Space::Native {
+                    self.note_nonstandard_code_store(la, mem.offset, mem.size);
+                }
                 // The result may take over the address's local (the address
                 // dies here), but the code-write check below still needs the
                 // address. Only code with 64-bit addresses has the spare local
@@ -2496,7 +2588,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(rmw_instr(*op, mem, wide));
                     self.emit(W::End);
                 }
-                if mem.space == Space::Guest && self.m.cfg.smc_checks {
+                if mem.space == Space::Guest
+                    && self.m.cfg.smc_checks
+                    && self.smc_pending == UNASSIGNED
+                {
                     if let Some(d) = inst.dst {
                         self.set(d);
                     } else {
@@ -2519,6 +2614,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
                 let la = self.addr_local(*addr);
+                if mem.space != Space::Native {
+                    self.note_nonstandard_code_store(la, mem.offset, mem.size);
+                }
                 let ty = ty.unwrap_or(Ty::I32);
                 let (tmp, eq) = if ty == Ty::I64 {
                     (self.tmp_i64, W::I64Eq)
@@ -2659,7 +2757,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(vec_instr(op));
                 }
             }
-            Op::StoreIf { cond, addr, val, mem } => {
+            Op::SmcBarrier(next) => {
+                self.emit(W::LocalGet(self.smc_pending));
+                self.emit(W::If(BlockType::Empty));
+                self.sync(dirty);
+                self.emit(W::LocalGet(0));
+                self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
+                self.get_code(*next);
+                self.emit(W::I32Const(0));
+                self.emit(W::Call(F_FAULT));
+                self.emit(W::LocalSet(self.tmp_i32));
+                self.emit(W::I32Const(0));
+                self.emit(W::LocalSet(self.smc_pending));
+                self.emit(W::LocalGet(self.tmp_i32));
+                self.emit(W::If(BlockType::Empty));
+                self.emit(W::LocalGet(self.tmp_i32));
+                self.emit(W::Return);
+                self.emit(W::End);
+                self.emit(W::End);
+            }
+            Op::StoreIf {
+                cond,
+                addr,
+                val,
+                mem,
+            } => {
                 let local_facts = self.facts_local.len();
                 let tree_facts = self.facts_tree.len();
                 self.get(*cond);
@@ -3296,8 +3418,14 @@ fn gen_lazy_condition(out: &mut Vec<W<'static>>, mask: u8, eflags: u32) {
     out.push(W::I32ShrU);
     out.push(W::I32Const(7));
     out.push(W::I32And);
-    let branches = (0..8).map(|cc| groups.iter().position(|g| *g == cc)
-        .map_or(fallback, |i| i as u32)).collect::<Vec<_>>();
+    let branches = (0..8)
+        .map(|cc| {
+            groups
+                .iter()
+                .position(|g| *g == cc)
+                .map_or(fallback, |i| i as u32)
+        })
+        .collect::<Vec<_>>();
     out.push(W::BrTable(Cow::Owned(branches), fallback));
 
     let kinds: Vec<_> = flags::all_kinds().collect();

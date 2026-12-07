@@ -783,6 +783,8 @@ pub enum Op {
     },
     /// A 128-bit vector operation.
     Vec(VecOp, Vec<V>),
+    /// Leave the compiled stack if the completed instruction changed translated code.
+    SmcBarrier(V),
     /// Raises a fault when `cond` is non-zero, after writing back registers.
     FaultIf {
         cond: V,
@@ -798,7 +800,7 @@ impl Op {
     pub fn uses(&self) -> Uses {
         match self {
             Op::Const(_) | Op::Cond(_) | Op::Eflags => Uses::new(&[]),
-            Op::Copy(a) | Op::Un(_, a) => Uses::new(&[*a]),
+            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => Uses::new(&[*a]),
             Op::Bin(_, a, b) => Uses::new(&[*a, *b]),
             Op::Select { cond, t, f } => Uses::new(&[*cond, *t, *f]),
             Op::Load { addr, .. } => Uses::new(&[*addr]),
@@ -820,7 +822,7 @@ impl Op {
     pub fn uses_vec(&self) -> Vec<V> {
         match self {
             Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
-            Op::Copy(a) | Op::Un(_, a) => vec![*a],
+            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![*a],
             Op::Bin(_, a, b) => vec![*a, *b],
             Op::Select { cond, t, f } => vec![*cond, *t, *f],
             Op::Load { addr, .. } => vec![*addr],
@@ -846,7 +848,7 @@ impl Op {
     pub fn uses_mut(&mut self) -> Vec<&mut V> {
         match self {
             Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
-            Op::Copy(a) | Op::Un(_, a) => vec![a],
+            Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![a],
             Op::Bin(_, a, b) => vec![a, b],
             Op::Select { cond, t, f } => vec![cond, t, f],
             Op::Load { addr, .. } => vec![addr],
@@ -878,6 +880,7 @@ impl Op {
             | Op::AtomicCmpxchg { .. }
             | Op::MemCopy { .. }
             | Op::MemFill { .. }
+            | Op::SmcBarrier(_)
             | Op::FaultIf { .. } => true,
             // Checked guest loads can fault; atomic loads order memory.
             Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,
@@ -889,7 +892,7 @@ impl Op {
     /// Operations that may raise a guest fault.
     pub fn may_fault(&self) -> bool {
         match self {
-            Op::FaultIf { .. } => true,
+            Op::FaultIf { .. } | Op::SmcBarrier(_) => true,
             Op::Load { mem, .. }
             | Op::Store { mem, .. }
             | Op::StoreIf { mem, .. }
@@ -1392,6 +1395,7 @@ impl fmt::Display for Op {
             Op::StoreIf { cond, addr, val, mem } => write!(
                 f, "store_if {} {:?}[{}] = {}", VName(*cond), mem.space, VName(*addr), VName(*val),
             ),
+            Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
             Op::FaultIf { cond, code, info } => {
                 write!(
                     f,
