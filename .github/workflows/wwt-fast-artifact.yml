@@ -1,7 +1,7 @@
 name: Build pinned BottleShip fast compiler
 on:
   push:
-    branches: [ci/fast-smc-artifact-20261207]
+    branches: [ci/burnout-fast-artifact-20261207]
 permissions:
   contents: read
 jobs:
@@ -12,13 +12,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: jenissimo/bottleship
-          ref: 1170d93fea03eb1f8b903f7ac56844ea90bf34ac
+          ref: 72ed627cd7d1e7de1cae8265c39d7e500ce58ab9
           path: bottleship
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
           repository: jenissimo/WebWindows
-          ref: 1c3b0bdfcc54045dd74692163d7654ae391e107f
+          ref: e93d9d6a50753fdd7567cbd6d16e4fdddb1438df
           fetch-depth: 0
           path: bottleship/vendor/webwindows
           persist-credentials: false
@@ -31,7 +31,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
         run: |
-          git update-index --cacheinfo 160000,1c3b0bdfcc54045dd74692163d7654ae391e107f,vendor/webwindows
+          git update-index --cacheinfo 160000,e93d9d6a50753fdd7567cbd6d16e4fdddb1438df,vendor/webwindows
           git -c user.name='CI build' -c user.email='ci-build@users.noreply.github.com' commit -m 'Pin compiler source for this isolated build'
           python3 tools/build-wwt-cpu/build-fast.py "$RUNNER_TEMP/wwt-provider"
       - uses: actions/upload-artifact@v4
