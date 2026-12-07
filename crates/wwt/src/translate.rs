@@ -612,6 +612,32 @@ fn translate_discovered_reporting(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src);
+    let gen = if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
+        let mut sources = BTreeSet::new();
+        for (&start, instruction) in &d.insts {
+            sources.insert((start as u32, start as u32 + instruction.len() as u32));
+        }
+        for table in d
+            .jump_tables
+            .values()
+            .filter(|table| !table.targets.is_empty())
+        {
+            let start = table.base as u32;
+            let end = start + table.targets.len() as u32 * table.entry_size as u32;
+            sources.insert((start, end));
+        }
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for (start, end) in sources {
+            if let Some((_, previous_end)) = ranges.last_mut().filter(|r| r.1 >= start) {
+                *previous_end = (*previous_end).max(end);
+            } else {
+                ranges.push((start, end));
+            }
+        }
+        gen.with_smc_ranges(ranges)
+    } else {
+        gen
+    };
     let wasm = if let Some(progress) = progress {
         progress(PePhase::Emit, 0, total);
         gen.build_reporting(&funcs, &meta_json, Some(&mut |n| progress(PePhase::Emit, n, total)))

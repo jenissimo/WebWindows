@@ -66,6 +66,10 @@ pub mod cpu {
     pub const SCRATCH: u32 = 384;
     pub const FPU_I64: u32 = 512;
     pub const FPU_I64_VALID: u32 = 576;
+    /// Half-open range of translated pages touched by the current instruction.
+    /// A zero end means there is no pending invalidation.
+    pub const SMC_FIRST_PAGE: u32 = 580;
+    pub const SMC_END_PAGE: u32 = 584;
     pub const SIZE: u32 = 640;
 
     pub const fn gpr(i: u32) -> u32 {
@@ -190,6 +194,8 @@ pub mod fault {
     /// Not a Windows code: a general protection fault (far transfers and
     /// selector loads); the host raises ACCESS_VIOLATION [0, 0xffffffff].
     pub const GENERAL_PROTECTION: u32 = 0xE057_0005;
+    /// A guest store completed. Unwind and resume at the next guest instruction.
+    pub const SMC_RESUME: u32 = 0xE057_0008;
 }
 
 /// Flags of an access in `TRAPS_SECTION`. With `OPERAND`, the x86
@@ -236,6 +242,8 @@ pub mod store_map {
     /// The page is in the null region, is the last guest page (where an
     /// access can straddle the guest limit) or lies above the guest limit.
     pub const EDGE: u8 = 2;
+    /// A store crossing the end of this page can reach translated code.
+    pub const CODE_NEXT: u8 = 4;
 }
 
 /// Where the runtime puts its tables, as offsets from the guest limit (the
@@ -358,6 +366,8 @@ pub fn abi_json() -> String {
         ("SCRATCH", SCRATCH),
         ("FPU_I64", FPU_I64),
         ("FPU_I64_VALID", FPU_I64_VALID),
+        ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),
+        ("SMC_END_PAGE", SMC_END_PAGE),
         ("SIZE", SIZE),
     ]
     .into_iter()
@@ -403,6 +413,7 @@ pub fn abi_json() -> String {
         ("SOFTWARE_INTERRUPT", fault::SOFTWARE_INTERRUPT),
         ("ACCESS_VIOLATION_WRITE", fault::ACCESS_VIOLATION_WRITE),
         ("ACCESS_VIOLATION_EXECUTE", fault::ACCESS_VIOLATION_EXECUTE),
+        ("SMC_RESUME", fault::SMC_RESUME),
         ("GENERAL_PROTECTION", fault::GENERAL_PROTECTION),
     ]
     .into_iter()

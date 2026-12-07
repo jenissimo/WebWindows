@@ -82,6 +82,7 @@ pub struct LiftConfig {
     pub mem_checks: bool,
     /// Emit code-page checks on stores that might modify translated code.
     pub smc_checks: bool,
+    pub smc_deopt: bool,
     /// Make every guest memory access atomic (strict memory ordering).
     pub strict_ordering: bool,
     /// Upper bound on x86 basic blocks per function before splitting.
@@ -103,6 +104,7 @@ impl Default for LiftConfig {
         LiftConfig {
             mem_checks: true,
             smc_checks: true,
+            smc_deopt: false,
             strict_ordering: false,
             max_blocks: 4000,
             mode: Mode::X86,
@@ -1161,9 +1163,29 @@ impl<'a> Lifter<'a> {
         for i in &insts {
             self.eip = i.ip();
             self.next = i.next_ip();
+            let block = self.cur as usize;
+            let first_op = self.f.blocks[block].insts.len();
+            let first_new_block = self.f.blocks.len();
             if !self.lift_inst(i) {
-                // The instruction ended the block (control flow or fault).
                 return;
+            }
+            if self.cfg.smc_deopt {
+                let writes = |inst: &Inst| match inst.op {
+                    Op::Store { mem, .. }
+                    | Op::StoreIf { mem, .. }
+                    | Op::AtomicRmw { mem, .. }
+                    | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
+                    Op::MemCopy { .. } | Op::MemFill { .. } => true,
+                    _ => false,
+                };
+                if self.f.blocks[block].insts[first_op..].iter().any(writes)
+                    || self.f.blocks[first_new_block..]
+                        .iter()
+                        .any(|b| b.insts.iter().any(writes))
+                {
+                    let resume = self.ac(i.next_ip());
+                    self.effect(Op::SmcBarrier(resume));
+                }
             }
         }
         match fall {
@@ -3591,6 +3613,10 @@ impl<'a> Lifter<'a> {
                 let t = branch_target(i, 0).unwrap();
                 let r = self.ac(ret);
                 self.push_val(r, ws);
+                if self.cfg.smc_deopt {
+                    let target = self.ac(t);
+                    self.effect(Op::SmcBarrier(target));
+                }
                 if t == ret {
                     // get-PC idiom.
                     let b = self.target_block(ret);
@@ -3610,6 +3636,9 @@ impl<'a> Lifter<'a> {
                 let target = self.read_op(i, 0);
                 let r = self.ac(ret);
                 self.push_val(r, ws);
+                if self.cfg.smc_deopt {
+                    self.effect(Op::SmcBarrier(target));
+                }
                 let cont = self.target_block(ret);
                 self.terminate(Term::Call {
                     target: CallTarget::Indirect(target),
