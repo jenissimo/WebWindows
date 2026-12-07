@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: jenissimo/WebWindows
-          ref: 915eae69a611dd972fea073884fff0ee304b9140
+          ref: 1c3b0bdfcc54045dd74692163d7654ae391e107f
           fetch-depth: 0
           path: bottleship/vendor/webwindows
           persist-credentials: false
@@ -31,7 +31,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.99.0
         run: |
-          git update-index --cacheinfo 160000,915eae69a611dd972fea073884fff0ee304b9140,vendor/webwindows
+          git update-index --cacheinfo 160000,1c3b0bdfcc54045dd74692163d7654ae391e107f,vendor/webwindows
           git -c user.name='CI build' -c user.email='ci-build@users.noreply.github.com' commit -m 'Pin compiler source for this isolated build'
           python3 tools/build-wwt-cpu/build-fast.py "$RUNNER_TEMP/wwt-provider"
       - uses: actions/upload-artifact@v4
