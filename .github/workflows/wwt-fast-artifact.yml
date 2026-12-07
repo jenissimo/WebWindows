@@ -1,0 +1,40 @@
+name: Build pinned BottleShip fast compiler
+on:
+  push:
+    branches: [ci/fast-smc-artifact-20261207]
+permissions:
+  contents: read
+jobs:
+  fast-provider:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: jenissimo/bottleship
+          ref: 1170d93fea03eb1f8b903f7ac56844ea90bf34ac
+          path: bottleship
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: jenissimo/WebWindows
+          ref: 915eae69a611dd972fea073884fff0ee304b9140
+          fetch-depth: 0
+          path: bottleship/vendor/webwindows
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+          targets: wasm32-unknown-unknown
+      - name: Build with the BottleShip reproducibility script
+        working-directory: bottleship
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.0
+        run: |
+          git update-index --cacheinfo 160000,915eae69a611dd972fea073884fff0ee304b9140,vendor/webwindows
+          git -c user.name='CI build' -c user.email='ci-build@users.noreply.github.com' commit -m 'Pin compiler source for this isolated build'
+          python3 tools/build-wwt-cpu/build-fast.py "$RUNNER_TEMP/wwt-provider"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wwt-abi11-pinned-linux
+          path: ${{ runner.temp }}/wwt-provider/wwt_abi11.wasm
