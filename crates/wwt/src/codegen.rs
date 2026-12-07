@@ -37,6 +37,8 @@ pub struct CodegenConfig {
     pub mem_traps: bool,
     pub smc_checks: bool,
     pub smc_deopt: bool,
+    /// Report which guest bytes a demand translation depends on.
+    pub report_source_ranges: bool,
     /// Import a 64-bit (memory64) memory. Guest addresses narrower than the
     /// memory are zero-extended; with a 32-bit memory, x86-64 addresses are
     /// checked against the guest limit and wrapped.
@@ -64,6 +66,7 @@ impl Default for CodegenConfig {
             mem_traps: false,
             smc_checks: true,
             smc_deopt: false,
+            report_source_ranges: false,
             mem64: false,
             guest_limit: None,
             osr: true,

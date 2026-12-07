@@ -612,7 +612,7 @@ fn translate_discovered_reporting(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src);
-    let gen = if cfg.codegen.smc_deopt && meta.is_none() {
+    let gen = if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
         let mut sources = BTreeSet::new();
         for (&start, instruction) in &d.insts {
             sources.insert((start as u32, start as u32 + instruction.len() as u32));

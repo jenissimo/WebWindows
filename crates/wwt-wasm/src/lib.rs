@@ -27,6 +27,7 @@ const FLAG_X64: u32 = 4;
 const FLAG_MEM64: u32 = 8;
 const FLAG_MEM_TRAPS: u32 = 16;
 const FLAG_SMC_DEOPT: u32 = 32;
+const FLAG_SOURCE_RANGES: u32 = 64;
 
 fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let mut cfg = cfg;
@@ -40,6 +41,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let deopt = sc && flags & (FLAG_SMC_DEOPT | FLAG_X64 | FLAG_MEM64) == FLAG_SMC_DEOPT;
     cfg.lift.smc_deopt = deopt;
     cfg.codegen.smc_deopt = deopt;
+    cfg.codegen.report_source_ranges = deopt || flags & FLAG_SOURCE_RANGES != 0;
     let mode = if flags & FLAG_X64 != 0 {
         wwt::ir::Mode::X64
     } else {
