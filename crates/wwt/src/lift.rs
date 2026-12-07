@@ -1249,6 +1249,11 @@ impl<'a> Lifter<'a> {
             | M::Prefetchw
             | M::Endbr32
             | M::Endbr64 => {}
+            M::Clflush => {
+                // Guest memory is coherent. Preserve the byte operand's read-access check.
+                let (addr, _) = self.ea(i);
+                self.load(addr, 1, Space::Guest);
+            }
             M::Mov => self.lift_mov(i),
             M::Movzx | M::Movsx | M::Movsxd => {
                 let sw = self.op_width(i, 1);
