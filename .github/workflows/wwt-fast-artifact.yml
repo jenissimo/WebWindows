@@ -38,3 +38,17 @@ jobs:
         with:
           name: wwt-abi11-pinned-linux
           path: ${{ runner.temp }}/wwt-provider/wwt_abi11.wasm
+  clflush-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: jenissimo/WebWindows
+          ref: e93d9d6a50753fdd7567cbd6d16e4fdddb1438df
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+      - name: Check CLFLUSH memory and fault handling
+        run: cargo +1.99.0 test --locked -p wwt --test checks clflush_keeps_the_byte_reads_fault_mapping -- --exact
