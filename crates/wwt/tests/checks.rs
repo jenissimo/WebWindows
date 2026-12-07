@@ -19,6 +19,18 @@ fn guest_checks(code: &[u8]) -> usize {
 }
 
 #[test]
+fn clflush_keeps_the_byte_reads_fault_mapping() {
+    // clflush [esi+ecx+0x80]; ret
+    let code = [0x0f, 0xae, 0xbc, 0x0e, 0x80, 0, 0, 0, 0xc3];
+    assert_eq!(guest_checks(&code), 1);
+    let (wasm, sites) = trap_module(&code);
+    let site = sites.iter().find(|site| site.1 == 0x401000).unwrap();
+    assert_eq!(site.2 & wwt::abi::trap::WRITE, 0);
+    assert_eq!(site.3, 0x80);
+    assert!(wasmprinter::print_bytes(&wasm).unwrap().contains("i32.load8_u"));
+}
+
+#[test]
 fn nearby_loads_share_a_check() {
     // mov eax, [ecx]; add eax, [ecx+4]; add eax, [ecx+8]; ret
     assert_eq!(
