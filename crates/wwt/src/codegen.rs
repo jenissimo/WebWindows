@@ -763,6 +763,9 @@ struct FnGen<'g, 'a> {
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
     smc_pending: u32,
+    /// `cpu.CODE_WRITABLE` as of the last time host code may have run, for
+    /// functions with guest stores (see `refresh_code_writable`).
+    code_writable_local: u32,
     tmp_i32b: u32,
     tmp_i64: u32,
     tmp_i64b: u32,
@@ -797,6 +800,9 @@ struct FnGen<'g, 'a> {
     /// The same, between single-definition temporaries, scoped like
     /// `facts_tree`.
     alias_tree: Vec<(V, V, u32, u32)>,
+    /// Inside a run emitted by `pc_region`: whether this copy rounds x87 results
+    /// to 24 bits.
+    pc_mode: Option<bool>,
     /// Constant value of single-definition temporaries defined by a constant.
     const_of: Vec<Option<u32>>,
     /// Upper bound of single-definition temporaries' values, where known
@@ -834,6 +840,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             pending: vec![],
             tmp_map: 0,
             smc_pending: UNASSIGNED,
+            code_writable_local: UNASSIGNED,
             tmp_i32b: 0,
             tmp_i64: 0,
             tmp_i64b: 0,
@@ -851,6 +858,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             cur_block: 0,
             alias: vec![],
             alias_tree: vec![],
+            pc_mode: None,
             const_of: vec![],
             max_of: vec![],
         };
@@ -864,6 +872,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
         g.tmp_map = g.new_local(ValType::I32);
         if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
             g.smc_pending = g.new_local(ValType::I32);
+        }
+        let stores = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.op,
+                Op::Store { .. }
+                    | Op::StoreIf { .. }
+                    | Op::AtomicRmw { .. }
+                    | Op::AtomicCmpxchg { .. }
+                    | Op::MemCopy { .. }
+                    | Op::MemFill { .. }
+            )
+        });
+        if m.cfg.smc_checks && stores {
+            g.code_writable_local = g.new_local(ValType::I32);
         }
         g.tmp_i32b = g.new_local(ValType::I32);
         g.tmp_i64 = g.new_local(ValType::I64);
@@ -1034,6 +1056,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 (Ty::V128, _) => self.emit(W::V128Store(memarg(off, 4))),
                 (Ty::I64, _) => self.emit(W::I64Store(memarg(off, 3))),
                 (_, 2) => self.emit(W::I32Store16(memarg(off, 1))),
+                (_, 1) => self.emit(W::I32Store8(memarg(off, 0))),
                 _ => self.emit(W::I32Store(memarg(off, 2))),
             }
         }
@@ -1056,6 +1079,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 (Ty::V128, _) => self.emit(W::V128Load(memarg(off, 4))),
                 (Ty::I64, _) => self.emit(W::I64Load(memarg(off, 3))),
                 (_, 2) => self.emit(W::I32Load16U(memarg(off, 1))),
+                (_, 1) => self.emit(W::I32Load8U(memarg(off, 0))),
                 _ => self.emit(W::I32Load(memarg(off, 2))),
             }
             self.set(v);
@@ -1407,6 +1431,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
+        self.refresh_code_writable();
         if reducible {
             self.do_tree(0);
         } else {
@@ -1571,6 +1596,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         });
         self.emit(W::Return);
         self.emit(W::End);
+        self.refresh_code_writable();
         self.ctx.pop();
         self.emit(W::End);
     }
@@ -1771,6 +1797,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::End);
                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
                 self.reload(live);
+                self.refresh_code_writable();
                 self.do_branch(x, cont);
             }
             Term::Exit(addr) => {
@@ -1832,6 +1859,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(self.tmp_i32));
                 self.emit(W::Return);
                 self.emit(W::End);
+                self.refresh_code_writable();
                 self.do_branch(x, fallback);
             }
             Term::None => self.emit(W::Unreachable),
@@ -1883,50 +1911,189 @@ impl<'g, 'a> FnGen<'g, 'a> {
     // ---- Instructions ----------------------------------------------------------
 
     fn block_body(&mut self, b: BlockId) {
-        let blk = &self.f.blocks[b as usize];
+        let f = self.f;
+        let blk = &f.blocks[b as usize];
         let trace = opt::dirty_trace(blk, self.a.dirty_in[b as usize]);
         self.facts_local.clear();
         self.alias.clear();
         self.cur_block = b;
         let deferred = self.stackify(blk);
-        for (k, inst) in blk.insts.iter().enumerate() {
-            if deferred[k] {
-                self.pending
-                    .push((inst.dst.unwrap(), inst.clone(), trace[k]));
-            } else {
-                self.inst(inst, trace[k]);
+        let regions = self.pc_regions(blk);
+        let mut next = regions.iter().peekable();
+        let mut k = 0;
+        while k < blk.insts.len() {
+            if let Some(&&(first, last, single)) = next.peek() {
+                if first == k {
+                    next.next();
+                    self.pc_region(blk, &trace, &deferred, first, last, single);
+                    k = last + 1;
+                    continue;
+                }
             }
-            if let Some(d) = inst.dst {
-                // Facts and aliases about the old value of `d` are void.
-                self.facts_local.retain(|&(v, _, _)| v != d);
-                self.alias.retain(|&(t, r, _, _)| t != d && r != d);
-                if let Op::Bin(BinOp::I32Add, x, y) = inst.op {
-                    let c = (self.const_of[y as usize], self.const_of[x as usize]);
-                    let (mx, my) = (self.max_of[x as usize], self.max_of[y as usize]);
-                    let (root, off, r) = match c {
-                        (Some(c), _) => self.resolve(x, c),
-                        (None, Some(c)) => self.resolve(y, c),
-                        // A base plus a small index (an interpreter's
-                        // operand field, a byte table lookup).
-                        _ if my <= MAX_INDEX && mx > MAX_INDEX => {
-                            let (root, off, r) = self.resolve(x, 0);
-                            (root, off, r.saturating_add(my))
-                        }
-                        _ if mx <= MAX_INDEX && my > MAX_INDEX => {
-                            let (root, off, r) = self.resolve(y, 0);
-                            (root, off, r.saturating_add(mx))
-                        }
-                        _ => (d, 0, 0),
-                    };
-                    if root != d && r <= MAX_INDEX {
-                        let temp = |v: V| self.def_block[v as usize] != u32::MAX;
-                        if self.structured && temp(d) && temp(root) {
-                            self.alias_tree.push((d, root, off, r));
-                        } else {
-                            self.alias.push((d, root, off, r));
-                        }
+            self.block_inst(blk, k, &trace, &deferred);
+            k += 1;
+        }
+    }
+
+    fn block_inst(&mut self, blk: &Block, k: usize, trace: &[StateMask], deferred: &[bool]) {
+        let inst = &blk.insts[k];
+        if deferred[k] {
+            self.pending
+                .push((inst.dst.unwrap(), inst.clone(), trace[k]));
+        } else {
+            self.inst(inst, trace[k]);
+        }
+        if let Some(d) = inst.dst {
+            // Facts and aliases about the old value of `d` are void.
+            self.facts_local.retain(|&(v, _, _)| v != d);
+            self.alias.retain(|&(t, r, _, _)| t != d && r != d);
+            if let Op::Bin(BinOp::I32Add, x, y) = inst.op {
+                let c = (self.const_of[y as usize], self.const_of[x as usize]);
+                let (mx, my) = (self.max_of[x as usize], self.max_of[y as usize]);
+                let (root, off, r) = match c {
+                    (Some(c), _) => self.resolve(x, c),
+                    (None, Some(c)) => self.resolve(y, c),
+                    // A base plus a small index (an interpreter's
+                    // operand field, a byte table lookup).
+                    _ if my <= MAX_INDEX && mx > MAX_INDEX => {
+                        let (root, off, r) = self.resolve(x, 0);
+                        (root, off, r.saturating_add(my))
+                    }
+                    _ if mx <= MAX_INDEX && my > MAX_INDEX => {
+                        let (root, off, r) = self.resolve(y, 0);
+                        (root, off, r.saturating_add(mx))
+                    }
+                    _ => (d, 0, 0),
+                };
+                if root != d && r <= MAX_INDEX {
+                    let temp = |v: V| self.def_block[v as usize] != u32::MAX;
+                    if self.structured && temp(d) && temp(root) {
+                        self.alias_tree.push((d, root, off, r));
+                    } else {
+                        self.alias.push((d, root, off, r));
                     }
                 }
+            }
+        }
+    }
+
+    /// Runs of x87 results in `blk` whose precision-control tests all read one
+    /// control-word value, as (first `RoundPc`, last `RoundPc`, the first test).
+    /// A run ends where that value is redefined; runs of one are left alone.
+    fn pc_regions(&self, blk: &Block) -> Vec<(usize, usize, V)> {
+        let def = |v: V, before: usize| blk.insts[..before].iter().rposition(|i| i.dst == Some(v));
+        // The control word a test `(cw & 0x300) == 0` reads, and where it reads it.
+        let source = |single: V, at: usize| -> Option<(V, usize)> {
+            let e = def(single, at)?;
+            let Op::Un(UnOp::I32Eqz, m) = blk.insts[e].op else { return None };
+            let a = def(m, e)?;
+            let Op::Bin(BinOp::I32And, x, c) = blk.insts[a].op else { return None };
+            (self.const_of[c as usize] == Some(0x300)).then_some((x, a))
+        };
+        let mut out = vec![];
+        // (first, last, first test, control word, count)
+        let mut run: Option<(usize, usize, V, V, u32)> = None;
+        let mut close = |run: &mut Option<(usize, usize, V, V, u32)>| {
+            if let Some((first, last, single, _, n)) = run.take() {
+                if n > 1 {
+                    out.push((first, last, single));
+                }
+            }
+        };
+        for (k, inst) in blk.insts.iter().enumerate() {
+            if let Op::RoundPc { single, .. } = inst.op {
+                // The test must read the value the control word has here.
+                let cw = source(single, k)
+                    .filter(|&(cw, a)| !blk.insts[a + 1..k].iter().any(|i| i.dst == Some(cw)))
+                    .map(|(cw, _)| cw);
+                match (&mut run, cw) {
+                    (Some(r), Some(cw)) if r.3 == cw => {
+                        r.1 = k;
+                        r.4 += 1;
+                    }
+                    _ => {
+                        close(&mut run);
+                        run = cw.map(|cw| (k, k, single, cw, 1));
+                    }
+                }
+            }
+            if matches!((&run, inst.dst), (Some(r), Some(d)) if d == r.3) {
+                close(&mut run);
+            }
+        }
+        close(&mut run);
+        out
+    }
+
+    /// Emits a run from `pc_regions` twice behind one test of the control word:
+    /// one copy rounds every result to 24 bits, the other leaves them as binary64
+    /// computed them. A test per result would split straight-line float code into
+    /// one diamond per operation.
+    fn pc_region(&mut self, blk: &Block, trace: &[StateMask], deferred: &[bool], first: usize, last: usize, single: V) {
+        self.get(single);
+        self.emit(W::If(BlockType::Empty));
+        let facts = (self.facts_local.clone(), self.facts_tree.clone());
+        let aliases = (self.alias.clone(), self.alias_tree.clone());
+        let pending = self.pending.clone();
+        let residue = self.residue;
+        self.pc_mode = Some(true);
+        for k in first..=last {
+            self.block_inst(blk, k, trace, deferred);
+        }
+        (self.facts_local, self.facts_tree) = facts;
+        (self.alias, self.alias_tree) = aliases;
+        self.pending = pending;
+        self.residue = residue;
+        self.emit(W::Else);
+        self.pc_mode = Some(false);
+        for k in first..=last {
+            self.block_inst(blk, k, trace, deferred);
+        }
+        self.emit(W::End);
+        self.pc_mode = None;
+    }
+
+    /// `value` with its significand rounded to 24 bits. Rounding through binary32 is
+    /// exact when that result is a normal binary32 value or a signed zero; any other
+    /// result takes the helper.
+    fn round_significand24(&mut self, value: V) {
+        self.get(value);
+        self.emit(W::F32DemoteF64);
+        self.emit(W::F64PromoteF32);
+        self.emit(W::I64ReinterpretF64);
+        self.emit(W::I64Const(32));
+        self.emit(W::I64ShrU);
+        self.emit(W::I32WrapI64);
+        self.emit(W::I32Const(0x7fff_ffff));
+        self.emit(W::I32And);
+        self.emit(W::I32Const(0x3810_0000));
+        self.emit(W::I32Sub);
+        self.emit(W::I32Const(0x0fe0_0000));
+        self.emit(W::I32GeU);
+        self.get(value);
+        self.emit(W::I64ReinterpretF64);
+        self.emit(W::I64Const(1));
+        self.emit(W::I64Shl);
+        self.emit(W::I64Const(0));
+        self.emit(W::I64Ne);
+        self.emit(W::I32And);
+        self.emit(W::If(BlockType::Result(ValType::F64)));
+        self.get(value);
+        let fi = self.m.helper_func_index(Helper::RoundSignificand24);
+        self.emit(W::Call(fi));
+        self.emit(W::Else);
+        self.get(value);
+        self.emit(W::F32DemoteF64);
+        self.emit(W::F64PromoteF32);
+        self.emit(W::End);
+    }
+
+    /// Drops a stackified value nothing will read, with the operands it claimed.
+    fn discard_pending(&mut self, v: V) {
+        if let Some(i) = self.pending.iter().position(|&(p, _, _)| p == v) {
+            let (_, inst, _) = self.pending.remove(i);
+            for u in inst.op.uses() {
+                self.discard_pending(u);
             }
         }
     }
@@ -2327,8 +2494,26 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Pushes `cpu.CODE_WRITABLE`.
     fn code_writable(&mut self) {
+        if self.code_writable_local != UNASSIGNED {
+            self.emit(W::LocalGet(self.code_writable_local));
+            return;
+        }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::CODE_WRITABLE, 2)));
+    }
+
+    /// Re-reads `cpu.CODE_WRITABLE` into its local. Only the host changes
+    /// it, and host code runs within a function only where the function
+    /// waits for it (calls, preemption checks, natives, code-write
+    /// barriers); everywhere else the guest's stores test the local,
+    /// which the engine keeps in a register instead of reloading it around
+    /// every store that might alias the CPU struct.
+    fn refresh_code_writable(&mut self) {
+        if self.code_writable_local != UNASSIGNED {
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::CODE_WRITABLE, 2)));
+            self.emit(W::LocalSet(self.code_writable_local));
+        }
     }
 
     /// The store-map path of a 32-bit store: one lookup; pages that need
@@ -2687,44 +2872,25 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
             // The PC test comes first, so at 53 or 64 bits the rounding is off the value's
-            // dependency chain. Rounding through binary32 is exact when that result is a
-            // normal binary32 value or a signed zero; any other result takes the helper.
-            Op::RoundPc { single, value } => {
-                self.get(*single);
-                self.emit(W::If(BlockType::Result(ValType::F64)));
-                self.get(*value);
-                self.emit(W::F32DemoteF64);
-                self.emit(W::F64PromoteF32);
-                self.emit(W::I64ReinterpretF64);
-                self.emit(W::I64Const(32));
-                self.emit(W::I64ShrU);
-                self.emit(W::I32WrapI64);
-                self.emit(W::I32Const(0x7fff_ffff));
-                self.emit(W::I32And);
-                self.emit(W::I32Const(0x3810_0000));
-                self.emit(W::I32Sub);
-                self.emit(W::I32Const(0x0fe0_0000));
-                self.emit(W::I32GeU);
-                self.get(*value);
-                self.emit(W::I64ReinterpretF64);
-                self.emit(W::I64Const(1));
-                self.emit(W::I64Shl);
-                self.emit(W::I64Const(0));
-                self.emit(W::I64Ne);
-                self.emit(W::I32And);
-                self.emit(W::If(BlockType::Result(ValType::F64)));
-                self.get(*value);
-                let fi = self.m.helper_func_index(Helper::RoundSignificand24);
-                self.emit(W::Call(fi));
-                self.emit(W::Else);
-                self.get(*value);
-                self.emit(W::F32DemoteF64);
-                self.emit(W::F64PromoteF32);
-                self.emit(W::End);
-                self.emit(W::Else);
-                self.get(*value);
-                self.emit(W::End);
-            }
+            // dependency chain. Inside a `pc_region` the run was tested once.
+            Op::RoundPc { single, value } => match self.pc_mode {
+                Some(round) => {
+                    self.discard_pending(*single);
+                    if round {
+                        self.round_significand24(*value);
+                    } else {
+                        self.get(*value);
+                    }
+                }
+                None => {
+                    self.get(*single);
+                    self.emit(W::If(BlockType::Result(ValType::F64)));
+                    self.round_significand24(*value);
+                    self.emit(W::Else);
+                    self.get(*value);
+                    self.emit(W::End);
+                }
+            },
             Op::CallHelper(h, args) => {
                 for &a in args {
                     self.get(a);
@@ -2777,6 +2943,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(self.tmp_i32));
                 self.emit(W::Return);
                 self.emit(W::End);
+                self.refresh_code_writable();
                 self.emit(W::End);
             }
             Op::StoreIf {
@@ -3505,7 +3672,6 @@ fn gen_eager_condition(out: &mut Vec<W<'static>>, eflags: u32) {
     out.push(W::I32Const(0));
 }
 
-/// `eflags`: the function index of the Eflags helper.
 // Helper bodies depend only on the helper, the Eflags index and the
 // condition set, and most modules carry the same few: encode each once per
 // thread.
@@ -3513,6 +3679,7 @@ thread_local! {
     static HELPER_BODIES: std::cell::RefCell<HashMap<(Helper, u32, u8), Vec<u8>>> = std::cell::RefCell::new(HashMap::new());
 }
 
+/// `eflags`: the function index of the Eflags helper.
 fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Function {
     let mut out: Vec<W<'static>> = vec![];
     let mut locals: Vec<ValType> = vec![];

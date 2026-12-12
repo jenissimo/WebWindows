@@ -78,6 +78,11 @@ pub const FPU_SW: V = 18;
 pub const MXCSR: V = 19;
 /// xmm0..xmm7.
 pub const XMM0: V = 20;
+/// x87 tag word, one bit per physical register (set: holds a value).
+pub const FPU_TAG: V = 28;
+/// The physical x87 registers whose exact 64-bit integer (`cpu::FPU_I64`) is
+/// current, one bit each.
+pub const FPU_I64_VALID: V = 29;
 /// The CPU struct pointer (the function's parameter). Never written.
 pub const CPU: V = 31;
 /// mm0..mm7 (MMX), as i64.
@@ -155,6 +160,8 @@ pub fn state_home(v: V) -> Option<(u32, Ty)> {
         FPU_CW => (cpu::FPU_CW, Ty::I32),
         FPU_SW => (cpu::FPU_SW, Ty::I32),
         MXCSR => (cpu::MXCSR, Ty::I32),
+        FPU_TAG => (cpu::FPU_TAG, Ty::I32),
+        FPU_I64_VALID => (cpu::FPU_I64_VALID, Ty::I32),
         XMM0..=27 => (cpu::XMM + (v - XMM0) * 16, Ty::V128),
         MM0..=39 => (cpu::MMX + (v - MM0) * 8, Ty::I64),
         _ => return None,
@@ -162,10 +169,12 @@ pub fn state_home(v: V) -> Option<(u32, Ty)> {
 }
 
 /// Size in bytes of the home of a state vreg when it is narrower than its
-/// type (the x87 control and status words are 16-bit).
+/// type (the x87 control and status words are 16-bit, the tag and exact
+/// masks 8-bit).
 pub fn state_home_size(v: V, mode: Mode) -> u32 {
     match v {
         FPU_CW | FPU_SW => 2,
+        FPU_TAG | FPU_I64_VALID => 1,
         _ => match state_home_in(v, mode) {
             Some((_, Ty::V128)) => 16,
             Some((_, Ty::I64)) => 8,
@@ -178,7 +187,7 @@ pub fn state_name(v: V) -> Option<&'static str> {
     const NAMES: [&str; 32] = [
         "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "fk", "fr", "fa", "fb", "fc", "df",
         "fsbase", "gsbase", "ftop", "fcw", "fsw", "mxcsr", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
-        "xmm5", "xmm6", "xmm7", "s28", "s29", "s30", "cpu",
+        "xmm5", "xmm6", "xmm7", "ftag", "fexact", "s30", "cpu",
     ];
     const NAMES64: [&str; 16] = [
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm8", "xmm9", "xmm10", "xmm11",
@@ -1083,6 +1092,10 @@ pub struct Function {
     pub vtypes: Vec<Ty>,
     /// What the code may assume about state across calls and returns.
     pub abi: CallAbi,
+    /// Plain guest accesses fault through the engine's bounds trap
+    /// (`CodegenConfig::mem_traps`), which leaves the registers as last
+    /// written back: no state has to be current at them.
+    pub trapping_mem: bool,
 }
 
 /// What a function may assume about the machine state across its calls and
@@ -1195,6 +1208,23 @@ impl Function {
             blocks: vec![],
             vtypes,
             abi: CallAbi::default(),
+            trapping_mem: false,
+        }
+    }
+
+    /// Whether `op` may raise a fault that writes the current state back
+    /// (see `trapping_mem`).
+    pub fn faults_precisely(&self, op: &Op) -> bool {
+        match op {
+            Op::Load { addr, mem } | Op::Store { addr, mem, .. }
+                if self.trapping_mem
+                    && mem.space == Space::Guest
+                    && !mem.atomic
+                    && self.vtypes[*addr as usize] == Ty::I32 =>
+            {
+                false
+            }
+            _ => op.may_fault(),
         }
     }
 

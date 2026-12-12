@@ -11,7 +11,7 @@
 use iced_x86::{Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use super::Lifter;
-use crate::abi::{cpu, fault};
+use crate::abi::fault;
 use crate::ir::*;
 
 pub fn is_simd(i: &Instruction) -> bool {
@@ -107,11 +107,12 @@ impl<'a> Lifter<'a> {
 
     /// Marks the x87 unit as in MMX mode: top 0, all registers valid.
     fn mmx_touch(&mut self) {
+        self.x87_clear = 0;
         self.emit_to(FPU_TOP, Op::Const(0));
         let t = self.c32(0xff);
-        self.store_native(t, 1, cpu::FPU_TAG);
+        self.emit_to(FPU_TAG, Op::Copy(t));
         let empty = self.c32(0);
-        self.store_native(empty, 1, cpu::FPU_I64_VALID);
+        self.emit_to(FPU_I64_VALID, Op::Copy(empty));
     }
 
     /// Operand `n` as a vector (MMX values in lane 0). Memory operands are
@@ -1040,9 +1041,10 @@ impl<'a> Lifter<'a> {
                 self.vdst(i, r);
             }
             M::Emms => {
+                self.x87_clear = 0;
                 let z = self.c32(0);
-                self.store_native(z, 1, cpu::FPU_TAG);
-                self.store_native(z, 1, cpu::FPU_I64_VALID);
+                self.emit_to(FPU_TAG, Op::Copy(z));
+                self.emit_to(FPU_I64_VALID, Op::Copy(z));
             }
             M::Ldmxcsr => {
                 let (a, sp) = self.ea(i);
@@ -1184,7 +1186,7 @@ impl<'a> Lifter<'a> {
             let sw = self.bin(BinOp::I32Or, sw, top);
             let p = at(self, 2);
             self.store(p, sw, 2, sp);
-            let tag = self.load_native(Ty::I32, 1, cpu::FPU_TAG);
+            let tag = self.copy(FPU_TAG);
             let p = at(self, 4);
             self.store(p, tag, 1, sp);
             let z = self.c32(0);
@@ -1244,10 +1246,12 @@ impl<'a> Lifter<'a> {
             self.emit_to(FPU_TOP, Op::Copy(top));
             let p = at(self, 4);
             let tag = self.load(p, 1, sp);
-            self.store_native(tag, 1, cpu::FPU_TAG);
+            self.emit_to(FPU_TAG, Op::Copy(tag));
             let p = at(self, 24);
             let mx = self.load(p, 4, sp);
             self.emit_to(MXCSR, Op::Copy(mx));
+            // TOP was just redefined: nothing is known about the registers' exact bits.
+            self.x87_clear = 0;
             for r in 0..8u32 {
                 let p = at(self, 32 + r * 16);
                 let mem = self.mem(8, sp);

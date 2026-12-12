@@ -20,6 +20,15 @@ use crate::abi::flags as fl;
 use crate::flags::{self, E};
 use crate::ir::*;
 
+mod bits;
+mod fcmp;
+mod memfwd;
+mod x87mask;
+pub use bits::demanded_bits;
+pub use fcmp::fuse_fcmp;
+pub use memfwd::forward_memory;
+pub use x87mask::coalesce_x87_masks;
+
 // ---- Flag lowering ---------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -849,7 +858,7 @@ fn block_live_in(
                 live.insert(du as usize);
             }
         }
-        if inst.op.may_fault() {
+        if f.faults_precisely(&inst.op) {
             add_mask(
                 &mut live,
                 trace[k]
@@ -926,7 +935,7 @@ pub fn dce(f: &mut Function) -> usize {
                         live_local.insert(u);
                     }
                 }
-                if inst.op.may_fault() {
+                if f.faults_precisely(&inst.op) {
                     add_mask(
                         &mut live_g,
                         trace[k]
@@ -1099,8 +1108,15 @@ pub fn optimize(f: &mut Function, level: u32) {
     simplify(f);
     forward_x87(f);
     dce(f);
+    coalesce_x87_masks(f);
     simplify(f);
     propagate_state_copies(f);
+    fuse_fcmp(f);
+    demanded_bits(f);
+    simplify(f);
+    if forward_memory(f) > 0 {
+        simplify(f);
+    }
     fold_address_offsets(f);
     narrow(f);
     dce(f);
@@ -1122,17 +1138,71 @@ enum TopRel {
     Slot(i32),
 }
 
-/// x87 registers live in the CPU struct, addressed through the stack top
-/// (`lift::fpu`): each instruction loads its operands from there and stores
-/// its result back, and pushes and pops rewrite the tag word. Within a
-/// block the stack top is the block's starting top plus a known amount, so
-/// accesses to the same register are known for what they are: a load of a
-/// register the block already loaded or stored becomes a copy of that
-/// value, and a store that a later store to the same register replaces,
-/// with nothing in between that reads it or can fault (so a fault still
-/// sees every register as the instructions before it left them), is
-/// removed. The tag word, at a fixed offset, likewise.
-pub fn forward_x87(f: &mut Function) {
+/// Follows values relative to the block's starting stack top through a block,
+/// one instruction at a time (`step` after the instruction's operands were read).
+struct TopTrack<'c> {
+    rel: std::collections::HashMap<V, TopRel>,
+    top: Option<TopRel>,
+    consts: &'c [Option<i32>],
+}
+
+impl<'c> TopTrack<'c> {
+    fn new(consts: &'c [Option<i32>]) -> Self {
+        TopTrack { rel: Default::default(), top: Some(TopRel::Top(0)), consts }
+    }
+
+    fn get(&self, v: V) -> Option<TopRel> {
+        if v == FPU_TOP {
+            self.top
+        } else {
+            self.rel.get(&v).copied()
+        }
+    }
+
+    fn step(&mut self, inst: &Inst) {
+        let c = |v: V| self.consts.get(v as usize).copied().flatten();
+        let r = match &inst.op {
+            Op::Copy(a) => self.get(*a),
+            Op::Bin(op, a, bv) => match (op, self.get(*a), self.get(*bv), c(*bv)) {
+                (BinOp::I32Add, Some(TopRel::Top(k) | TopRel::Raw(k)), _, Some(n)) => {
+                    Some(TopRel::Raw(k + n))
+                }
+                (BinOp::I32Sub, Some(TopRel::Top(k) | TopRel::Raw(k)), _, Some(n)) => {
+                    Some(TopRel::Raw(k - n))
+                }
+                (BinOp::I32And, Some(TopRel::Top(k) | TopRel::Raw(k)), _, Some(7)) => {
+                    Some(TopRel::Top(k))
+                }
+                (BinOp::I32Shl, Some(TopRel::Top(k)), _, Some(3)) => Some(TopRel::Off(k)),
+                (BinOp::I32Add | BinOp::I64Add, _, Some(TopRel::Off(k)), _) if *a == CPU => {
+                    Some(TopRel::Slot(k))
+                }
+                (BinOp::I32Add | BinOp::I64Add, Some(TopRel::Off(k)), _, _) if *bv == CPU => {
+                    Some(TopRel::Slot(k))
+                }
+                _ => None,
+            },
+            Op::Un(UnOp::I64ExtendI32U, a) => self.get(*a).filter(|r| matches!(r, TopRel::Off(_))),
+            _ => None,
+        };
+        match inst.dst {
+            Some(FPU_TOP) => {
+                self.top = match inst.op {
+                    Op::Copy(_) => r.filter(|r| matches!(r, TopRel::Top(_))),
+                    _ => None,
+                }
+            }
+            Some(d) => {
+                if let Some(r) = r {
+                    self.rel.insert(d, r);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn i32_consts(f: &Function) -> Vec<Option<i32>> {
     let mut consts = vec![None; f.vtypes.len()];
     for b in &f.blocks {
         for inst in &b.insts {
@@ -1143,95 +1213,66 @@ pub fn forward_x87(f: &mut Function) {
             }
         }
     }
+    consts
+}
+
+/// x87 registers live in the CPU struct, addressed through the stack top
+/// (`lift::fpu`): each instruction loads its operands from there and stores
+/// its result back, and pushes and pops rewrite the tag word. Within a
+/// block the stack top is the block's starting top plus a known amount, so
+/// accesses to the same register are known for what they are: a load of a
+/// register the block already loaded or stored becomes a copy of that
+/// value, and a store that a later store to the same register replaces,
+/// with nothing in between that reads it or can fault (so a fault still
+/// sees every register as the instructions before it left them), is
+/// removed. The exact-integer shadow beside each register (`FPU_I64`,
+/// addressed through the stack top like the registers) likewise.
+pub fn forward_x87(f: &mut Function) {
+    let consts = i32_consts(f);
     for b in 0..f.blocks.len() {
         forward_x87_block(f, b, &consts);
     }
 }
 
 fn forward_x87_block(f: &mut Function, b: usize, consts: &[Option<i32>]) {
-    use std::collections::HashMap;
     const ST_END: u32 = cpu::FPU_ST + 64;
-    // Register file slots 0..8 (st(k) for k mod 8), and the tag word as 8.
-    const TAG: usize = 8;
-    let mut rel: HashMap<V, TopRel> = HashMap::new();
-    let mut top = Some(TopRel::Top(0));
+    const I64_END: u32 = cpu::FPU_I64 + 64;
+    // Register file slots 0..8 (st(k) for k mod 8) and the exact-integer
+    // shadows 8..16 beside them.
+    const SHADOW: usize = 8;
+    const SLOTS: usize = 16;
+    let mut track = TopTrack::new(consts);
     // The value each slot holds (as of the last load or store of it) and the
     // last store to it that nothing has read or depended on since.
-    let mut known: [Option<V>; 9] = [None; 9];
-    let mut pending: [Option<usize>; 9] = [None; 9];
+    let mut known: [Option<V>; SLOTS] = [None; SLOTS];
+    let mut pending: [Option<usize>; SLOTS] = [None; SLOTS];
     let mut dead = vec![false; f.blocks[b].insts.len()];
-    let c = |v: V| consts.get(v as usize).copied().flatten();
     for i in 0..f.blocks[b].insts.len() {
         let inst = &f.blocks[b].insts[i];
-        let get = |v: V, rel: &HashMap<V, TopRel>, top: Option<TopRel>| {
-            if v == FPU_TOP {
-                top
-            } else {
-                rel.get(&v).copied()
-            }
-        };
         // The slot a native access touches: Some(Some(s)) a known slot,
         // Some(None) somewhere in the x87 area, None elsewhere.
-        let slot_of =
-            |addr: V, mem: &Mem, rel: &HashMap<V, TopRel>, top| -> Option<Option<usize>> {
-                if mem.space != Space::Native {
-                    return None;
-                }
-                if let Some(TopRel::Slot(k)) = get(addr, rel, top) {
-                    return Some(
-                        (mem.offset == cpu::FPU_ST && mem.size == 8)
-                            .then(|| k.rem_euclid(8) as usize),
-                    );
-                }
-                if addr != CPU {
-                    return Some(None);
-                }
-                let (lo, hi) = (mem.offset, mem.offset + mem.size as u32);
-                if (lo, hi) == (cpu::FPU_TAG, cpu::FPU_TAG + 1) {
-                    return Some(Some(TAG));
-                }
-                let overlaps = |a: u32, b: u32| lo < b && a < hi;
-                (overlaps(cpu::FPU_TAG, cpu::FPU_TAG + 1) || overlaps(cpu::FPU_ST, ST_END))
-                    .then_some(None)
-            };
+        let slot_of = |addr: V, mem: &Mem, track: &TopTrack| -> Option<Option<usize>> {
+            if mem.space != Space::Native {
+                return None;
+            }
+            if let Some(TopRel::Slot(k)) = track.get(addr) {
+                let k = k.rem_euclid(8) as usize;
+                return Some(match (mem.offset, mem.size) {
+                    (cpu::FPU_ST, 8) => Some(k),
+                    (cpu::FPU_I64, 8) => Some(SHADOW + k),
+                    _ => None,
+                });
+            }
+            if addr != CPU {
+                return Some(None);
+            }
+            let (lo, hi) = (mem.offset, mem.offset + mem.size as u32);
+            let overlaps = |a: u32, b: u32| lo < b && a < hi;
+            (overlaps(cpu::FPU_ST, ST_END) || overlaps(cpu::FPU_I64, I64_END)).then_some(None)
+        };
         let mut replace = None;
         match &inst.op {
-            Op::Copy(a) => {
-                if let (Some(d), Some(r)) = (inst.dst, get(*a, &rel, top)) {
-                    rel.insert(d, r);
-                }
-            }
-            Op::Bin(op, a, bv) => {
-                let (ra, rb) = (get(*a, &rel, top), get(*bv, &rel, top));
-                let r = match (op, ra, rb, c(*bv)) {
-                    (BinOp::I32Add, Some(TopRel::Top(k) | TopRel::Raw(k)), _, Some(n)) => {
-                        Some(TopRel::Raw(k + n))
-                    }
-                    (BinOp::I32Sub, Some(TopRel::Top(k) | TopRel::Raw(k)), _, Some(n)) => {
-                        Some(TopRel::Raw(k - n))
-                    }
-                    (BinOp::I32And, Some(TopRel::Top(k) | TopRel::Raw(k)), _, Some(7)) => {
-                        Some(TopRel::Top(k))
-                    }
-                    (BinOp::I32Shl, Some(TopRel::Top(k)), _, Some(3)) => Some(TopRel::Off(k)),
-                    (BinOp::I32Add | BinOp::I64Add, _, Some(TopRel::Off(k)), _) if *a == CPU => {
-                        Some(TopRel::Slot(k))
-                    }
-                    (BinOp::I32Add | BinOp::I64Add, Some(TopRel::Off(k)), _, _) if *bv == CPU => {
-                        Some(TopRel::Slot(k))
-                    }
-                    _ => None,
-                };
-                if let (Some(d), Some(r)) = (inst.dst, r) {
-                    rel.insert(d, r);
-                }
-            }
-            Op::Un(UnOp::I64ExtendI32U, a) => {
-                if let (Some(d), Some(r @ TopRel::Off(_))) = (inst.dst, get(*a, &rel, top)) {
-                    rel.insert(d, r);
-                }
-            }
-            Op::Load { addr, mem } => match slot_of(*addr, mem, &rel, top) {
+            Op::Load { addr, mem } => match slot_of(*addr, mem, &track) {
                 Some(Some(s)) => {
                     match known[s] {
                         Some(v) => replace = Some(Op::Copy(v)),
@@ -1240,12 +1281,12 @@ fn forward_x87_block(f: &mut Function, b: usize, consts: &[Option<i32>]) {
                     pending[s] = None;
                 }
                 Some(None) => {
-                    known = [None; 9];
-                    pending = [None; 9];
+                    known = [None; SLOTS];
+                    pending = [None; SLOTS];
                 }
                 None => {}
             },
-            Op::Store { addr, val, mem } => match slot_of(*addr, mem, &rel, top) {
+            Op::Store { addr, val, mem } => match slot_of(*addr, mem, &track) {
                 Some(Some(s)) => {
                     if let Some(p) = pending[s] {
                         dead[p] = true;
@@ -1254,27 +1295,22 @@ fn forward_x87_block(f: &mut Function, b: usize, consts: &[Option<i32>]) {
                     known[s] = Some(*val);
                 }
                 Some(None) => {
-                    known = [None; 9];
-                    pending = [None; 9];
+                    known = [None; SLOTS];
+                    pending = [None; SLOTS];
                 }
                 None => {}
             },
             // Helpers may read or write the CPU struct.
             Op::CallHelper(..) => {
-                known = [None; 9];
-                pending = [None; 9];
+                known = [None; SLOTS];
+                pending = [None; SLOTS];
             }
             _ => {}
         }
-        if inst.op.may_fault() || matches!(&inst.op, Op::Bin(op, ..) if op.can_trap()) {
-            pending = [None; 9];
+        if f.faults_precisely(&inst.op) || matches!(&inst.op, Op::Bin(op, ..) if op.can_trap()) {
+            pending = [None; SLOTS];
         }
-        if inst.dst == Some(FPU_TOP) {
-            top = match &inst.op {
-                Op::Copy(a) => get(*a, &rel, top).filter(|r| matches!(r, TopRel::Top(_))),
-                _ => None,
-            };
-        }
+        track.step(inst);
         if let Some(op) = replace {
             f.blocks[b].insts[i].op = op;
         }

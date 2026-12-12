@@ -1911,7 +1911,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
     i32.const 0
   )
   (func $_fib@401000 (;7;) (type 0) (param i32) (result i32)
-    (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i64 i32)
+    (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i64 i32)
     local.get 0
     i32.load
     local.set 1
@@ -1936,6 +1936,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
     local.get 0
     i32.load offset=28
     local.set 8
+    local.get 0
+    i32.load offset=372
+    local.set 36
     block ;; label = @1
       block ;; label = @2
         block ;; label = @3
@@ -2026,8 +2029,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
             local.get 29
             i32.store offset=72 align=1
             local.get 6
-            local.get 14
-            i32.load offset=72 align=1
+            local.get 29
             i32.eq
             if ;; label = @5
               br 3 (;@2;)
@@ -2258,6 +2260,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                     i32.const -32
                                     return
                                   end
+                                  local.get 0
+                                  i32.load offset=372
+                                  local.set 36
                                 end
                                 br 5 (;@9;)
                               else
@@ -2774,6 +2779,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                                             local.get 0
                                                             i32.load offset=28
                                                             local.set 8
+                                                            local.get 0
+                                                            i32.load offset=372
+                                                            local.set 36
                                                             local.get 5
                                                             i32.const 92
                                                             i32.add
@@ -2848,6 +2856,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                                                   i32.const -32
                                                                   return
                                                                 end
+                                                                local.get 0
+                                                                i32.load offset=372
+                                                                local.set 36
                                                               end
                                                               br 1 (;@28;)
                                                             else
@@ -2965,6 +2976,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                                                     i32.const -32
                                                                     return
                                                                   end
+                                                                  local.get 0
+                                                                  i32.load offset=372
+                                                                  local.set 36
                                                                 end
                                                                 br 5 (;@25;)
                                                               else
@@ -3101,6 +3115,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                                             i32.const -32
                                                             return
                                                           end
+                                                          local.get 0
+                                                          i32.load offset=372
+                                                          local.set 36
                                                         end
                                                         br 4 (;@22;)
                                                       else
@@ -3201,6 +3218,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                                       i32.const -32
                                                       return
                                                     end
+                                                    local.get 0
+                                                    i32.load offset=372
+                                                    local.set 36
                                                   end
                                                   br 4 (;@19;)
                                                 else
@@ -3295,6 +3315,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                                 i32.const -32
                                                 return
                                               end
+                                              local.get 0
+                                              i32.load offset=372
+                                              local.set 36
                                             end
                                             br 4 (;@16;)
                                           else
@@ -3406,6 +3429,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                           i32.const -32
                                           return
                                         end
+                                        local.get 0
+                                        i32.load offset=372
+                                        local.set 36
                                       end
                                       br 4 (;@13;)
                                     else
@@ -3512,6 +3538,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                     i32.const -32
                                     return
                                   end
+                                  local.get 0
+                                  i32.load offset=372
+                                  local.set 36
                                 end
                                 br 4 (;@10;)
                               else
@@ -3611,6 +3640,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                                       i32.const -32
                                       return
                                     end
+                                    local.get 0
+                                    i32.load offset=372
+                                    local.set 36
                                   end
                                   br 11 (;@4;)
                                 else
@@ -3704,12 +3736,124 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 local.set 29
                 local.get 29
                 local.set 26
+                global.get 5
+                i32.load
+                local.get 0
+                i32.load offset=368
+                i32.ge_u
+                if ;; label = @7
+                  local.get 0
+                  local.get 1
+                  i32.store
+                  local.get 0
+                  local.get 2
+                  i32.store offset=4
+                  local.get 0
+                  local.get 3
+                  i32.store offset=8
+                  local.get 0
+                  local.get 4
+                  i32.store offset=12
+                  local.get 0
+                  local.get 5
+                  i32.store offset=16
+                  local.get 0
+                  local.get 6
+                  i32.store offset=20
+                  local.get 0
+                  local.get 7
+                  i32.store offset=24
+                  local.get 0
+                  local.get 8
+                  i32.store offset=28
+                  local.get 0
+                  local.get 9
+                  i32.store offset=36
+                  local.get 0
+                  local.get 10
+                  i32.store offset=40
+                  local.get 0
+                  local.get 11
+                  i32.store offset=44
+                  local.get 0
+                  local.get 12
+                  i32.store offset=48
+                  local.get 0
+                  local.get 13
+                  i32.store offset=52
+                  local.get 0
+                  i32.const 4198450
+                  call 4
+                  if ;; label = @8
+                    i32.const -32
+                    return
+                  end
+                  local.get 0
+                  i32.load offset=372
+                  local.set 36
+                end
                 local.get 29
                 i32.eqz
                 if ;; label = @7
                   local.get 0
                   i32.const 1
                   i32.store offset=364 align=1
+                  global.get 5
+                  i32.load
+                  local.get 0
+                  i32.load offset=368
+                  i32.ge_u
+                  if ;; label = @8
+                    local.get 0
+                    local.get 1
+                    i32.store
+                    local.get 0
+                    local.get 2
+                    i32.store offset=4
+                    local.get 0
+                    local.get 3
+                    i32.store offset=8
+                    local.get 0
+                    local.get 4
+                    i32.store offset=12
+                    local.get 0
+                    local.get 5
+                    i32.store offset=16
+                    local.get 0
+                    local.get 6
+                    i32.store offset=20
+                    local.get 0
+                    local.get 7
+                    i32.store offset=24
+                    local.get 0
+                    local.get 8
+                    i32.store offset=28
+                    local.get 0
+                    local.get 9
+                    i32.store offset=36
+                    local.get 0
+                    local.get 10
+                    i32.store offset=40
+                    local.get 0
+                    local.get 11
+                    i32.store offset=44
+                    local.get 0
+                    local.get 12
+                    i32.store offset=48
+                    local.get 0
+                    local.get 13
+                    i32.store offset=52
+                    local.get 0
+                    i32.const 4198400
+                    call 4
+                    if ;; label = @9
+                      i32.const -32
+                      return
+                    end
+                    local.get 0
+                    i32.load offset=372
+                    local.set 36
+                  end
                   local.get 0
                   local.get 1
                   i32.store
@@ -3923,7 +4067,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
     unreachable
   )
   (func $_start@401320 (;8;) (type 0) (param i32) (result i32)
-    (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i64 i64 i32 i32 i32 i32 i32 i64 i32)
+    (local i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i64 i64 i32 i32 i32 i32 i32 i32 i64 i32)
     block ;; label = @1
       block ;; label = @2
         block ;; label = @3
@@ -3944,6 +4088,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
               local.get 0
               i32.load offset=28
               local.set 8
+              local.get 0
+              i32.load offset=372
+              local.set 30
               block ;; label = @6
                 block ;; label = @7
                   i32.const 65536
@@ -3971,55 +4118,55 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 local.get 5
                 i32.const 4
                 i32.sub
-                local.set 20
-                local.get 20
+                local.set 23
+                local.get 23
                 local.get 6
                 i32.store align=1
-                local.get 20
+                local.get 23
                 i32.const 4
                 i32.sub
-                local.set 22
-                local.get 22
+                local.set 21
+                local.get 21
                 local.get 8
                 i32.store align=1
-                local.get 22
-                i32.const 4
-                i32.sub
-                local.set 20
-                local.get 20
-                local.get 7
-                i32.store align=1
-                local.get 20
-                i32.const 4
-                i32.sub
-                local.set 22
-                local.get 22
-                local.get 4
-                i32.store align=1
-                i32.const 0
-                local.set 4
-                local.get 22
-                i32.const 188
-                i32.sub
-                local.set 20
-                local.get 20
-                i32.const -11
-                i32.store align=1
-                i32.const 4210748
-                local.set 22
-                local.get 22
-                i32.load align=1
-                local.set 22
-                i32.const 4199225
-                local.set 21
-                local.get 20
+                local.get 21
                 i32.const 4
                 i32.sub
                 local.set 23
                 local.get 23
-                local.get 21
+                local.get 7
                 i32.store align=1
                 local.get 23
+                i32.const 4
+                i32.sub
+                local.set 21
+                local.get 21
+                local.get 4
+                i32.store align=1
+                i32.const 0
+                local.set 4
+                local.get 21
+                i32.const 188
+                i32.sub
+                local.set 23
+                local.get 23
+                i32.const -11
+                i32.store align=1
+                i32.const 4210748
+                local.set 21
+                local.get 21
+                i32.load align=1
+                local.set 21
+                i32.const 4199225
+                local.set 20
+                local.get 23
+                i32.const 4
+                i32.sub
+                local.set 22
+                local.get 22
+                local.get 20
+                i32.store align=1
+                local.get 22
                 local.set 5
                 local.get 0
                 local.get 4
@@ -4033,7 +4180,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 i32.const 1000
                 i32.ge_u
                 if ;; label = @7
-                  local.get 22
+                  local.get 21
                   return
                 end
                 local.get 0
@@ -4041,7 +4188,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 i32.const 1
                 i32.add
                 i32.store offset=376
-                local.get 22
+                local.get 21
                 local.set 26
                 local.get 0
                 local.get 26
@@ -4080,6 +4227,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 local.get 0
                 i32.load offset=16
                 local.set 5
+                local.get 0
+                i32.load offset=372
+                local.set 30
                 local.get 5
                 i32.const 4
                 i32.sub
@@ -4211,6 +4361,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 local.get 0
                 i32.load offset=16
                 local.set 5
+                local.get 0
+                i32.load offset=372
+                local.set 30
                 i32.const 102
                 local.set 1
                 local.get 5
@@ -4243,14 +4396,13 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   local.get 21
                   i32.add
                   local.set 22
-                  local.get 0
-                  i32.load offset=372
+                  local.get 30
                   if ;; label = @8
                     local.get 22
                     i32.const 111
                     i32.add
-                    local.set 30
-                    local.get 30
+                    local.set 31
+                    local.get 31
                     i32.const 12
                     i32.shr_u
                     global.get 3
@@ -4260,7 +4412,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       local.get 22
                       i32.const 111
                       i32.add
-                      local.tee 30
+                      local.tee 31
                       i32.const 65536
                       i32.sub
                       global.get 2
@@ -4275,7 +4427,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.add
                       i32.const 12
                       i32.shr_u
-                      local.tee 30
+                      local.tee 31
                       global.get 3
                       i32.add
                       i32.load8_u
@@ -4283,14 +4435,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.const 1
                       i32.and
                       if ;; label = @10
-                        local.get 30
+                        local.get 31
                         i32.const 2
                         i32.shl
                         global.get 1
                         i32.add
                         global.get 4
                         i32.store
-                        local.get 30
+                        local.get 31
                         global.get 3
                         i32.add
                         local.get 29
@@ -4303,7 +4455,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     local.get 22
                     i32.const 111
                     i32.add
-                    local.tee 30
+                    local.tee 31
                     i32.const 65536
                     i32.sub
                     global.get 2
@@ -4324,7 +4476,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   local.get 21
                   i32.const 57
                   i32.add
-                  local.tee 30
+                  local.tee 31
                   i32.const 65536
                   i32.sub
                   global.get 2
@@ -4343,27 +4495,23 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   i32.const 255
                   i32.and
                   local.set 22
+                  local.get 22
                   local.get 21
+                  i32.and
                   i32.const 255
                   i32.and
                   local.set 23
-                  local.get 23
-                  local.get 22
-                  i32.and
-                  i32.const 255
-                  i32.and
-                  local.set 21
                   i32.const 5
                   local.set 9
-                  local.get 21
-                  local.set 10
                   local.get 23
+                  local.set 10
+                  local.get 22
                   local.set 11
                   i32.const 0
                   local.set 12
                   i32.const 0
                   local.set 13
-                  local.get 21
+                  local.get 23
                   i32.const 0
                   i32.ne
                   if ;; label = @8
@@ -4404,6 +4552,9 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                         i32.const -32
                         return
                       end
+                      local.get 0
+                      i32.load offset=372
+                      local.set 30
                     end
                     br 1 (;@7;)
                   else
@@ -4412,15 +4563,15 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     i32.const 0
                     local.set 8
                     i32.const 4199396
-                    local.set 23
+                    local.set 22
                     local.get 14
                     i32.const 4
                     i32.sub
-                    local.set 21
-                    local.get 21
+                    local.set 23
                     local.get 23
+                    local.get 22
                     i32.store align=1
-                    local.get 21
+                    local.get 23
                     local.set 5
                     local.get 0
                     local.get 1
@@ -4476,11 +4627,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     local.get 0
                     i32.load offset=28
                     local.set 8
+                    local.get 0
+                    i32.load offset=372
+                    local.set 30
                     local.get 5
                     i32.const 44
                     i32.add
-                    local.set 21
-                    local.get 21
+                    local.set 23
+                    local.get 23
                     local.get 6
                     i32.store align=1
                     local.get 1
@@ -4507,55 +4661,54 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 i32.wrap_i64
                 i32.const 3
                 i32.shr_u
-                local.set 23
-                local.get 23
+                local.set 22
+                local.get 22
                 local.set 3
-                local.get 23
-                local.get 23
+                local.get 22
+                local.get 22
                 i32.const 2
                 i32.shl
                 i32.add
-                local.set 21
-                local.get 21
-                local.get 21
+                local.set 23
+                local.get 23
+                local.get 23
                 i32.add
-                local.set 21
-                local.get 21
+                local.set 23
+                local.get 23
                 local.set 6
                 local.get 7
-                local.get 21
+                local.get 23
                 i32.sub
                 i32.const 48
                 i32.add
-                local.set 22
-                local.get 22
+                local.set 21
+                local.get 21
                 local.set 1
-                local.get 22
+                local.get 21
                 i32.const 255
                 i32.and
-                local.set 21
+                local.set 23
                 local.get 5
                 local.get 15
                 i32.add
-                local.set 22
-                local.get 0
-                i32.load offset=372
+                local.set 21
+                local.get 30
                 if ;; label = @7
-                  local.get 22
+                  local.get 21
                   i32.const 67
                   i32.add
-                  local.set 30
-                  local.get 30
+                  local.set 31
+                  local.get 31
                   i32.const 12
                   i32.shr_u
                   global.get 3
                   i32.add
                   i32.load8_u
                   if ;; label = @8
-                    local.get 22
+                    local.get 21
                     i32.const 67
                     i32.add
-                    local.tee 30
+                    local.tee 31
                     i32.const 65536
                     i32.sub
                     global.get 2
@@ -4565,12 +4718,12 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       local.set 28
                       br 6 (;@3;)
                     end
-                    local.get 22
+                    local.get 21
                     i32.const 67
                     i32.add
                     i32.const 12
                     i32.shr_u
-                    local.tee 30
+                    local.tee 31
                     global.get 3
                     i32.add
                     i32.load8_u
@@ -4578,14 +4731,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     i32.const 1
                     i32.and
                     if ;; label = @9
-                      local.get 30
+                      local.get 31
                       i32.const 2
                       i32.shl
                       global.get 1
                       i32.add
                       global.get 4
                       i32.store
-                      local.get 30
+                      local.get 31
                       global.get 3
                       i32.add
                       local.get 29
@@ -4595,10 +4748,10 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     end
                   end
                 else
-                  local.get 22
+                  local.get 21
                   i32.const 67
                   i32.add
-                  local.tee 30
+                  local.tee 31
                   i32.const 65536
                   i32.sub
                   global.get 2
@@ -4609,22 +4762,22 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     br 5 (;@3;)
                   end
                 end
-                local.get 22
                 local.get 21
+                local.get 23
                 i32.store8 offset=67
                 local.get 7
                 local.set 1
-                local.get 23
+                local.get 22
                 local.set 7
                 i32.const 9
-                local.set 23
-                local.get 1
-                local.get 23
-                i32.sub
                 local.set 22
+                local.get 1
+                local.get 22
+                i32.sub
+                local.set 21
                 i32.const 515
                 local.set 9
-                local.get 22
+                local.get 21
                 local.set 10
                 local.get 1
                 local.set 11
@@ -4633,21 +4786,121 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                 i32.const 0
                 local.set 13
                 local.get 1
-                local.get 23
+                local.get 22
                 i32.gt_u
                 if ;; label = @7
                   local.get 18
                   i32.const 1
                   i32.sub
-                  local.set 22
-                  local.get 22
+                  local.set 21
+                  local.get 21
                   local.set 18
-                  local.get 22
+                  global.get 5
+                  i32.load
+                  local.get 0
+                  i32.load offset=368
+                  i32.ge_u
+                  if ;; label = @8
+                    local.get 0
+                    local.get 1
+                    i32.store
+                    local.get 0
+                    local.get 2
+                    i32.store offset=4
+                    local.get 0
+                    local.get 3
+                    i32.store offset=8
+                    local.get 0
+                    local.get 6
+                    i32.store offset=20
+                    local.get 0
+                    local.get 7
+                    i32.store offset=24
+                    local.get 0
+                    local.get 8
+                    i32.store offset=28
+                    local.get 0
+                    local.get 9
+                    i32.store offset=36
+                    local.get 0
+                    local.get 10
+                    i32.store offset=40
+                    local.get 0
+                    local.get 11
+                    i32.store offset=44
+                    local.get 0
+                    local.get 12
+                    i32.store offset=48
+                    local.get 0
+                    local.get 13
+                    i32.store offset=52
+                    local.get 0
+                    i32.const 4199408
+                    call 4
+                    if ;; label = @9
+                      i32.const -32
+                      return
+                    end
+                    local.get 0
+                    i32.load offset=372
+                    local.set 30
+                  end
+                  local.get 21
                   i32.eqz
                   if ;; label = @8
                     local.get 0
                     i32.const 1
                     i32.store offset=364 align=1
+                    global.get 5
+                    i32.load
+                    local.get 0
+                    i32.load offset=368
+                    i32.ge_u
+                    if ;; label = @9
+                      local.get 0
+                      local.get 1
+                      i32.store
+                      local.get 0
+                      local.get 2
+                      i32.store offset=4
+                      local.get 0
+                      local.get 3
+                      i32.store offset=8
+                      local.get 0
+                      local.get 6
+                      i32.store offset=20
+                      local.get 0
+                      local.get 7
+                      i32.store offset=24
+                      local.get 0
+                      local.get 8
+                      i32.store offset=28
+                      local.get 0
+                      local.get 9
+                      i32.store offset=36
+                      local.get 0
+                      local.get 10
+                      i32.store offset=40
+                      local.get 0
+                      local.get 11
+                      i32.store offset=44
+                      local.get 0
+                      local.get 12
+                      i32.store offset=48
+                      local.get 0
+                      local.get 13
+                      i32.store offset=52
+                      local.get 0
+                      i32.const 4199200
+                      call 4
+                      if ;; label = @10
+                        i32.const -32
+                        return
+                      end
+                      local.get 0
+                      i32.load offset=372
+                      local.set 30
+                    end
                     local.get 0
                     local.get 1
                     i32.store
@@ -4689,8 +4942,8 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   local.get 5
                   i32.const 44
                   i32.add
-                  local.set 23
-                  local.get 23
+                  local.set 22
+                  local.get 22
                   i32.load align=1
                   local.set 16
                   local.get 16
@@ -4698,20 +4951,20 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   local.get 5
                   i32.const 44
                   i32.add
-                  local.set 23
-                  local.get 23
+                  local.set 22
+                  local.get 22
                   local.get 4
                   i32.store align=1
                   local.get 5
                   i32.const 68
                   i32.add
-                  local.set 23
+                  local.set 22
                   local.get 5
                   i32.const 112
                   i32.add
                   local.set 17
                   local.get 2
-                  local.get 23
+                  local.get 22
                   i32.add
                   local.set 2
                   local.get 17
@@ -4722,7 +4975,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   local.set 7
                   loop ;; label = @8
                     local.get 2
-                    local.tee 30
+                    local.tee 31
                     i32.const 65536
                     i32.sub
                     global.get 2
@@ -4734,43 +4987,42 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     end
                     local.get 2
                     i32.load8_u
-                    local.set 23
-                    local.get 23
+                    local.set 22
+                    local.get 22
                     local.set 3
                     local.get 5
                     i32.const 68
                     i32.add
-                    local.set 22
-                    local.get 22
+                    local.set 21
+                    local.get 21
                     local.set 4
                     local.get 1
                     i32.const 1
                     i32.add
-                    local.set 21
-                    local.get 21
-                    local.set 1
+                    local.set 23
                     local.get 23
+                    local.set 1
+                    local.get 22
                     i32.const 255
                     i32.and
                     local.set 20
-                    local.get 21
+                    local.get 23
                     i32.const -1
                     i32.add
-                    local.set 23
-                    local.get 0
-                    i32.load offset=372
+                    local.set 22
+                    local.get 30
                     if ;; label = @9
-                      local.get 23
-                      local.set 30
-                      local.get 30
+                      local.get 22
+                      local.set 31
+                      local.get 31
                       i32.const 12
                       i32.shr_u
                       global.get 3
                       i32.add
                       i32.load8_u
                       if ;; label = @10
-                        local.get 23
-                        local.tee 30
+                        local.get 22
+                        local.tee 31
                         i32.const 65536
                         i32.sub
                         global.get 2
@@ -4780,10 +5032,10 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                           local.set 28
                           br 10 (;@1;)
                         end
-                        local.get 23
+                        local.get 22
                         i32.const 12
                         i32.shr_u
-                        local.tee 30
+                        local.tee 31
                         global.get 3
                         i32.add
                         i32.load8_u
@@ -4791,14 +5043,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                         i32.const 1
                         i32.and
                         if ;; label = @11
-                          local.get 30
+                          local.get 31
                           i32.const 2
                           i32.shl
                           global.get 1
                           i32.add
                           global.get 4
                           i32.store
-                          local.get 30
+                          local.get 31
                           global.get 3
                           i32.add
                           local.get 29
@@ -4808,8 +5060,8 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                         end
                       end
                     else
-                      local.get 23
-                      local.tee 30
+                      local.get 22
+                      local.tee 31
                       i32.const 65536
                       i32.sub
                       global.get 2
@@ -4820,7 +5072,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                         br 9 (;@1;)
                       end
                     end
-                    local.get 23
+                    local.get 22
                     local.get 20
                     i32.store8
                     local.get 2
@@ -4830,21 +5082,21 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     i32.sub
                     local.set 2
                     local.get 3
-                    local.get 22
+                    local.get 21
                     i32.sub
-                    local.set 23
+                    local.set 22
                     i32.const 515
                     local.set 9
-                    local.get 23
+                    local.get 22
                     local.set 10
                     local.get 3
                     local.set 11
-                    local.get 22
+                    local.get 21
                     local.set 12
                     i32.const 0
                     local.set 13
                     local.get 3
-                    local.get 22
+                    local.get 21
                     i32.ne
                     if ;; label = @9
                       global.get 5
@@ -4896,52 +5148,54 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                           i32.const -32
                           return
                         end
+                        local.get 0
+                        i32.load offset=372
+                        local.set 30
                       end
                       br 1 (;@8;)
                     else
                       local.get 5
                       i32.const 44
                       i32.add
-                      local.set 22
-                      local.get 22
+                      local.set 21
+                      local.get 21
                       i32.load align=1
-                      local.set 22
+                      local.set 21
                       local.get 5
                       i32.const 52
                       i32.add
-                      local.set 23
-                      local.get 23
-                      local.set 1
-                      local.get 22
-                      local.get 15
-                      i32.add
                       local.set 22
                       local.get 22
+                      local.set 1
+                      local.get 21
+                      local.get 15
+                      i32.add
+                      local.set 21
+                      local.get 21
                       local.set 4
                       i32.const 10
                       local.set 20
                       local.get 5
-                      local.get 22
+                      local.get 21
                       i32.add
-                      local.set 21
-                      local.get 0
-                      i32.load offset=372
+                      local.set 23
+                      local.get 30
                       if ;; label = @10
-                        local.get 21
+                        local.get 23
                         i32.const 112
                         i32.add
-                        local.set 30
-                        local.get 30
+                        local.set 31
+                        local.get 31
                         i32.const 12
                         i32.shr_u
                         global.get 3
                         i32.add
                         i32.load8_u
                         if ;; label = @11
-                          local.get 21
+                          local.get 23
                           i32.const 112
                           i32.add
-                          local.tee 30
+                          local.tee 31
                           i32.const 65536
                           i32.sub
                           global.get 2
@@ -4951,12 +5205,12 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                             local.set 28
                             br 11 (;@1;)
                           end
-                          local.get 21
+                          local.get 23
                           i32.const 112
                           i32.add
                           i32.const 12
                           i32.shr_u
-                          local.tee 30
+                          local.tee 31
                           global.get 3
                           i32.add
                           i32.load8_u
@@ -4964,14 +5218,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                           i32.const 1
                           i32.and
                           if ;; label = @12
-                            local.get 30
+                            local.get 31
                             i32.const 2
                             i32.shl
                             global.get 1
                             i32.add
                             global.get 4
                             i32.store
-                            local.get 30
+                            local.get 31
                             global.get 3
                             i32.add
                             local.get 29
@@ -4981,10 +5235,10 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                           end
                         end
                       else
-                        local.get 21
+                        local.get 23
                         i32.const 112
                         i32.add
-                        local.tee 30
+                        local.tee 31
                         i32.const 65536
                         i32.sub
                         global.get 2
@@ -4995,46 +5249,46 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                           br 10 (;@1;)
                         end
                       end
-                      local.get 21
+                      local.get 23
                       local.get 20
                       i32.store8 offset=112
-                      local.get 22
+                      local.get 21
                       i32.const 1
                       i32.add
-                      local.set 21
-                      local.get 21
+                      local.set 23
+                      local.get 23
                       local.set 4
                       local.get 5
                       i32.const 12
                       i32.add
-                      local.set 22
+                      local.set 21
+                      local.get 21
                       local.get 22
-                      local.get 23
                       i32.store align=1
                       local.get 5
                       i32.const 40
                       i32.add
-                      local.set 22
-                      local.get 22
+                      local.set 21
+                      local.get 21
                       i32.load align=1
-                      local.set 22
-                      local.get 22
+                      local.set 21
+                      local.get 21
                       local.set 1
                       i32.const 0
-                      local.set 23
+                      local.set 22
                       local.get 5
                       i32.const 16
                       i32.add
                       local.set 20
                       local.get 20
-                      local.get 23
+                      local.get 22
                       i32.store align=1
                       local.get 5
                       i32.const 8
                       i32.add
                       local.set 20
                       local.get 20
-                      local.get 21
+                      local.get 23
                       i32.store align=1
                       local.get 5
                       i32.const 4
@@ -5051,11 +5305,11 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       local.get 5
                       i32.const 4
                       i32.sub
-                      local.set 21
-                      local.get 21
+                      local.set 23
+                      local.get 23
                       local.get 20
                       i32.store align=1
-                      local.get 21
+                      local.get 23
                       local.set 5
                       local.get 0
                       local.get 1
@@ -5087,7 +5341,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.const 1000
                       i32.ge_u
                       if ;; label = @10
-                        local.get 22
+                        local.get 21
                         return
                       end
                       local.get 0
@@ -5095,7 +5349,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.const 1
                       i32.add
                       i32.store offset=376
-                      local.get 22
+                      local.get 21
                       local.set 26
                       local.get 0
                       local.get 26
@@ -5131,20 +5385,23 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       local.get 0
                       i32.load offset=16
                       local.set 5
+                      local.get 0
+                      i32.load offset=372
+                      local.set 30
                       i32.const 10
                       local.set 1
                       local.get 5
                       i32.const 20
                       i32.sub
-                      local.set 22
-                      i32.const 4199554
                       local.set 21
-                      local.get 22
+                      i32.const 4199554
+                      local.set 23
+                      local.get 21
                       i32.const 4
                       i32.sub
                       local.set 20
                       local.get 20
-                      local.get 21
+                      local.get 23
                       i32.store align=1
                       local.get 20
                       local.set 5
@@ -5187,44 +5444,35 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       local.get 0
                       i32.load offset=16
                       local.set 5
+                      local.get 0
+                      i32.load offset=372
+                      local.set 30
                       local.get 1
                       i32.const 55
                       i32.ne
                       i32.const 255
                       i32.and
-                      local.set 21
-                      local.get 1
-                      i32.const -256
-                      i32.and
-                      local.set 20
-                      local.get 20
-                      local.get 21
-                      i32.or
-                      local.set 1
-                      local.get 1
-                      i32.const 255
-                      i32.and
-                      local.set 20
-                      local.get 20
+                      local.set 23
+                      local.get 23
                       local.set 1
                       local.get 5
-                      local.get 20
+                      local.get 23
                       i32.store align=1
                       i32.const 4210744
-                      local.set 20
-                      local.get 20
+                      local.set 23
+                      local.get 23
                       i32.load align=1
-                      local.set 20
+                      local.set 23
                       i32.const 4199572
-                      local.set 21
+                      local.set 20
                       local.get 5
                       i32.const 4
                       i32.sub
-                      local.set 22
-                      local.get 22
+                      local.set 21
                       local.get 21
+                      local.get 20
                       i32.store align=1
-                      local.get 22
+                      local.get 21
                       local.set 5
                       local.get 0
                       local.get 1
@@ -5238,7 +5486,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.const 1000
                       i32.ge_u
                       if ;; label = @10
-                        local.get 20
+                        local.get 23
                         return
                       end
                       local.get 0
@@ -5246,7 +5494,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.const 1
                       i32.add
                       i32.store offset=376
-                      local.get 20
+                      local.get 23
                       local.set 26
                       local.get 0
                       local.get 26
@@ -5279,6 +5527,26 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                         local.get 26
                         return
                       end
+                      local.get 0
+                      i32.load offset=372
+                      local.set 30
+                      global.get 5
+                      i32.load
+                      local.get 0
+                      i32.load offset=368
+                      i32.ge_u
+                      if ;; label = @10
+                        local.get 0
+                        i32.const 4199584
+                        call 4
+                        if ;; label = @11
+                          i32.const -32
+                          return
+                        end
+                        local.get 0
+                        i32.load offset=372
+                        local.set 30
+                      end
                       i32.const 4199584
                       return
                     end
@@ -5302,7 +5570,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
             local.get 0
             i32.const -531169277
             local.get 28
-            local.get 30
+            local.get 31
             call 0
             return
           end
@@ -5321,7 +5589,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
           local.get 0
           i32.const -1073741819
           local.get 28
-          local.get 30
+          local.get 31
           call 0
           return
         end
@@ -5349,7 +5617,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
         local.get 0
         i32.const -531169277
         local.get 28
-        local.get 30
+        local.get 31
         call 0
         return
       end
@@ -5380,7 +5648,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
       local.get 0
       i32.const -1073741819
       local.get 28
-      local.get 30
+      local.get 31
       call 0
       return
     end
@@ -5411,11 +5679,11 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
     local.get 0
     i32.const -531169277
     local.get 28
-    local.get 30
+    local.get 31
     call 0
     return
   )
   (@custom "wwt.funcs" (after code) "\02\00\00\00\00\10@\00 \13@\00")
   (@custom "wwt.meta" (after code) "{\22abi_version\22:11,\22image\22:{\22mode\22:\22X86\22,\22machine\22:332,\22image_base\22:4194304,\22preferred_base\22:4194304,\22size_of_image\22:24576,\22size_of_headers\22:1024,\22entry\22:4199200,\22is_dll\22:false,\22subsystem\22:3,\22stack_reserve\22:2097152,\22stack_commit\22:4096,\22heap_reserve\22:1048576,\22sections\22:[{\22name\22:\22.text\22,\22virtual_address\22:4096,\22virtual_size\22:1200,\22raw_offset\22:1024,\22raw_size\22:1536,\22characteristics\22:1610612768},{\22name\22:\22.rdata\22,\22virtual_address\22:8192,\22virtual_size\22:20,\22raw_offset\22:2560,\22raw_size\22:512,\22characteristics\22:1073741888},{\22name\22:\22.eh_fram\22,\22virtual_address\22:12288,\22virtual_size\22:184,\22raw_offset\22:3072,\22raw_size\22:512,\22characteristics\22:1073741888},{\22name\22:\22.idata\22,\22virtual_address\22:16384,\22virtual_size\22:144,\22raw_offset\22:3584,\22raw_size\22:512,\22characteristics\22:3221225536},{\22name\22:\22.reloc\22,\22virtual_address\22:20480,\22virtual_size\22:16,\22raw_offset\22:4096,\22raw_size\22:512,\22characteristics\22:1107296320}],\22imports\22:[{\22dll\22:\22KERNEL32.dll\22,\22name\22:{\22Name\22:{\22hint\22:353,\22name\22:\22ExitProcess\22}},\22iat_rva\22:16440},{\22dll\22:\22KERNEL32.dll\22,\22name\22:{\22Name\22:{\22hint\22:730,\22name\22:\22GetStdHandle\22}},\22iat_rva\22:16444},{\22dll\22:\22KERNEL32.dll\22,\22name\22:{\22Name\22:{\22hint\22:1538,\22name\22:\22WriteFile\22}},\22iat_rva\22:16448}],\22exports\22:[],\22tls\22:null,\22has_relocations\22:true},\22report\22:{\22functions\22:2,\22blocks\22:58,\22x86_instructions\22:363,\22wasm_bytes\22:0,\22seeds\22:{\22Call\22:1,\22Entry\22:1},\22unsupported\22:[],\22jump_tables\22:0,\22flag_free_returns\22:2}}")
-  (@custom "wwt.residue" (after code) "[{\22state_stores\22:146,\22flag_stores\22:50,\22state_loads\22:14,\22checks\22:0,\22store_maps\22:0,\22lookups\22:0,\22calls\22:1},{\22state_stores\22:52,\22flag_stores\22:15,\22state_loads\22:17,\22checks\22:6,\22store_maps\22:4,\22lookups\22:4,\22calls\22:2}]")
+  (@custom "wwt.residue" (after code) "[{\22state_stores\22:172,\22flag_stores\22:60,\22state_loads\22:14,\22checks\22:0,\22store_maps\22:0,\22lookups\22:0,\22calls\22:1},{\22state_stores\22:74,\22flag_stores\22:25,\22state_loads\22:17,\22checks\22:6,\22store_maps\22:4,\22lookups\22:4,\22calls\22:2}]")
 )

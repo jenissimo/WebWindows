@@ -111,6 +111,10 @@ pub struct Discovery {
     /// memory operands, `lea`), filled before tables are read without a
     /// bound: a table ends where code refers to the next thing.
     pub data_refs: HashSet<u64>,
+    /// Code addresses stored in the image's data (relocation targets,
+    /// pointers found by a scan): code reachable through pointers, from
+    /// this module or another.
+    pub address_taken: HashSet<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

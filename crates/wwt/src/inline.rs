@@ -1,4 +1,4 @@
-//! Inlining of small leaf functions into their callers.
+//! Inlining of small functions into their callers.
 //!
 //! A translated call costs far more than an x86 one: the caller writes its
 //! dirty registers back to the CPU struct, the callee loads what it reads
@@ -14,8 +14,11 @@
 //! check after a real call does. Faults inside the inlined code report the
 //! callee's instruction addresses and the full register state.
 //!
-//! Only leaf callees are inlined: no calls, tail jumps or indirect jumps,
-//! whose continuations would otherwise go through the dispatcher.
+//! Callees may make calls of their own, which keep their checks: the call
+//! comes back into the inlined body, now in the caller's frame. Callees with
+//! tail jumps or indirect jumps are not inlined: those leave the caller's
+//! frame, and its return would then reach its own caller's check unexpected
+//! and go through the dispatcher.
 
 use std::collections::HashMap;
 
@@ -34,19 +37,26 @@ fn size(f: &Function) -> usize {
     f.blocks.iter().map(|b| b.insts.len() + 1).sum()
 }
 
-/// Whether `f` can be inlined: every way out of it is a return or a fault.
-fn is_leaf(f: &Function) -> bool {
+/// Whether `f` can be inlined: every way out of it is a return or a fault,
+/// and every call comes back into it.
+fn is_inlinable(f: &Function) -> bool {
     f.blocks.iter().all(|b| {
         matches!(
             b.term,
-            Term::Jump(_) | Term::Branch { .. } | Term::Ret(_) | Term::Fault { .. } | Term::None
+            Term::Jump(_)
+                | Term::Branch { .. }
+                | Term::Call { .. }
+                | Term::Ret(_)
+                | Term::Fault { .. }
+                | Term::None
         )
     })
 }
 
-/// Inlines leaf callees into their callers across `funcs`. Returns the
-/// indexes of the functions that changed (they need optimizing again).
-pub fn inline_leaves(funcs: &mut [Function]) -> Vec<usize> {
+/// Inlines small callees into their callers across `funcs`, one level deep
+/// (from the bodies before inlining). Returns the indexes of the functions
+/// that changed (they need optimizing again).
+pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
     let mut sites: HashMap<u64, usize> = HashMap::new();
     for f in funcs.iter() {
         for b in &f.blocks {
@@ -63,7 +73,7 @@ pub fn inline_leaves(funcs: &mut [Function]) -> Vec<usize> {
         .iter()
         .filter(|g| {
             let n = size(g);
-            is_leaf(g)
+            is_inlinable(g)
                 && (n <= SMALL
                     || (n <= MEDIUM && sites.get(&g.entry).copied().unwrap_or(0) <= FEW_SITES))
         })
@@ -72,7 +82,7 @@ pub fn inline_leaves(funcs: &mut [Function]) -> Vec<usize> {
     let mut changed = vec![];
     for (i, f) in funcs.iter_mut().enumerate() {
         let mut any = false;
-        // Call sites present before inlining (inlined code has no calls).
+        // Call sites present before inlining.
         let calls: Vec<BlockId> = (0..f.blocks.len() as BlockId)
             .filter(|&b| matches!(f.blocks[b as usize].term, Term::Call { target: CallTarget::Direct(t), .. } if inlinable.contains_key(&t) && t != f.entry))
             .collect();
@@ -226,7 +236,7 @@ mod tests {
     fn inlines_a_leaf() {
         let (f, g) = caller_and_callee();
         let mut funcs = vec![f, g];
-        let changed = inline_leaves(&mut funcs);
+        let changed = inline_calls(&mut funcs);
         assert_eq!(changed, vec![0]);
         let f = &funcs[0];
         assert!(matches!(f.blocks[0].term, Term::Jump(2)));
@@ -246,10 +256,33 @@ mod tests {
     }
 
     #[test]
-    fn leaves_non_leaves_alone() {
+    fn leaves_callees_with_tail_jumps_alone() {
         let (f, mut g) = caller_and_callee();
         g.blocks[0].term = Term::Exit(0x3000);
         let mut funcs = vec![f, g];
-        assert!(inline_leaves(&mut funcs).is_empty());
+        assert!(inline_calls(&mut funcs).is_empty());
+    }
+
+    /// g: call h; (cont) ret. Its call now continues in f's copy of g.
+    #[test]
+    fn inlines_a_callee_that_calls() {
+        let (f, mut g) = caller_and_callee();
+        let ret = g.blocks[0].term.clone();
+        let cont = g.new_block(0x2008);
+        g.blocks[cont as usize].term = ret;
+        g.blocks[0].term = Term::Call {
+            target: CallTarget::Direct(0x3000),
+            ret: 0x2008,
+            cont,
+        };
+        let mut funcs = vec![f, g];
+        assert_eq!(inline_calls(&mut funcs), vec![0]);
+        let f = &funcs[0];
+        assert!(matches!(f.blocks[0].term, Term::Jump(2)));
+        assert!(matches!(
+            f.blocks[2].term,
+            Term::Call { target: CallTarget::Direct(0x3000), ret: 0x2008, cont: 3 }
+        ));
+        assert!(matches!(f.blocks[3].term, Term::Branch { t: 1, .. }));
     }
 }

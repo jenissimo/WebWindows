@@ -59,8 +59,7 @@ function 0x401000:
     v108 = I32Sub ebp, v105
     ecx = v108
     store4.trusted+0x48 [v71], v108
-    v116 = load4.trusted+0x48 [v71]
-    v729 = I32Eq ebp, v116
+    v729 = I32Eq ebp, v108
     br v729 ? b3 : b4
   b3 @0x401309:
     v123 = I32Add edx, esi
@@ -735,11 +734,9 @@ function 0x401320:
     v175 = I32Add v149, v165
     v178 = load1+0x39 [v175]
     eax = v178
-    v179 = const 0xff
-    v180 = I32And v178, v179
     v181 = const 0xff
     v182 = I32And v178, v181
-    v183 = I32And v182, v180
+    v183 = I32And v182, v178
     v184 = const 0xff
     v185 = I32And v183, v184
     fk = const 0x5
@@ -899,13 +896,8 @@ function 0x401320:
   b11 @0x401482:
     v340 = const 0x37
     v361 = I32Ne eax, v340
-    v344 = const 0xff
-    v345 = I32And v361, v344
-    v346 = const 0xffffff00
-    v347 = I32And eax, v346
-    eax = I32Or v347, v345
     v348 = const 0xff
-    v349 = I32And eax, v348
+    v349 = I32And v361, v348
     eax = v349
     store4.trusted [esp], v349
     v352 = const 0x404038

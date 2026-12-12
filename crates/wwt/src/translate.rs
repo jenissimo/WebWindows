@@ -41,8 +41,7 @@ pub struct Config {
     pub c_abi: Option<bool>,
     /// Look for evidence that the module's code never reads the flags
     /// across calls and returns, and assume so where it holds (see
-    /// `prove_flags_abi`). Set for programs (not DLLs, whose callers are
-    /// unknown).
+    /// `prove_flags_abi`). Set for images other than Wine's own.
     pub prove_flags_abi: bool,
     /// Replace ntdll's heap functions with the host's native heap
     /// (`builtin::NATIVE_HEAP`); applies to ntdll.dll only.
@@ -93,6 +92,12 @@ impl Config {
 
     pub fn mode(&self) -> Mode {
         self.lift.mode
+    }
+
+    /// Plain guest accesses rely on the engine's bounds trap (code
+    /// generation's `trap_access`).
+    pub fn trapping_mem(&self) -> bool {
+        self.codegen.mem_traps && self.codegen.mem_checks && !self.codegen.mem64
     }
 }
 
@@ -281,6 +286,7 @@ fn discover_pe_reporting(
             }
         }
     }
+    d.address_taken.extend(candidates.iter().map(|&(v, _)| v));
     for (v, kind) in candidates {
         if !d.insts.contains_key(&v) {
             d.add_function_seed(v, kind);
@@ -368,7 +374,7 @@ pub fn translate_pe_with_progress(
     match cfg.c_abi {
         Some(true) => cfg.lift.abi = CallAbi::c(),
         None if pe.is_wine_builtin() => cfg.lift.abi = CallAbi::c(),
-        None => cfg.prove_flags_abi = !pe.is_dll(),
+        None => cfg.prove_flags_abi = true,
         Some(false) => {}
     }
     cfg.lift.define_all_flags = cfg.lift.abi.flags_dead_at_ret || cfg.prove_flags_abi;
@@ -531,7 +537,7 @@ fn translate_discovered_reporting(
             let builtin = name
                 .and_then(|n| crate::builtin::Builtin::by_name(n))
                 .filter(|_| cfg.builtins);
-            let f = match (native, builtin) {
+            let mut f = match (native, builtin) {
                 (Some(n), _) => crate::builtin::native_body(entry, n, cfg.lift.mem64),
                 (None, Some(b)) => crate::builtin::body(entry, b, cfg.lift.mem64),
                 (None, None) => {
@@ -548,6 +554,7 @@ fn translate_discovered_reporting(
                     }
                 }
             };
+            f.trapping_mem = cfg.trapping_mem();
             funcs.push(f);
             if funcs.len() % 64 == 0 {
                 if let Some(progress) = &mut progress {
@@ -579,7 +586,28 @@ fn translate_discovered_reporting(
         for f in &mut funcs {
             opt::lower_flags(f);
         }
-        report.flag_free_returns = prove_flags_abi(&mut funcs, reading);
+        // A DLL's functions are also called by other modules, which may read
+        // the flags they return with: those whose address leaves the module
+        // (exports, pointers in data, entries found at run time). Without
+        // relocations its pointers are unknown: all of them.
+        let outside = meta.filter(|m| m.is_dll).map(|m| {
+            if !m.has_relocations || d.address_taken.is_empty() {
+                return funcs.iter().map(|f| f.entry).collect();
+            }
+            let mut out: HashSet<u64> = d.address_taken.iter().copied().collect();
+            out.extend(m.exports.iter().filter_map(|ex| match ex.target {
+                ExportTarget::Rva(rva) => Some(m.image_base + rva as u64),
+                _ => None,
+            }));
+            out.extend(
+                d.seed_kinds
+                    .iter()
+                    .filter(|(_, &k)| k == SeedKind::Profile)
+                    .map(|(&va, _)| va),
+            );
+            out
+        });
+        report.flag_free_returns = prove_flags_abi(&mut funcs, reading, outside.as_ref());
     }
     for (index, f) in funcs.iter_mut().enumerate() {
         opt::optimize(f, cfg.opt_level);
@@ -591,7 +619,7 @@ fn translate_discovered_reporting(
         }
     }
     if cfg.opt_level > 0 && cfg.inline {
-        for i in crate::inline::inline_leaves(&mut funcs) {
+        for i in crate::inline::inline_calls(&mut funcs) {
             opt::optimize(&mut funcs[i], cfg.opt_level);
         }
     }
@@ -743,14 +771,17 @@ fn call_through_import_stubs(funcs: &mut [Function]) {
 /// Lazy flag state, which the C calling convention leaves dead across calls.
 const FLAGS: [u32; 5] = crate::ir::FLAG_STATE;
 
-/// For a program's functions (lifted, not yet optimized): finds the callees
+/// For a module's functions (lifted, not yet optimized): finds the callees
 /// that never need the flags on entry, so calls to them need not write the
 /// flags back, and the functions whose callers never read the flags they
 /// return with (as Delphi's runtime has its callers do), whose returns then
 /// skip writing them back too. That holds of almost all compiled C, where
 /// it saves the flag write-backs and often the flag computations
 /// themselves. A program's functions are called by the program itself or by
-/// system code, which never reads the flags after a call. Returns how many
+/// system code, which never reads the flags after a call. A DLL's are also
+/// called by other modules, whose reads are not seen here: `outside` lists
+/// the entries other modules can reach, which keep the flags they return
+/// with, as do functions the module never calls itself. Returns how many
 /// functions return without writing the flags back.
 ///
 /// Callees are found from the optimistic start (all of them) by removing
@@ -758,7 +789,11 @@ const FLAGS: [u32; 5] = crate::ir::FLAG_STATE;
 /// needs them only through its own callees is removed as well; returns
 /// likewise, from all of them flag-free, until no caller reads the flags
 /// after a call to a function assumed not to write them back.
-pub fn prove_flags_abi(funcs: &mut [Function], reading_slots: HashSet<u64>) -> usize {
+pub fn prove_flags_abi(
+    funcs: &mut [Function],
+    reading_slots: HashSet<u64>,
+    outside: Option<&HashSet<u64>>,
+) -> usize {
     let n = funcs.len();
     let index: HashMap<u64, usize> = funcs
         .iter()
@@ -822,7 +857,12 @@ pub fn prove_flags_abi(funcs: &mut [Function], reading_slots: HashSet<u64>) -> u
         // needs the flags, and, through tail jumps, the functions those
         // leave through. (Calls and jumps through import slots reach other
         // modules, whose returns are not decided here.)
-        let mut observed = vec![false; n];
+        let mut observed: Vec<bool> = match outside {
+            None => vec![false; n],
+            Some(o) => (0..n)
+                .map(|i| o.contains(&funcs[i].entry) || callers[i].is_empty())
+                .collect(),
+        };
         let mut any = false;
         for (i, f) in funcs.iter().enumerate() {
             for (b, blk) in f.blocks.iter().enumerate() {
@@ -948,6 +988,7 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
     d.explore(&src);
     let lifted = lift_function(&src, &d, base, &cfg.lift);
     let mut f = lifted.func;
+    f.trapping_mem = cfg.trapping_mem();
     opt::optimize(&mut f, cfg.opt_level);
     (f, lifted.unsupported)
 }
