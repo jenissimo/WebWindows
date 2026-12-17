@@ -832,7 +832,15 @@ fn block_live_in(
             }
         }
         if inst.op.may_fault() {
-            add_mask(&mut live, trace[k] & if matches!(inst.op, Op::SmcBarrier(_)) { ALL_STATE } else { FAULT_SYNC });
+            add_mask(
+                &mut live,
+                trace[k]
+                    & if matches!(inst.op, Op::SmcBarrier(_)) {
+                        ALL_STATE
+                    } else {
+                        FAULT_SYNC
+                    },
+            );
         }
     }
     live
@@ -899,7 +907,15 @@ pub fn dce(f: &mut Function) -> usize {
                     }
                 }
                 if inst.op.may_fault() {
-                    add_mask(&mut live_g, trace[k] & if matches!(inst.op, Op::SmcBarrier(_)) { ALL_STATE } else { FAULT_SYNC });
+                    add_mask(
+                        &mut live_g,
+                        trace[k]
+                            & if matches!(inst.op, Op::SmcBarrier(_)) {
+                                ALL_STATE
+                            } else {
+                                FAULT_SYNC
+                            },
+                    );
                 }
             }
             if round > 0 {

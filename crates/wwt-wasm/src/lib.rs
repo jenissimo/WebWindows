@@ -198,7 +198,9 @@ pub extern "C" fn wwt_kernel_code64() -> *mut u8 {
 }
 
 #[no_mangle]
-pub extern "C" fn wwt_pe_aot_policy_version() -> u32 { 2 }
+pub extern "C" fn wwt_pe_aot_policy_version() -> u32 {
+    2
+}
 
 #[no_mangle]
 pub extern "C" fn wwt_abi() -> *mut u8 {

@@ -1,0 +1,55 @@
+name: BottleShip WWT
+
+on:
+  pull_request:
+    branches: [bottleship/protected]
+  push:
+    branches: [bottleship/protected]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bottleship-wwt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  protected:
+    name: Protected i386 provider
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run compiler unit tests in the CPU-only workspace
+        run: cargo test --locked --workspace --lib
+      - name: Build the BottleShip provider
+        run: cargo build --locked -p wwt-wasm --target wasm32-unknown-unknown --profile release-wasm
+      - name: Check out the pinned BottleShip host
+        uses: actions/checkout@v7
+        with:
+          repository: jenissimo/bottleship
+          ref: 03a9a865ecd55816174d3ef6104957d16fda683e
+          path: bottleship
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Run BottleShip tests with the newly built Wasm
+        working-directory: bottleship
+        run: |
+          install -m 644 "$GITHUB_WORKSPACE/target/wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm" public/wwt-provider/wwt_wasm.wasm
+          bun install --frozen-lockfile
+          bun test tools/tests/wwt-cpu.test.ts \
+            tools/tests/wwt-instruction-coverage.test.ts \
+            tools/tests/wwt-maskmov.test.ts \
+            tools/tests/wwt-x87-qword-copy.test.ts

@@ -789,7 +789,9 @@ pub enum Op {
     /// A 128-bit vector operation.
     Vec(VecOp, Vec<V>),
     /// Checks the mapped pages covering instruction bytes at Inst::eip.
-    CheckFetch { size: u8 },
+    CheckFetch {
+        size: u8,
+    },
     /// Leave the compiled stack after a completed instruction invalidated code.
     SmcBarrier(V),
     /// Raises a fault when `cond` is non-zero, after writing back registers.
@@ -810,7 +812,9 @@ impl Op {
             Op::Select { cond, t, f } => vec![*cond, *t, *f],
             Op::Load { addr, .. } => vec![*addr],
             Op::Store { addr, val, .. } => vec![*addr, *val],
-            Op::StoreIf { cond, addr, val, .. } => vec![*cond, *addr, *val],
+            Op::StoreIf {
+                cond, addr, val, ..
+            } => vec![*cond, *addr, *val],
             Op::AtomicRmw { addr, val, .. } => vec![*addr, *val],
             Op::AtomicCmpxchg {
                 addr,
@@ -836,7 +840,9 @@ impl Op {
             Op::Select { cond, t, f } => vec![cond, t, f],
             Op::Load { addr, .. } => vec![addr],
             Op::Store { addr, val, .. } => vec![addr, val],
-            Op::StoreIf { cond, addr, val, .. } => vec![cond, addr, val],
+            Op::StoreIf {
+                cond, addr, val, ..
+            } => vec![cond, addr, val],
             Op::AtomicRmw { addr, val, .. } => vec![addr, val],
             Op::AtomicCmpxchg {
                 addr,
@@ -867,7 +873,9 @@ impl Op {
             | Op::SmcBarrier(_)
             | Op::FaultIf { .. } => true,
             // Checked guest loads can fault; atomic loads order memory.
-            Op::Load { mem, .. } => mem.atomic || matches!(mem.space, Space::Guest | Space::GuardedTrusted),
+            Op::Load { mem, .. } => {
+                mem.atomic || matches!(mem.space, Space::Guest | Space::GuardedTrusted)
+            }
             Op::Bin(op, _, _) => op.can_trap(),
             _ => false,
         }
@@ -881,7 +889,9 @@ impl Op {
             | Op::Store { mem, .. }
             | Op::StoreIf { mem, .. }
             | Op::AtomicRmw { mem, .. }
-            | Op::AtomicCmpxchg { mem, .. } => matches!(mem.space, Space::Guest | Space::GuardedTrusted),
+            | Op::AtomicCmpxchg { mem, .. } => {
+                matches!(mem.space, Space::Guest | Space::GuardedTrusted)
+            }
             Op::MemCopy { .. } | Op::MemFill { .. } => true,
             _ => false,
         }
@@ -1379,8 +1389,18 @@ impl fmt::Display for Op {
             }
             Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
             Op::CheckFetch { size } => write!(f, "check_fetch {size}"),
-            Op::StoreIf { cond, addr, val, mem } => write!(
-                f, "store_if {} {:?}[{}] = {}", VName(*cond), mem.space, VName(*addr), VName(*val),
+            Op::StoreIf {
+                cond,
+                addr,
+                val,
+                mem,
+            } => write!(
+                f,
+                "store_if {} {:?}[{}] = {}",
+                VName(*cond),
+                mem.space,
+                VName(*addr),
+                VName(*val),
             ),
             Op::FaultIf { cond, code, info } => {
                 write!(

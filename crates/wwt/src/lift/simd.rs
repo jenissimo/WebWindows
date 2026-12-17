@@ -1080,7 +1080,12 @@ impl<'a> Lifter<'a> {
                     let val = self.vop(VecOp::Extract(Lane::I8, lane), &[data]);
                     let addr = self.addr_add(base, lane as u32);
                     let mem = self.mem(1, Space::Guest);
-                    self.effect(Op::StoreIf { cond, addr, val, mem });
+                    self.effect(Op::StoreIf {
+                        cond,
+                        addr,
+                        val,
+                        mem,
+                    });
                 }
                 if Self::uses_mmx(i) {
                     self.mmx_touch();

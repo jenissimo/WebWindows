@@ -515,15 +515,18 @@ pub fn translate_discovered(
         // installed body may depend on instruction bytes on another page.
         funcs.retain(|f| {
             let page = f.entry >> 12;
-            !f.blocks.is_empty() && f.blocks.iter().all(|b| {
-                b.insts.iter().all(|inst| {
-                    if inst.eip >> 12 != page {
-                        return false;
-                    }
-                    let Some(decoded) = d.insts.get(&inst.eip) else { return false; };
-                    (inst.eip + decoded.len() as u64 - 1) >> 12 == page
+            !f.blocks.is_empty()
+                && f.blocks.iter().all(|b| {
+                    b.insts.iter().all(|inst| {
+                        if inst.eip >> 12 != page {
+                            return false;
+                        }
+                        let Some(decoded) = d.insts.get(&inst.eip) else {
+                            return false;
+                        };
+                        (inst.eip + decoded.len() as u64 - 1) >> 12 == page
+                    })
                 })
-            })
         });
     } else if !cfg.linked_pe_smc {
         call_through_import_stubs(&mut funcs);
@@ -578,19 +581,31 @@ pub fn translate_discovered(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src);
-    let gen = if cfg.page_local_pe { gen.without_direct_calls() } else { gen };
+    let gen = if cfg.page_local_pe {
+        gen.without_direct_calls()
+    } else {
+        gen
+    };
     let mut smc_pages = BTreeSet::new();
     if cfg.linked_pe_smc {
         for (&start, decoded) in &d.insts {
             let end = start + decoded.len() as u64 - 1;
             smc_pages.extend((start >> 12..=end >> 12).map(|page| page as u32));
         }
-        for table in d.jump_tables.values().filter(|table| !table.targets.is_empty()) {
+        for table in d
+            .jump_tables
+            .values()
+            .filter(|table| !table.targets.is_empty())
+        {
             let end = table.base + table.targets.len() as u64 * table.entry_size as u64 - 1;
             smc_pages.extend((table.base >> 12..=end >> 12).map(|page| page as u32));
         }
     }
-    let gen = if cfg.linked_pe_smc { gen.with_smc_pages(smc_pages.into_iter().collect()) } else { gen };
+    let gen = if cfg.linked_pe_smc {
+        gen.with_smc_pages(smc_pages.into_iter().collect())
+    } else {
+        gen
+    };
     let wasm = gen.build(&funcs, &meta_json);
     report.wasm_bytes = wasm.len();
     Ok(Translation {

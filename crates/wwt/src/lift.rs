@@ -1146,20 +1146,44 @@ impl<'a> Lifter<'a> {
             self.next = i.next_ip();
             let first_page = self.eip >> 12;
             let last_page = (self.eip + i.len() as u64 - 1) >> 12;
-            if !self.x64() && !self.f.mem64 && (checked_page != Some(first_page) || first_page != last_page) {
+            if !self.x64()
+                && !self.f.mem64
+                && (checked_page != Some(first_page) || first_page != last_page)
+            {
                 self.retire_group(pending);
                 pending = 0;
-                self.effect(Op::CheckFetch { size: i.len() as u8 });
+                self.effect(Op::CheckFetch {
+                    size: i.len() as u8,
+                });
                 checked_page = Some(last_page);
             }
             // Retire a straight-line group together. Flush before anything that can
             // fault or create internal IR branches, so a fault observes its prefix.
-            let simple = matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Add | Mnemonic::Sub |
-                Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test |
-                Mnemonic::Cmp | Mnemonic::Inc | Mnemonic::Dec | Mnemonic::Nop)
-                && i.op_kinds().all(|op| matches!(op, OpKind::Register | OpKind::Immediate8 |
-                    OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate8to16 | OpKind::Immediate8to32))
-                && (0..i.op_count()).all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_gpr());
+            let simple = matches!(
+                i.mnemonic(),
+                Mnemonic::Mov
+                    | Mnemonic::Add
+                    | Mnemonic::Sub
+                    | Mnemonic::And
+                    | Mnemonic::Or
+                    | Mnemonic::Xor
+                    | Mnemonic::Test
+                    | Mnemonic::Cmp
+                    | Mnemonic::Inc
+                    | Mnemonic::Dec
+                    | Mnemonic::Nop
+            ) && i.op_kinds().all(|op| {
+                matches!(
+                    op,
+                    OpKind::Register
+                        | OpKind::Immediate8
+                        | OpKind::Immediate16
+                        | OpKind::Immediate32
+                        | OpKind::Immediate8to16
+                        | OpKind::Immediate8to32
+                )
+            }) && (0..i.op_count())
+                .all(|n| i.op_kind(n) != OpKind::Register || i.op_register(n).is_gpr());
             if !simple {
                 self.retire_group(pending);
                 pending = 0;
@@ -1170,13 +1194,17 @@ impl<'a> Lifter<'a> {
             let continues = self.lift_inst(i);
             if continues && self.smc_deopt() {
                 let writes = |inst: &Inst| match inst.op {
-                    Op::Store { mem, .. } | Op::StoreIf { mem, .. } | Op::AtomicRmw { mem, .. }
+                    Op::Store { mem, .. }
+                    | Op::StoreIf { mem, .. }
+                    | Op::AtomicRmw { mem, .. }
                     | Op::AtomicCmpxchg { mem, .. } => mem.space != Space::Native,
                     Op::MemCopy { .. } | Op::MemFill { .. } => true,
                     _ => false,
                 };
                 if self.f.blocks[before].insts[before_ops..].iter().any(writes)
-                    || self.f.blocks[before_blocks..].iter().any(|b| b.insts.iter().any(writes))
+                    || self.f.blocks[before_blocks..]
+                        .iter()
+                        .any(|b| b.insts.iter().any(writes))
                 {
                     self.retire_group(pending + 1);
                     pending = 0;
@@ -1216,7 +1244,9 @@ impl<'a> Lifter<'a> {
     }
 
     fn retire_group(&mut self, amount: u32) {
-        if amount == 0 { return; }
+        if amount == 0 {
+            return;
+        }
         let amount = self.c32(amount);
         self.emit_to(RETIRED, Op::Bin(BinOp::I32Add, RETIRED, amount));
     }
@@ -1225,9 +1255,17 @@ impl<'a> Lifter<'a> {
     fn lift_inst(&mut self, i: &Instruction) -> bool {
         use Mnemonic as M;
         let m = i.mnemonic();
-        if !self.x64() && !self.cfg.mem64 && m == M::Out && i.len() == 1 &&
-            i.op0_register() == Register::DX && i.op1_register() == Register::EAX {
-            self.terminate(Term::Fault { code: fault::PORT_OUT32, eip: self.eip });
+        if !self.x64()
+            && !self.cfg.mem64
+            && m == M::Out
+            && i.len() == 1
+            && i.op0_register() == Register::DX
+            && i.op1_register() == Register::EAX
+        {
+            self.terminate(Term::Fault {
+                code: fault::PORT_OUT32,
+                eip: self.eip,
+            });
             return false;
         }
         if i.is_privileged() && !matches!(m, M::Hlt) {
@@ -3525,7 +3563,11 @@ impl<'a> Lifter<'a> {
             }
         };
         let src_addr = |l: &mut Self| -> V {
-            let reg = if l.x64() && !a32 { Register::RSI } else { Register::ESI };
+            let reg = if l.x64() && !a32 {
+                Register::RSI
+            } else {
+                Register::ESI
+            };
             l.implicit_addr(reg, src_seg)
         };
         // esi/edi += step (a 32-bit register write with 0x67).

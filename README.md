@@ -91,7 +91,13 @@ node runtime/web/serve.mjs 8080
 # http://localhost:8080/runtime/web/
 ```
 
-CI runs for pull requests and for `main`. Its deploy job puts the static
+The BottleShip WWT workflow checks pull requests and pushes to `bottleship/protected`.
+It runs the CPU-only workspace's unit tests, builds the ABI 12 Wasm provider
+with BottleShip's pinned Rust version, and runs memory, instruction and
+exception tests on it in a pinned BottleShip host checkout.
+
+Upstream CI runs for pull requests targeting `main` and for pushes to
+`main`. In the upstream repository its deploy job puts the static
 site on Vercel (`tools/site/deploy.sh`, with the `VERCEL_TOKEN` secret)
 as a GitHub deployment: the `Preview` environment for pull requests (the
 pull request links it), `Production` for `main`. The site goes up
