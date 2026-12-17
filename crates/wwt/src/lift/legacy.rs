@@ -70,7 +70,11 @@ impl<'a> Lifter<'a> {
                 self.set_flags_explicit(t);
             }
             M::Aaa | M::Aas => {
-                let op = if i.mnemonic() == M::Aas { BinOp::I32Sub } else { BinOp::I32Add };
+                let op = if i.mnemonic() == M::Aas {
+                    BinOp::I32Sub
+                } else {
+                    BinOp::I32Add
+                };
                 let al = self.read_reg(Register::AL);
                 let e = self.eflags();
                 let c = self.low_digit_carry(al, e);
@@ -127,7 +131,8 @@ impl<'a> Lifter<'a> {
             }
             M::Arpl => {
                 // A register destination is the low word of the register iced names.
-                let reg = (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register32());
+                let reg =
+                    (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register32());
                 let dst = match reg {
                     Some(r) => {
                         let full = self.read_reg(r);
@@ -189,7 +194,11 @@ impl<'a> Lifter<'a> {
             M::Enter => {
                 let size = i.immediate16() as u64;
                 let level = i.immediate8_2nd() as u32 & 31;
-                let sz = if i.code() == Code::Enterw_imm16_imm8 { 2 } else { 4 };
+                let sz = if i.code() == Code::Enterw_imm16_imm8 {
+                    2
+                } else {
+                    4
+                };
                 let ebp = self.copy(EBP);
                 self.push_val(ebp, sz);
                 let frame = self.copy(ESP);

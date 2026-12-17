@@ -199,7 +199,9 @@ impl<'a> ModuleGen<'a> {
                     }
                 }
                 for inst in &b.insts {
-                    if matches!(inst.op, Op::RoundPc { .. }) && !helpers.contains(&Helper::RoundSignificand24) {
+                    if matches!(inst.op, Op::RoundPc { .. })
+                        && !helpers.contains(&Helper::RoundSignificand24)
+                    {
                         helpers.push(Helper::RoundSignificand24);
                     }
                     if let Op::CallHelper(h, _) = &inst.op {
@@ -214,9 +216,18 @@ impl<'a> ModuleGen<'a> {
             }
         }
         let code64 = cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64);
-        let has_hle_out32 = !cfg.mem64 && funcs.iter().any(|f| {
-            f.blocks.iter().any(|b| matches!(b.term, Term::Fault { code: fault::PORT_OUT32, .. }))
-        });
+        let has_hle_out32 = !cfg.mem64
+            && funcs.iter().any(|f| {
+                f.blocks.iter().any(|b| {
+                    matches!(
+                        b.term,
+                        Term::Fault {
+                            code: fault::PORT_OUT32,
+                            ..
+                        }
+                    )
+                })
+            });
         ModuleGen {
             cfg,
             func_index,
@@ -414,11 +425,19 @@ impl<'a> ModuleGen<'a> {
         );
         if self.has_mmio() {
             // With 32-bit memory, the fault signature is four i32 args and an i32 result.
-            imp.import(imports::MODULE, imports::MMIO, EntityType::Function(T_FAULT));
+            imp.import(
+                imports::MODULE,
+                imports::MMIO,
+                EntityType::Function(T_FAULT),
+            );
         }
         if self.has_hle_out32 {
             // The i386 preempt import already has signature (i32, i32) -> i32.
-            imp.import(imports::MODULE, imports::HLE_OUT32, EntityType::Function(T_PREEMPT));
+            imp.import(
+                imports::MODULE,
+                imports::HLE_OUT32,
+                EntityType::Function(T_PREEMPT),
+            );
         }
         // Native implementations follow the optional MMIO and port imports.
         for (&(n, _), &t) in self.natives.iter().zip(&native_type_idx) {
@@ -1232,7 +1251,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(code as i32));
         self.emit(W::LocalGet(self.fault_eip));
-        self.emit(W::LocalGet(if port_dispatch { self.tmp_i32 } else { self.fault_info() }));
+        self.emit(W::LocalGet(if port_dispatch {
+            self.tmp_i32
+        } else {
+            self.fault_info()
+        }));
         self.emit(W::Call(F_FAULT));
         self.emit(W::Return);
     }
@@ -2243,7 +2266,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32ShrU);
         self.emit(W::I32Add);
         self.emit(W::I32Load8U(memarg(0, 0)));
-        self.emit(W::I32Const(if write { abi::page_tlb::WRITE } else { abi::page_tlb::READ }));
+        self.emit(W::I32Const(if write {
+            abi::page_tlb::WRITE
+        } else {
+            abi::page_tlb::READ
+        }));
         self.emit(W::I32And);
         if size > 1 {
             if write {
@@ -2262,12 +2289,23 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn walk_pages_outlined(
-        &mut self, address: u32, last: u32, write: bool,
-        mmio: bool, dirty: StateMask, code: u32, eip: u64,
+        &mut self,
+        address: u32,
+        last: u32,
+        write: bool,
+        mmio: bool,
+        dirty: StateMask,
+        code: u32,
+        eip: u64,
     ) {
         let permission = if write { 3 } else { 1 };
-        let mode = permission | if mmio { page_walk::ALLOW_MMIO } else { 0 }
-            | if self.tlb_slot != UNASSIGNED { page_walk::USE_TLB } else { 0 };
+        let mode = permission
+            | if mmio { page_walk::ALLOW_MMIO } else { 0 }
+            | if self.tlb_slot != UNASSIGNED {
+                page_walk::USE_TLB
+            } else {
+                0
+            };
         self.emit(W::LocalGet(0));
         self.emit(W::LocalGet(address));
         self.emit(W::LocalGet(last));
@@ -2484,7 +2522,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::End);
             self.emit(W::LocalGet(entry));
         }
-        self.emit(W::I32Const(if mmio { frame_mask } else { frame_mask | permission }));
+        self.emit(W::I32Const(if mmio {
+            frame_mask
+        } else {
+            frame_mask | permission
+        }));
         self.emit(W::I32And);
         self.emit(W::LocalGet(address));
         self.emit(W::I32Const(frame_mask));
@@ -2872,7 +2914,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn mmio_candidate(&self, addr: V, mem: &Mem) -> bool {
-        self.mmio_access != UNASSIGNED && self.needs_check(mem) && !mem.atomic && self.f.ty(addr) == Ty::I32
+        self.mmio_access != UNASSIGNED
+            && self.needs_check(mem)
+            && !mem.atomic
+            && self.f.ty(addr) == Ty::I32
     }
 
     /// Calls the host after page validation, using native CPU scratch to transfer
@@ -2920,28 +2965,74 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let ty = inst.dst.map(|d| self.f.ty(d));
         if self.m.cfg.guest_flat {
             if let Op::Load { addr, mem } | Op::Store { addr, mem, .. } = &inst.op {
-                if matches!(mem.space, Space::Trusted | Space::GuardedTrusted) && !self.check_covered(*addr, mem.offset) {
-                    self.check_addr(*addr, mem.offset, matches!(inst.op, Op::Store { .. }), dirty, inst.eip);
+                if matches!(mem.space, Space::Trusted | Space::GuardedTrusted)
+                    && !self.check_covered(*addr, mem.offset)
+                {
+                    self.check_addr(
+                        *addr,
+                        mem.offset,
+                        matches!(inst.op, Op::Store { .. }),
+                        dirty,
+                        inst.eip,
+                    );
                     self.checked(*addr, mem.offset);
                 }
             }
         }
         match &inst.op {
-            Op::Load { addr, mem } | Op::Store { addr, mem, .. }
-            | Op::AtomicRmw { addr, mem, .. } | Op::AtomicCmpxchg { addr, mem, .. }
+            Op::Load { addr, mem }
+            | Op::Store { addr, mem, .. }
+            | Op::AtomicRmw { addr, mem, .. }
+            | Op::AtomicCmpxchg { addr, mem, .. }
                 if self.needs_check(mem) =>
             {
                 let code = Self::av_code(!matches!(inst.op, Op::Load { .. }));
                 let mmio = self.mmio_candidate(*addr, mem)
                     && matches!(inst.op, Op::Load { .. } | Op::Store { .. });
-                self.check_paged_range(Some(*addr), mem.offset, mem.size, None, code, mmio, dirty, inst.eip);
+                self.check_paged_range(
+                    Some(*addr),
+                    mem.offset,
+                    mem.size,
+                    None,
+                    code,
+                    mmio,
+                    dirty,
+                    inst.eip,
+                );
             }
             Op::MemCopy { dst, src, len } if self.m.cfg.mem_checks => {
-                self.check_paged_range(Some(*src), 0, 0, Some(*len), fault::ACCESS_VIOLATION, false, dirty, inst.eip);
-                self.check_paged_range(Some(*dst), 0, 0, Some(*len), fault::ACCESS_VIOLATION_WRITE, false, dirty, inst.eip);
+                self.check_paged_range(
+                    Some(*src),
+                    0,
+                    0,
+                    Some(*len),
+                    fault::ACCESS_VIOLATION,
+                    false,
+                    dirty,
+                    inst.eip,
+                );
+                self.check_paged_range(
+                    Some(*dst),
+                    0,
+                    0,
+                    Some(*len),
+                    fault::ACCESS_VIOLATION_WRITE,
+                    false,
+                    dirty,
+                    inst.eip,
+                );
             }
             Op::MemFill { dst, len, .. } if self.m.cfg.mem_checks => {
-                self.check_paged_range(Some(*dst), 0, 0, Some(*len), fault::ACCESS_VIOLATION_WRITE, false, dirty, inst.eip);
+                self.check_paged_range(
+                    Some(*dst),
+                    0,
+                    0,
+                    Some(*len),
+                    fault::ACCESS_VIOLATION_WRITE,
+                    false,
+                    dirty,
+                    inst.eip,
+                );
             }
             _ => {}
         }
@@ -3029,7 +3120,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.effective_addr32(*addr, mem.offset);
                 self.emit(W::End);
                 self.get(*val);
-                self.emit(store_instr(self.f.ty(*val), &Mem { offset: 0, ..*mem }, false));
+                self.emit(store_instr(
+                    self.f.ty(*val),
+                    &Mem { offset: 0, ..*mem },
+                    false,
+                ));
                 self.emit(W::LocalGet(self.mmio_access));
                 self.emit(W::If(BlockType::Empty));
                 self.mmio_transfer(mem.size, true, dirty, inst.eip);
@@ -3055,7 +3150,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     }
                 }
                 let la = self.addr_local(*addr);
-                if self.smc_pending != UNASSIGNED && matches!(mem.space, Space::Trusted | Space::GuardedTrusted) {
+                if self.smc_pending != UNASSIGNED
+                    && matches!(mem.space, Space::Trusted | Space::GuardedTrusted)
+                {
                     self.check_store(*addr, mem.offset, mem.size, false, dirty, inst.eip);
                 }
                 let vty = self.f.ty(*val);
@@ -3078,7 +3175,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
             Op::AtomicRmw { op, addr, val, mem } => {
-                if self.smc_pending == UNASSIGNED && mem.space == Space::Guest && self.m.cfg.mem_checks {
+                if self.smc_pending == UNASSIGNED
+                    && mem.space == Space::Guest
+                    && self.m.cfg.mem_checks
+                {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
                 self.smc_atomic_write(*addr, mem, dirty, inst.eip);
@@ -3139,7 +3239,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(rmw_instr(*op, mem, wide));
                     self.emit(W::End);
                 }
-                if mem.space == Space::Guest && self.m.cfg.smc_checks && self.smc_pending == UNASSIGNED {
+                if mem.space == Space::Guest
+                    && self.m.cfg.smc_checks
+                    && self.smc_pending == UNASSIGNED
+                {
                     if let Some(d) = inst.dst {
                         self.set(d);
                     } else {
@@ -3158,7 +3261,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 new,
                 mem,
             } => {
-                if self.smc_pending == UNASSIGNED && mem.space == Space::Guest && self.m.cfg.mem_checks {
+                if self.smc_pending == UNASSIGNED
+                    && mem.space == Space::Guest
+                    && self.m.cfg.mem_checks
+                {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
                 self.smc_atomic_write(*addr, mem, dirty, inst.eip);
@@ -3316,18 +3422,40 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::End);
             }
             Op::CheckFetch { size } => {
-                self.check_paged_range(None, 0, *size, None, fault::ACCESS_VIOLATION_EXECUTE, false, dirty, inst.eip);
+                self.check_paged_range(
+                    None,
+                    0,
+                    *size,
+                    None,
+                    fault::ACCESS_VIOLATION_EXECUTE,
+                    false,
+                    dirty,
+                    inst.eip,
+                );
             }
-            Op::StoreIf { cond, addr, val, mem } => {
+            Op::StoreIf {
+                cond,
+                addr,
+                val,
+                mem,
+            } => {
                 let local_facts = self.facts_local.len();
                 let tree_facts = self.facts_tree.len();
                 self.get(*cond);
                 self.emit(W::If(BlockType::Empty));
-                self.inst_value(&Inst {
-                    dst: None,
-                    op: Op::Store { addr: *addr, val: *val, mem: *mem },
-                    eip: inst.eip,
-                }, dirty, false);
+                self.inst_value(
+                    &Inst {
+                        dst: None,
+                        op: Op::Store {
+                            addr: *addr,
+                            val: *val,
+                            mem: *mem,
+                        },
+                        eip: inst.eip,
+                    },
+                    dirty,
+                    false,
+                );
                 self.emit(W::End);
                 self.facts_local.truncate(local_facts);
                 self.facts_tree.truncate(tree_facts);

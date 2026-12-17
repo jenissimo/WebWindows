@@ -113,12 +113,22 @@ impl<'a> Lifter<'a> {
 
     fn i64_shadow(&mut self, i: u32) -> V {
         let a = self.st_addr(i);
-        self.emit(Ty::I64, Op::Load { addr: a, mem: Mem::native(8, cpu::FPU_I64) })
+        self.emit(
+            Ty::I64,
+            Op::Load {
+                addr: a,
+                mem: Mem::native(8, cpu::FPU_I64),
+            },
+        )
     }
 
     fn set_i64_shadow(&mut self, i: u32, v: V) {
         let a = self.st_addr(i);
-        self.effect(Op::Store { addr: a, val: v, mem: Mem::native(8, cpu::FPU_I64) });
+        self.effect(Op::Store {
+            addr: a,
+            val: v,
+            mem: Mem::native(8, cpu::FPU_I64),
+        });
     }
 
     fn i64_valid_mask(&mut self) -> V {
@@ -412,8 +422,17 @@ impl<'a> Lifter<'a> {
         // These operations change TOP outside the push/pop helpers or replace
         // the register file (FNSAVE reads every register, then reinitializes).
         // Forwarded values are dropped once they complete.
-        let resets_stack = matches!(m, M::Fninit | M::Finit | M::Frstor | M::Fnsave | M::Fsave |
-            M::Fldenv | M::Fincstp | M::Fdecstp);
+        let resets_stack = matches!(
+            m,
+            M::Fninit
+                | M::Finit
+                | M::Frstor
+                | M::Fnsave
+                | M::Fsave
+                | M::Fldenv
+                | M::Fincstp
+                | M::Fdecstp
+        );
         macro_rules! bail {
             () => {{
                 self.unsupported(i, "x87 form not supported");
@@ -472,7 +491,13 @@ impl<'a> Lifter<'a> {
             M::Fild => {
                 if i.memory_size() == MemorySize::Int64 {
                     let (addr, space) = self.ea(i);
-                    let exact = self.emit(Ty::I64, Op::Load { addr, mem: self.mem(8, space) });
+                    let exact = self.emit(
+                        Ty::I64,
+                        Op::Load {
+                            addr,
+                            mem: self.mem(8, space),
+                        },
+                    );
                     let v = self.un(UnOp::F64ConvertI64S, exact);
                     self.fpush(v);
                     self.set_i64_shadow(0, exact);
@@ -707,7 +732,8 @@ impl<'a> Lifter<'a> {
                 let b = self.st(sti(i.op1_register()));
                 let v = self.select(c, b, a);
                 let (dst_exact, dst_valid) = self.read_i64_slot(0);
-                let (src_exact, src_valid) = self.read_i64_slot(sti(i.op_register(i.op_count() - 1)));
+                let (src_exact, src_valid) =
+                    self.read_i64_slot(sti(i.op_register(i.op_count() - 1)));
                 let exact = self.select(c, src_exact, dst_exact);
                 let valid = self.select(c, src_valid, dst_valid);
                 self.set_st(0, v);
@@ -896,7 +922,13 @@ impl<'a> Lifter<'a> {
             }
             M::Fbld => {
                 let (a, sp) = self.ea(i);
-                let lo = self.emit(Ty::I64, Op::Load { addr: a, mem: self.mem(8, sp) });
+                let lo = self.emit(
+                    Ty::I64,
+                    Op::Load {
+                        addr: a,
+                        mem: self.mem(8, sp),
+                    },
+                );
                 let a8 = self.addr_add(a, 8);
                 let hi = self.load(a8, 2, sp);
                 let v = self.bcd_value(lo, hi);
@@ -992,7 +1024,11 @@ impl<'a> Lifter<'a> {
         let ind_hi = self.c32(0xffff);
         let lo = self.select(ok, low, ind_lo);
         let hi = self.select(ok, hi, ind_hi);
-        self.effect(Op::Store { addr: a, val: lo, mem: self.mem(8, sp) });
+        self.effect(Op::Store {
+            addr: a,
+            val: lo,
+            mem: self.mem(8, sp),
+        });
         let a8 = self.addr_add(a, 8);
         self.store(a8, hi, 2, sp);
         let invalid = self.is_zero(ok);
