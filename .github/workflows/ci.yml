@@ -1,8 +1,9 @@
 name: CI
 
-# Pull requests, and main once they merge (not every branch push).
+# Upstream main and its pull requests. BottleShip has its own workflow.
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
 
@@ -386,6 +387,7 @@ jobs:
     needs: [wine-build, wine64-build]
     if: >-
       !cancelled() && needs.wine-build.result == 'success'
+      && github.repository == 'Glavin001/WebWindows'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # One at a time per pull request (and for production); a running one
     # finishes, a waiting one gives way to a newer commit's.
