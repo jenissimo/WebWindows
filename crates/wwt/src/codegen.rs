@@ -2863,6 +2863,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(W::End);
                 }
             }
+            Op::MemFillPattern {
+                dst,
+                val,
+                len,
+                size,
+            } => self.fill_pattern(*dst, *val, *len, *size),
             Op::MemCopy { dst, src, len } => {
                 // With 64-bit memory the code-write check needs the range
                 // checked (the store map covers the guest region only).
@@ -3154,6 +3160,68 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     /// Notifies the host for each code page in [addr, addr+len).
+    fn fill_pattern(&mut self, dst: V, val: V, len: V, size: u8) {
+        let cursor = self.tmp_i32b;
+        let vectors_end = self.tmp_i32;
+        let end = self.tmp_map;
+        let pattern = self.new_local(ValType::V128);
+        self.get(dst);
+        self.emit(W::LocalSet(cursor));
+        self.get(dst);
+        self.get(len);
+        self.emit(W::I32Add);
+        self.emit(W::LocalSet(end));
+        self.get(dst);
+        self.get(len);
+        self.emit(W::I32Const(-16));
+        self.emit(W::I32And);
+        self.emit(W::I32Add);
+        self.emit(W::LocalSet(vectors_end));
+
+        self.get(val);
+        self.emit(if size == 2 {
+            W::I16x8Splat
+        } else {
+            W::I32x4Splat
+        });
+        self.emit(W::LocalSet(pattern));
+        self.emit(W::Loop(BlockType::Empty));
+        self.emit(W::LocalGet(cursor));
+        self.emit(W::LocalGet(pattern));
+        self.emit(W::V128Store(memarg(0, 0)));
+        self.fill_next(cursor, vectors_end, 16);
+        self.emit(W::End);
+
+        self.emit(W::LocalGet(cursor));
+        self.emit(W::LocalGet(end));
+        self.emit(W::I32Ne);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::Loop(BlockType::Empty));
+        self.emit(W::LocalGet(cursor));
+        self.get(val);
+        self.emit(if size == 2 {
+            W::I32Store16(memarg(0, 0))
+        } else {
+            W::I32Store(memarg(0, 0))
+        });
+        self.fill_next(cursor, end, size);
+        self.emit(W::End);
+        self.emit(W::End);
+        if self.m.cfg.smc_checks {
+            self.check_code_write_range(dst, len);
+        }
+    }
+
+    fn fill_next(&mut self, cursor: u32, end: u32, step: u8) {
+        self.emit(W::LocalGet(cursor));
+        self.emit(W::I32Const(i32::from(step)));
+        self.emit(W::I32Add);
+        self.emit(W::LocalTee(cursor));
+        self.emit(W::LocalGet(end));
+        self.emit(W::I32Ne);
+        self.emit(W::BrIf(0));
+    }
+
     fn check_code_write_range(&mut self, addr: V, len: V) {
         // if (code_writable) for (p = addr & ~0xfff; p < addr + len; p += 0x1000) check(p)
         self.code_writable();

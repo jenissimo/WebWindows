@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use crate::abi::{fault, flags as fl};
+use crate::abi::{addr::NULL_LIMIT, fault, flags as fl};
 use crate::discover::{CodeSource, Discovery};
 use crate::ir::*;
 
@@ -62,6 +62,7 @@ const CPUID1_ECX: u32 = 0;
 const CPUID_80000001_ECX: u32 = 0;
 /// Leaf 7 EBX is not reported (the highest basic leaf is 1): no BMI1 (TZCNT, bit 3).
 const CPUID7_EBX: u32 = 0;
+const REP_FILL_MAX_BYTES: u32 = 4096;
 const HAS_LZCNT: bool = CPUID_80000001_ECX & (1 << 5) != 0;
 const HAS_TZCNT: bool = CPUID7_EBX & (1 << 3) != 0;
 
@@ -77,6 +78,7 @@ fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
 
 #[derive(Debug, Clone)]
 pub struct LiftConfig {
+    pub rep_fill_limit: Option<u32>,
     /// Emit null-region/guest-limit checks on accesses the translator cannot
     /// prove valid.
     pub mem_checks: bool,
@@ -102,6 +104,7 @@ pub struct LiftConfig {
 impl Default for LiftConfig {
     fn default() -> Self {
         LiftConfig {
+            rep_fill_limit: None,
             mem_checks: true,
             smc_checks: true,
             smc_deopt: false,
@@ -3406,12 +3409,35 @@ impl<'a> Lifter<'a> {
                 let same = self.wop(BinOp::I32Eq, w, rep_, v);
                 self.bin(BinOp::I32And, fwd, same)
             };
+            let ok = if !self.x64() && size > 1 {
+                // A wrapped byte count must use scalar iterations so the
+                // copy cannot silently finish early.
+                let fits = self.bini(BinOp::I32LeU, ECX, u32::MAX / size);
+                self.bin(BinOp::I32And, ok, fits)
+            } else {
+                ok
+            };
+            let pattern_limit = self.cfg.rep_fill_limit.filter(|&limit| {
+                !self.x64()
+                    && !self.cfg.strict_ordering
+                    && limit > NULL_LIMIT + 16 + REP_FILL_MAX_BYTES
+                    && matches!(m, M::Stosw | M::Stosd)
+            });
+            let other = if pattern_limit.is_some() {
+                self.new_block()
+            } else {
+                body
+            };
             let fast = self.new_block();
             self.terminate(Term::Branch {
                 cond: ok,
                 t: fast,
-                f: body,
+                f: other,
             });
+            if let Some(limit) = pattern_limit {
+                self.switch_to(other);
+                self.rep_fill_pattern(size, len, limit, fwd, body, done);
+            }
             self.switch_to(fast);
             if matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq) {
                 self.effect(Op::MemCopy {
@@ -3469,6 +3495,51 @@ impl<'a> Lifter<'a> {
         let _ = w;
         self.switch_to(done);
         true
+    }
+
+    fn rep_fill_pattern(
+        &mut self,
+        size: u32,
+        len: V,
+        limit: u32,
+        forward: V,
+        scalar: BlockId,
+        done: BlockId,
+    ) {
+        // Check the count before using the shifted length. Leave small and
+        // long ranges, backward fills, and possible faults on the scalar
+        // path, where EDI and ECX retain their precise partial progress.
+        let min = 16 / size;
+        let count = self.bini(BinOp::I32Sub, ECX, min);
+        let short = self.bini(BinOp::I32LeU, count, REP_FILL_MAX_BYTES / size - min);
+        let start = self.bini(BinOp::I32Sub, EDI, NULL_LIMIT);
+        // Preserve the scalar path's existing 16-byte guest-limit margin.
+        let last = self.c32(limit - NULL_LIMIT - 16);
+        let last = self.bin(BinOp::I32Sub, last, len);
+        let in_ram = self.bin(BinOp::I32LeU, start, last);
+        let allowed = self.bin(BinOp::I32And, short, forward);
+        let allowed = self.bin(BinOp::I32And, allowed, in_ram);
+        let watched = self.load_native(Ty::I32, 4, crate::abi::cpu::CODE_WRITABLE);
+        let unwatched = self.is_zero(watched);
+        let allowed = self.bin(BinOp::I32And, allowed, unwatched);
+        let fill = self.new_block();
+        self.terminate(Term::Branch {
+            cond: allowed,
+            t: fill,
+            f: scalar,
+        });
+        self.switch_to(fill);
+        let val = self.r32(EAX);
+        self.effect(Op::MemFillPattern {
+            dst: EDI,
+            val,
+            len,
+            size: size as u8,
+        });
+        let end = self.bin(BinOp::I32Add, EDI, len);
+        self.set_gpr(EDI, end);
+        self.emit_to(ECX, Op::Const(0));
+        self.terminate(Term::Jump(done));
     }
 
     fn implicit_addr(&mut self, reg: Register, segment: Register) -> V {
