@@ -1290,19 +1290,19 @@ impl Function {
         let mut visited = vec![false; n];
         let mut post = Vec::with_capacity(n);
         // Iterative DFS keeping successor order stable.
-        let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+        // Keep each successor iterator across child visits: rebuilding it
+        // would sort the entire switch table once per distinct target.
+        let mut stack = vec![(0, self.blocks[0].term.successors().into_iter())];
         visited[0] = true;
-        while let Some((b, i)) = stack.pop() {
-            let succs = self.blocks[b as usize].term.successors();
-            if i < succs.len() {
-                stack.push((b, i + 1));
-                let s = succs[i];
+        while let Some((b, succs)) = stack.last_mut() {
+            if let Some(s) = succs.next() {
                 if !visited[s as usize] {
                     visited[s as usize] = true;
-                    stack.push((s, 0));
+                    stack.push((s, self.blocks[s as usize].term.successors().into_iter()));
                 }
             } else {
-                post.push(b);
+                post.push(*b);
+                stack.pop();
             }
         }
         post.reverse();

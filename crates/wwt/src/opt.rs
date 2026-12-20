@@ -284,13 +284,10 @@ pub(crate) fn fold_un(op: UnOp, a: u64) -> Option<u64> {
 /// other temporaries hold function-wide; copies of state vregs hold until the
 /// state vreg is redefined within the block.
 pub fn simplify(f: &mut Function) {
-    // Function-wide facts about temporaries.
-    let mut gconst: HashMap<V, u64> = HashMap::new();
-    let mut gcopy: HashMap<V, V> = HashMap::new();
-    // Temporaries that zero- or sign-extend another temporary to i64
-    // (x86-64 code writes 32-bit results this way and reads them back
-    // wrapped).
-    let mut gext: HashMap<V, V> = HashMap::new();
+    let n = f.vtypes.len();
+    let mut gconst = vec![None; n];
+    let mut gcopy = vec![None; n];
+    let mut gext = vec![None; n];
     for b in &f.blocks {
         for inst in &b.insts {
             if let Some(d) = inst.dst {
@@ -299,22 +296,22 @@ pub fn simplify(f: &mut Function) {
                 }
                 match inst.op {
                     Op::Const(c) => {
-                        gconst.insert(d, c);
+                        gconst[d as usize] = Some(c);
                     }
                     Op::Copy(s) if s >= NUM_STATE => {
-                        gcopy.insert(d, s);
+                        gcopy[d as usize] = Some(s);
                     }
                     Op::Un(UnOp::I64ExtendI32U | UnOp::I64ExtendI32S, s) if s >= NUM_STATE => {
-                        gext.insert(d, s);
+                        gext[d as usize] = Some(s);
                     }
                     _ => {}
                 }
             }
         }
     }
-    let resolve_g = |mut v: V, gcopy: &HashMap<V, V>| {
+    let resolve_g = |mut v: V| {
         let mut n = 0;
-        while let Some(&s) = gcopy.get(&v) {
+        while let Some(s) = gcopy[v as usize] {
             v = s;
             n += 1;
             if n > 64 {
@@ -323,25 +320,31 @@ pub fn simplify(f: &mut Function) {
         }
         v
     };
+    // Local facts expire at the block boundary. A copy from a state
+    // register also expires on the next write to that register.
+    #[derive(Clone, Copy, Default)]
+    struct Local {
+        constant: Option<u64>,
+        copy: Option<(V, usize)>,
+        ext: Option<V>,
+    }
+    let mut local = vec![Local::default(); n];
+    let mut versions = [0usize; NUM_STATE as usize];
+    let resolve = |u, local: &[Local], versions: &[usize]| {
+        let v = resolve_g(u);
+        match local[v as usize].copy {
+            Some((s, version)) if s >= NUM_STATE || version == versions[s as usize] => s,
+            _ => v,
+        }
+    };
     for bi in 0..f.blocks.len() {
-        // Block-local facts.
-        let mut lconst: HashMap<V, u64> = HashMap::new();
-        let mut lcopy: HashMap<V, V> = HashMap::new();
-        // State vregs currently holding an extension of a temporary.
-        let mut lext: HashMap<V, V> = HashMap::new();
         let mut insts = std::mem::take(&mut f.blocks[bi].insts);
         let mut no_ops = vec![];
         for (k, inst) in insts.iter_mut().enumerate() {
             for u in inst.op.uses_mut() {
-                let mut v = resolve_g(*u, &gcopy);
-                if let Some(&s) = lcopy.get(&v) {
-                    v = s;
-                }
-                *u = v;
+                *u = resolve(*u, &local, &versions);
             }
-            let cst = |v: V, lconst: &HashMap<V, u64>| -> Option<u64> {
-                gconst.get(&v).or_else(|| lconst.get(&v)).copied()
-            };
+            let cst = |v: V| gconst[v as usize].or(local[v as usize].constant);
             // A copy's source, before folding turns it into a constant.
             let copy_src = match inst.op {
                 Op::Copy(s) => Some(s),
@@ -351,28 +354,28 @@ pub fn simplify(f: &mut Function) {
             let ty = inst.dst.map(|d| f.vtypes[d as usize]);
             let new_op = match &inst.op {
                 Op::Bin(op, a, b) => {
-                    let (ca, cb) = (cst(*a, &lconst), cst(*b, &lconst));
+                    let (ca, cb) = (cst(*a), cst(*b));
                     match (ca, cb) {
                         (Some(x), Some(y)) => fold_bin(*op, x, y).map(Op::Const),
                         _ => simplify_bin(*op, *a, *b, ca, cb),
                     }
                 }
-                Op::Un(op, a) => cst(*a, &lconst)
+                Op::Un(op, a) => cst(*a)
                     .and_then(|x| fold_un(*op, x))
                     .map(Op::Const)
                     .or_else(|| match op {
                         // wrap(extend(x)) is x.
                         UnOp::I32WrapI64 => {
-                            gext.get(a).or_else(|| lext.get(a)).map(|&x| Op::Copy(x))
+                            gext[*a as usize].or(local[*a as usize].ext).map(Op::Copy)
                         }
                         _ => None,
                     }),
-                Op::Select { cond, t, f: fv } => match cst(*cond, &lconst) {
+                Op::Select { cond, t, f: fv } => match cst(*cond) {
                     Some(c) => Some(Op::Copy(if c as u32 != 0 { *t } else { *fv })),
                     None if t == fv => Some(Op::Copy(*t)),
                     None => None,
                 },
-                Op::Copy(s) => cst(*s, &lconst).map(Op::Const),
+                Op::Copy(s) => cst(*s).map(Op::Const),
                 _ => None,
             };
             if let Some(op) = new_op {
@@ -386,49 +389,35 @@ pub fn simplify(f: &mut Function) {
                 continue;
             }
             if let Some(d) = inst.dst {
-                // Invalidate facts that depend on the redefined vreg.
-                lconst.remove(&d);
-                lcopy.remove(&d);
-                lext.remove(&d);
+                let mut fact = Local::default();
                 if d < NUM_STATE {
-                    if let Op::Un(UnOp::I64ExtendI32U | UnOp::I64ExtendI32S, x) = inst.op {
-                        if x >= NUM_STATE {
-                            lext.insert(d, x);
-                        }
-                    }
-                }
-                if d < NUM_STATE {
-                    lcopy.retain(|_, s| *s != d);
+                    versions[d as usize] += 1;
                 }
                 match inst.op {
+                    Op::Un(UnOp::I64ExtendI32U | UnOp::I64ExtendI32S, x)
+                        if d < NUM_STATE && x >= NUM_STATE =>
+                    {
+                        fact.ext = Some(x)
+                    }
                     Op::Const(c) => {
-                        lconst.insert(d, c);
-                        // Later uses of a state vreg can read the temporary
-                        // instead, letting the state write die.
-                        if let Some(src) = copy_src {
-                            if d < NUM_STATE && src >= NUM_STATE {
-                                lcopy.insert(d, src);
-                            }
+                        fact.constant = Some(c);
+                        if let Some(src) = copy_src.filter(|&s| d < NUM_STATE && s >= NUM_STATE) {
+                            fact.copy = Some((src, 0));
                         }
                     }
                     Op::Copy(s) if s != d => {
-                        lcopy.insert(d, s);
-                        if let Some(c) = cst(s, &lconst) {
-                            lconst.insert(d, c);
-                        }
+                        fact.copy = Some((s, versions.get(s as usize).copied().unwrap_or(0)));
+                        fact.constant = cst(s);
                     }
                     _ => {}
                 }
+                local[d as usize] = fact;
             }
         }
         // Terminator uses.
         let mut term = std::mem::replace(&mut f.blocks[bi].term, Term::None);
         for u in term.uses_mut() {
-            let mut v = resolve_g(*u, &gcopy);
-            if let Some(&s) = lcopy.get(&v) {
-                v = s;
-            }
-            *u = v;
+            *u = resolve(*u, &local, &versions);
         }
         // A branch with one target, or on a constant, becomes a jump.
         if let Term::Branch { t, f: fb, .. } = &term {
@@ -437,12 +426,17 @@ pub fn simplify(f: &mut Function) {
             }
         }
         if let Term::Branch { cond, t, f: fb } = &term {
-            let c = gconst.get(cond).or_else(|| lconst.get(cond)).copied();
+            let c = gconst[*cond as usize].or(local[*cond as usize].constant);
             if let Some(c) = c {
                 term = Term::Jump(if c as u32 != 0 { *t } else { *fb });
             }
         }
         f.blocks[bi].term = term;
+        for inst in &insts {
+            if let Some(d) = inst.dst {
+                local[d as usize] = Local::default();
+            }
+        }
         for k in no_ops.into_iter().rev() {
             insts.remove(k);
         }
@@ -699,35 +693,28 @@ fn analyze_cfg(f: &Function, order: &[BlockId], preempt: Vec<bool>) -> Analysis 
     for v in 0..NUM_STATE {
         dense[v as usize] = v;
     }
-    let mut ue_list: Vec<Vec<V>> = Vec::with_capacity(n);
-    for blk in &f.blocks {
-        let mut defined: Vec<V> = vec![];
-        let mut ue = vec![];
-        let mut def_set = std::collections::HashSet::new();
-        for inst in &blk.insts {
-            for u in inst.op.uses() {
-                if !def_set.contains(&u) {
-                    ue.push(u);
-                }
-            }
-            if let Some(d) = inst.dst {
-                def_set.insert(d);
-                defined.push(d);
-            }
-        }
-        for u in blk.term.uses() {
-            if !def_set.contains(&u) {
-                ue.push(u);
-            }
-        }
-        for &u in &ue {
-            if dense[u as usize] == u32::MAX {
+    // A block stamp avoids clearing the entire definition set per block.
+    let mut defined = vec![usize::MAX; dense.len()];
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let mut expose = |u: V, defined: &[usize]| {
+            if dense[u as usize] == u32::MAX && defined[u as usize] != b {
                 dense[u as usize] = global.len() as u32;
                 global.push(u);
             }
+        };
+        for inst in &blk.insts {
+            for u in inst.op.uses() {
+                expose(u, &defined);
+            }
+            if let Some(d) = inst.dst {
+                defined[d as usize] = b;
+            }
         }
-        ue_list.push(ue);
+        for u in blk.term.uses() {
+            expose(u, &defined);
+        }
     }
+    drop(defined);
     let ng = global.len();
     let mut live_in = vec![BitSet::new(ng); n];
     // The same least fixpoint as sweeping all blocks until nothing changes:
@@ -892,6 +879,7 @@ pub fn dce(f: &mut Function) -> usize {
     loop {
         let a = analyze_cfg(f, &order, preempt.clone());
         let ng = a.global.len();
+        let mut live_local = vec![usize::MAX; f.vtypes.len()];
         let mut round = 0;
         for b in 0..f.blocks.len() {
             let blk = &f.blocks[b];
@@ -905,21 +893,20 @@ pub fn dce(f: &mut Function) -> usize {
                 &a.preempt,
             );
             // Local liveness for temporaries that never leave the block.
-            let mut live_local: std::collections::HashSet<V> = std::collections::HashSet::new();
             for u in blk.term.uses() {
                 if a.dense[u as usize] == u32::MAX {
-                    live_local.insert(u);
+                    live_local[u as usize] = b;
                 }
             }
             let trace = dirty_trace(blk, a.dirty_in[b]);
             let mut keep = vec![true; blk.insts.len()];
             for (k, inst) in blk.insts.iter().enumerate().rev() {
-                let is_live = |v: V, lg: &BitSet, ll: &std::collections::HashSet<V>| {
+                let is_live = |v: V, lg: &BitSet, ll: &[usize]| {
                     let d = a.dense[v as usize];
                     if d != u32::MAX {
                         lg.contains(d as usize)
                     } else {
-                        ll.contains(&v)
+                        ll[v as usize] == b
                     }
                 };
                 let needed = inst.op.has_side_effects()
@@ -935,7 +922,7 @@ pub fn dce(f: &mut Function) -> usize {
                     if dd != u32::MAX {
                         live_g.remove(dd as usize);
                     } else {
-                        live_local.remove(&d);
+                        live_local[d as usize] = usize::MAX;
                     }
                 }
                 for u in inst.op.uses() {
@@ -943,7 +930,7 @@ pub fn dce(f: &mut Function) -> usize {
                     if du != u32::MAX {
                         live_g.insert(du as usize);
                     } else {
-                        live_local.insert(u);
+                        live_local[u as usize] = b;
                     }
                 }
                 if f.faults_precisely(&inst.op) {
