@@ -138,7 +138,16 @@ pub unsafe extern "C" fn wwt_translate_pe(
     opt_level: u32,
     flags: u32,
 ) -> *mut u8 {
-    translate_pe_impl(file, file_len, profile, n_profile, opt_level, flags, None)
+    translate_pe_impl(
+        file,
+        file_len,
+        profile,
+        n_profile,
+        opt_level,
+        flags,
+        &[],
+        None,
+    )
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -168,7 +177,49 @@ pub unsafe extern "C" fn wwt_translate_pe_with_progress(
         n_profile,
         opt_level,
         flags,
+        &[],
         Some(&mut |phase, completed, total| pe_progress(phase as u32, completed, total)),
+    )
+}
+
+/// Optional PE32 inlining hints. Each record is a caller and callee VA in
+/// little-endian order. Earlier records take precedence within a caller.
+///
+/// # Safety
+/// The PE and seed pointers follow `wwt_translate_pe`. For 1..=512 records,
+/// `edges` must point to at least `8 * n_edges` readable bytes.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub unsafe extern "C" fn wwt_translate_pe_with_inline_profile(
+    file: *const u8,
+    file_len: usize,
+    profile: *const u64,
+    n_profile: usize,
+    opt_level: u32,
+    flags: u32,
+    edges: *const u8,
+    n_edges: usize,
+    progress: u32,
+) -> *mut u8 {
+    let bytes = if (1..=512).contains(&n_edges) && !edges.is_null() {
+        std::slice::from_raw_parts(edges, n_edges * 8)
+    } else {
+        &[]
+    };
+    let mut report = |phase, completed, total| pe_progress(phase as u32, completed, total);
+    translate_pe_impl(
+        file,
+        file_len,
+        profile,
+        n_profile,
+        opt_level,
+        flags,
+        bytes,
+        if progress != 0 {
+            Some(&mut report)
+        } else {
+            None
+        },
     )
 }
 
@@ -179,6 +230,7 @@ unsafe fn translate_pe_impl(
     n_profile: usize,
     opt_level: u32,
     flags: u32,
+    edges: &[u8],
     progress: Option<&mut wwt::translate::PeProgress<'_>>,
 ) -> *mut u8 {
     let data = std::slice::from_raw_parts(file, file_len).to_vec();
@@ -202,6 +254,15 @@ unsafe fn translate_pe_impl(
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };
+    cfg.inline_profile = edges
+        .chunks_exact(8)
+        .map(|pair| {
+            (
+                u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64,
+                u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64,
+            )
+        })
+        .collect();
     match wwt::translate::translate_pe_with_progress(&pe, &cfg, &profile, progress) {
         Ok(t) => result(t.wasm),
         Err(_) => result(vec![]),

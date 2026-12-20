@@ -203,3 +203,19 @@ target is a prediction candidate only. A periodic sampler can miss a rare
 target or correlate with a loop period. Keep the original indirect path on
 guard failure. Check the independent workload transcript and benchmark with
 sampling disabled.
+
+## Ranked direct calls in PE32
+
+The optional Wasm export `wwt_translate_pe_with_inline_profile` takes the six
+ordinary PE arguments followed by a byte pointer, a record count and a progress
+flag. Each record contains two little-endian u32 image addresses, caller entry
+then callee entry, in decreasing priority. Pass at most 512 pairs per module.
+Keep discovery seeds separate. Zero or oversized counts disable this pass.
+Include the ordered profile bytes in the host's compiled-module cache key.
+
+After ordinary inlining, the translator considers remaining direct calls in
+profile order. It reuses the normal eligibility and return-address checks,
+with a growth allowance of 1,500 IR instructions per caller within the existing
+6,000-instruction limit. Stale pairs have no effect on indirect control flow.
+To evaluate a profile, train on one capture and time separate runs with
+profiling disabled, including a control without the extra hints.
