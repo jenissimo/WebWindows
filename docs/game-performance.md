@@ -137,3 +137,40 @@ mixer (4%) and Far Cry's own culling and rendering code
 * **Cold start.** The translator takes 14 s for `xrenderd3d9.dll` natively
   too (about 37,000 instructions a second), and sometimes overflows its
   stack on Wine's `opengl32.dll` (recursion whose depth varies run to run).
+
+## Measuring translated x86 control flow
+
+An observed PC can be a return address inside a function. Optimized PE translation
+with flag analysis keeps these profile entries callable and can also follow them
+in one enclosing region. This avoids a register spill and tail call on the
+ordinary path. Once a body reaches 64 blocks it stops admitting profile entries.
+An entry already included elsewhere cannot start a new chain of joined bodies.
+The existing region size limit still applies.
+
+For diagnostic builds, enable the optional Cargo feature with
+`cargo build --locked -p wwt-wasm --features wwt/event-counters --target wasm32-unknown-unknown --profile release-wasm`.
+Keep a separate translation cache for each compiler binary. The default build
+emits no counter updates. Compare FPS with the default build only.
+
+For an instrumented x86 CPU, read the little-endian unsigned words at
+`cpu + abi.cpu.EVENT_COUNTERS` up to `abi.cpu.EVENT_COUNT` while it is stopped.
+Use the same CPU instance at both ends of a window. Subtract snapshots with
+`(end - start) >>> 0` before dividing by the frame count. Sample often enough
+that each delta is below 2^32. For long runs, accumulate those deltas in the host.
+Resetting or recycling the CPU starts a new series. The x64 layout does not
+collect these events.
+
+| Index | Dynamic event |
+|---|---|
+| 0 | Translated function entry, including tail calls |
+| 1–3 | Direct local call, direct call via lookup, indirect call |
+| 4 | Tail lookup including switch fallback |
+| 5–6 | Direct tail call, exit to dispatcher |
+| 7 | Guest return terminator |
+| 8–9 | Individual state stores in sync and loads in reload, including slow paths |
+| 10 | Flag stores included in index 8 |
+| 11 | Shared fault block entered |
+| 12 | Preemption poll, including polls that continue |
+
+State counts measure emitted register transfers at run time. They exclude
+ordinary guest memory operations. Preemption polls are distinct from yields.

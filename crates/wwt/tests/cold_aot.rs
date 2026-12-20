@@ -112,3 +112,53 @@ fn pe_reentry_into_a_full_region_keeps_the_shared_tail_reachable() {
         .iter()
         .any(|b| b.addr == base + 6 && !b.insts.is_empty()));
 }
+
+#[test]
+fn profile_continuations_keep_external_entries_without_copying_every_suffix() {
+    use std::path::Path;
+    use wwt::discover::{Discovery, FlatCode, SeedKind};
+    use wwt::pe::PeFile;
+    use wwt::translate::{image_meta, translate_discovered, Config};
+
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/binaries/hello.exe");
+    let meta = image_meta(&PeFile::parse(std::fs::read(path).unwrap()).unwrap());
+    let base = meta.image_base + 0x1000;
+    let src = FlatCode {
+        base,
+        bytes: vec![0x40, 0x41, 0x42, 0x43, 0xc3],
+    };
+    let mut d = Discovery::new();
+    d.add_function_seed(base, SeedKind::Entry);
+    d.add_function_seed(base + 1, SeedKind::Profile);
+    d.add_function_seed(base + 2, SeedKind::Profile);
+    d.add_function_seed(base + 3, SeedKind::Export);
+    d.explore(&src);
+    let mut cfg = Config::default();
+    cfg.prove_flags_abi = true;
+    cfg.lift.define_all_flags = true;
+    let out = translate_discovered(
+        &src,
+        &mut d,
+        &cfg,
+        Some(&meta),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(out.entries, [base, base + 1, base + 2, base + 3]);
+    let exits = |i: usize| {
+        out.ir[i]
+            .blocks
+            .iter()
+            .filter_map(|b| match b.term {
+                Term::Exit(t) => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(exits(0), [base + 3]);
+    assert_eq!(exits(1), [base + 2]);
+    assert_eq!(exits(2), [base + 3]);
+    assert!(exits(3).is_empty());
+}

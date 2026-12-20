@@ -71,6 +71,14 @@ pub mod cpu {
     pub const SMC_FIRST_PAGE: u32 = 580;
     pub const SMC_END_PAGE: u32 = 584;
     pub const SIZE: u32 = 640;
+    // Diagnostic x86 builds use the padding after the SMC range. The x64 GPR
+    // bank overlaps this area, so its emitter never writes these words.
+    #[cfg(feature = "event-counters")]
+    pub const EVENT_COUNTERS: u32 = SMC_END_PAGE + 4;
+    #[cfg(feature = "event-counters")]
+    pub const EVENT_COUNT: u32 = 13;
+    #[cfg(feature = "event-counters")]
+    const _: () = assert!(EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE);
 
     pub const fn gpr(i: u32) -> u32 {
         GPR + i * 4
@@ -368,6 +376,10 @@ pub fn abi_json() -> String {
         ("FPU_I64_VALID", FPU_I64_VALID),
         ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),
         ("SMC_END_PAGE", SMC_END_PAGE),
+        #[cfg(feature = "event-counters")]
+        ("EVENT_COUNTERS", EVENT_COUNTERS),
+        #[cfg(feature = "event-counters")]
+        ("EVENT_COUNT", EVENT_COUNT),
         ("SIZE", SIZE),
     ]
     .into_iter()

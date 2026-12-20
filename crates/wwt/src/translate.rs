@@ -523,6 +523,8 @@ fn translate_discovered_reporting(
     #[cfg(target_arch = "wasm32")]
     let mut heap_pages = 0;
     let mut covered = (meta.is_some() && cfg.prove_flags_abi).then(HashSet::new);
+    let mut joined =
+        (covered.is_some() && cfg.opt_level > 0 && cfg.mode() == Mode::X86).then(HashSet::new);
     let mut done: BTreeSet<u64> = BTreeSet::new();
     loop {
         let todo: Vec<u64> = d
@@ -552,8 +554,14 @@ fn translate_discovered_reporting(
                 (Some(n), _) => crate::builtin::native_body(entry, n, cfg.lift.mem64),
                 (None, Some(b)) => crate::builtin::body(entry, b, cfg.lift.mem64),
                 (None, None) => {
-                    let lifted =
-                        crate::lift::lift_region(src, d, entry, &cfg.lift, covered.as_mut());
+                    let lifted = crate::lift::lift_region(
+                        src,
+                        d,
+                        entry,
+                        &cfg.lift,
+                        covered.as_mut(),
+                        joined.as_mut(),
+                    );
                     report.unsupported.extend(lifted.unsupported);
                     for e in lifted.extra_entries {
                         d.add_function_seed(e, SeedKind::Call);
