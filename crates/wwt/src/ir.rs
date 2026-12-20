@@ -771,6 +771,13 @@ pub enum Op {
         val: V,
         len: V,
     },
+    /// Repeats a little-endian word or dword over a range checked by the lifter.
+    MemFillPattern {
+        dst: V,
+        val: V,
+        len: V,
+        size: u8,
+    },
     /// Reads a condition from the current flag state. Lowered away by the
     /// flag pass before optimization.
     Cond(Cc),
@@ -854,7 +861,9 @@ impl Op {
                 ..
             } => vec![*addr, *expected, *new],
             Op::MemCopy { dst, src, len } => vec![*dst, *src, *len],
-            Op::MemFill { dst, val, len } => vec![*dst, *val, *len],
+            Op::MemFill { dst, val, len } | Op::MemFillPattern { dst, val, len, .. } => {
+                vec![*dst, *val, *len]
+            }
             Op::CallHelper(_, args) => args.clone(),
             Op::RoundPc { single, value } => vec![*single, *value],
             Op::Math { a, b, .. } => vec![*a, *b],
@@ -882,7 +891,9 @@ impl Op {
                 ..
             } => vec![addr, expected, new],
             Op::MemCopy { dst, src, len } => vec![dst, src, len],
-            Op::MemFill { dst, val, len } => vec![dst, val, len],
+            Op::MemFill { dst, val, len } | Op::MemFillPattern { dst, val, len, .. } => {
+                vec![dst, val, len]
+            }
             Op::CallHelper(_, args) => args.iter_mut().collect(),
             Op::RoundPc { single, value } => vec![single, value],
             Op::Math { a, b, .. } => vec![a, b],
@@ -901,6 +912,7 @@ impl Op {
             | Op::MemCopy { .. }
             | Op::MemFill { .. }
             | Op::SmcBarrier(_)
+            | Op::MemFillPattern { .. }
             | Op::FaultIf { .. } => true,
             // Checked guest loads can fault; atomic loads order memory.
             Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,
@@ -918,7 +930,7 @@ impl Op {
             | Op::StoreIf { mem, .. }
             | Op::AtomicRmw { mem, .. }
             | Op::AtomicCmpxchg { mem, .. } => mem.space == Space::Guest,
-            Op::MemCopy { .. } | Op::MemFill { .. } => true,
+            Op::MemCopy { .. } | Op::MemFill { .. } | Op::MemFillPattern { .. } => true,
             _ => false,
         }
     }
@@ -1403,6 +1415,18 @@ impl fmt::Display for Op {
             Op::MemFill { dst, val, len } => write!(
                 f,
                 "memfill {}, {}, {}",
+                VName(*dst),
+                VName(*val),
+                VName(*len)
+            ),
+            Op::MemFillPattern {
+                dst,
+                val,
+                len,
+                size,
+            } => write!(
+                f,
+                "memfill_pattern.{size} {}, {}, {}",
                 VName(*dst),
                 VName(*val),
                 VName(*len)

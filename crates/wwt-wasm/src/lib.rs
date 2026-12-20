@@ -113,6 +113,9 @@ pub unsafe extern "C" fn wwt_translate(
         flags,
     );
     cfg.codegen.guest_limit = guest_limit(flags);
+    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS) == 0 {
+        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
+    }
     let src = FlatCode { base, bytes: code };
     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
         Ok(t) => result(t.wasm),
@@ -193,6 +196,9 @@ unsafe fn translate_pe_impl(
         flags,
     );
     cfg.codegen.guest_limit = guest_limit(flags);
+    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS) == 0 {
+        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
+    }
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };

@@ -52,6 +52,8 @@ jobs:
         run: |
           install -m 644 "$GITHUB_WORKSPACE/target/wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm" public/wwt-provider/wwt_abi11.wasm
           bun install --frozen-lockfile
+          cp ../.github/rep-fill.test.ts tools/tests/wwt-rep-fill.test.ts
+          bun test tools/tests/wwt-rep-fill.test.ts
           bun test tools/tests/pe-aot-native-progress.test.ts \
             tools/tests/wwt-fast-smc.test.ts \
             tools/tests/wwt-instruction-coverage.test.ts \
