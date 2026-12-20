@@ -33,6 +33,7 @@ jobs:
       - name: Run translator and i386 oracle tests
         run: |
           cargo test --locked -p wwt -p wwt-wasm
+          cargo test --locked -p wwt --features call-samples --test event_counters
           cargo test --locked -p wwt-testkit --test mem_forward
           cargo test --locked -p wwt-testkit --test instructions i386::
       - name: Build the BottleShip provider
