@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use crate::abi::{addr::NULL_LIMIT, fault, flags as fl};
-use crate::discover::{CodeSource, Discovery};
+use crate::discover::{CodeSource, Discovery, SeedKind};
 use crate::ir::*;
 
 /// Instructions the lifter turns into nothing but a fault: privileged ones,
@@ -231,6 +231,9 @@ fn cc_of(c: ConditionCode) -> Cc {
 /// Functions with more blocks keep x87 values local to each block.
 const X87_CARRY_MAX_BLOCKS: usize = 64;
 
+/// Stop admitting alternate entries once a region is already large.
+const PROFILE_JOIN_LIMIT: usize = 64;
+
 /// Lifts the function starting at `entry`.
 pub fn lift_function(
     src: &dyn CodeSource,
@@ -238,7 +241,7 @@ pub fn lift_function(
     entry: u64,
     cfg: &LiftConfig,
 ) -> Lifted {
-    lift_region(src, disc, entry, cfg, None)
+    lift_region(src, disc, entry, cfg, None, None)
 }
 
 pub(crate) fn lift_region(
@@ -247,6 +250,7 @@ pub(crate) fn lift_region(
     entry: u64,
     cfg: &LiftConfig,
     covered: Option<&mut HashSet<u64>>,
+    mut joined: Option<&mut HashSet<u64>>,
 ) -> Lifted {
     // Cut only incoming edges to a previously full region. An entry
     // created at the cut must be able to traverse the region itself.
@@ -254,12 +258,15 @@ pub(crate) fn lift_region(
         .as_deref()
         .filter(|set| !set.is_empty() && !set.contains(&entry));
     // Collect the function's x86 blocks: everything reachable from the entry
-    // through jumps, branches and call continuations, without entering
-    // other functions.
+    // through jumps, branches and call continuations. A profile records
+    // resume PCs as well as calls. Keep those labels in one enclosing body
+    // while still compiling each as a separate external entry. A joined
+    // label cannot start another chain of overlapping copies.
     let mut order: Vec<u64> = vec![];
     let mut seen = BTreeMap::new();
     let mut work = VecDeque::from([(entry, None)]);
     let mut extra = vec![];
+    let primary = joined.as_ref().is_some_and(|set| !set.contains(&entry));
     while let Some((b, predecessor)) = work.pop_front() {
         if let Some(previous) = seen.get_mut(&b) {
             if *previous != predecessor {
@@ -267,7 +274,13 @@ pub(crate) fn lift_region(
             }
             continue;
         }
-        if b != entry && disc.functions.contains(&b) {
+        let alternate = b != entry && disc.functions.contains(&b);
+        if alternate
+            && (!primary
+                || order.len() >= PROFILE_JOIN_LIMIT
+                || disc.seed_kinds.get(&b) != Some(&SeedKind::Profile)
+                || joined.as_ref().is_some_and(|set| set.contains(&b)))
+        {
             continue;
         }
         // Addresses with no decoded code (outside the region being
@@ -278,6 +291,11 @@ pub(crate) fn lift_region(
         if order.len() >= cfg.max_blocks || boundary.is_some_and(|set| set.contains(&b)) {
             extra.push(b);
             continue;
+        }
+        if alternate {
+            if let Some(set) = &mut joined {
+                set.insert(b);
+            }
         }
         seen.insert(b, predecessor);
         order.push(b);
@@ -1090,9 +1108,6 @@ impl<'a> Lifter<'a> {
     fn block_for(&self, addr: u64) -> Option<BlockId> {
         if addr == self.entry {
             return Some(0);
-        }
-        if self.disc.functions.contains(&addr) {
-            return None;
         }
         self.blocks.get(&addr).copied()
     }

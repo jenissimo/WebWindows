@@ -27,6 +27,24 @@ use crate::ir::*;
 use crate::opt::{self, Analysis, StateMask, ALL_STATE, FAULT_SYNC};
 use crate::reducible;
 
+/// Append-only order for the x86 per-CPU event snapshot. Counts wrap at 2^32.
+#[derive(Clone, Copy)]
+enum Event {
+    Entry,
+    DirectCall,
+    ExternalCall,
+    IndirectCall,
+    TailLookup,
+    DirectExit,
+    ExternalExit,
+    Return,
+    StateStore,
+    StateLoad,
+    FlagStore,
+    Fault,
+    PreemptPoll,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodegenConfig {
     pub mem_checks: bool,
@@ -1019,6 +1037,21 @@ impl<'g, 'a> FnGen<'g, 'a> {
         (func, traps)
     }
 
+    fn count(&mut self, event: Event, amount: i32) {
+        #[cfg(feature = "event-counters")]
+        if self.f.mode == Mode::X86 && amount != 0 {
+            let offset = cpu::EVENT_COUNTERS + 4 * event as u32;
+            self.emit(W::LocalGet(0));
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(offset, 2)));
+            self.emit(W::I32Const(amount));
+            self.emit(W::I32Add);
+            self.emit(W::I32Store(memarg(offset, 2)));
+        }
+        #[cfg(not(feature = "event-counters"))]
+        let _ = (event, amount);
+    }
+
     fn emit(&mut self, i: W<'static>) {
         match i {
             W::Block(_) | W::Loop(_) | W::If(_) => self.open_labels += 1,
@@ -1047,6 +1080,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     // ---- State write-back ----------------------------------------------------
 
     fn sync(&mut self, mask: StateMask) {
+        let (mut stores, mut flags) = (0, 0);
         for v in 0..NUM_STATE {
             if mask >> v & 1 == 0 || v == CPU {
                 continue;
@@ -1054,6 +1088,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
             if self.local_of[v as usize] == UNASSIGNED {
                 continue;
             }
+            stores += 1;
+            flags += i32::from(FLAG_STATE.contains(&v));
             if !self.in_fault {
                 self.residue.state_stores += 1;
                 if FLAG_STATE.contains(&v) {
@@ -1071,9 +1107,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 _ => self.emit(W::I32Store(memarg(off, 2))),
             }
         }
+        self.count(Event::StateStore, stores);
+        self.count(Event::FlagStore, flags);
     }
 
     fn reload(&mut self, mask: StateMask) {
+        let mut loads = 0;
         for v in 0..NUM_STATE {
             if mask >> v & 1 == 0 || v == CPU {
                 continue;
@@ -1094,7 +1133,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 _ => self.emit(W::I32Load(memarg(off, 2))),
             }
             self.set(v);
+            loads += 1;
         }
+        self.count(Event::StateLoad, loads);
     }
 
     fn code64(&self) -> bool {
@@ -1198,6 +1239,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// and calls the host, which returns where to continue (a Windows
     /// exception dispatcher, with the guest stack set up for it).
     fn fault_block(&mut self, mask: StateMask, code: u32) {
+        self.count(Event::Fault, 1);
         self.in_fault = true;
         self.sync(mask);
         self.emit(W::LocalGet(0));
@@ -1336,6 +1378,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn call_lookup(&mut self, t: u32, tail: bool) {
+        if tail {
+            self.count(Event::TailLookup, 1);
+        }
         self.residue.lookups += 1;
         self.emit(W::LocalGet(0));
         self.emit(W::LocalGet(t));
@@ -1439,6 +1484,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
         }
         self.compute_max_of(&order);
+        self.count(Event::Entry, 1);
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
@@ -1593,6 +1639,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
+        self.count(Event::PreemptPoll, 1);
         self.emit(W::GlobalGet(G_TICK));
         self.emit(W::I32Load(memarg(0, 2)));
         self.emit(W::LocalGet(0));
@@ -1792,6 +1839,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 match target {
                     CallTarget::Direct(addr) => match self.m.direct_target(addr) {
                         Some(fi) => {
+                            self.count(Event::DirectCall, 1);
                             self.residue.calls += 1;
                             self.emit(W::LocalGet(0));
                             self.emit(W::Call(fi));
@@ -1800,6 +1848,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                             self.code_const(addr);
                             let t = self.tmp_code();
                             self.emit(W::LocalSet(t));
+                            self.count(Event::ExternalCall, 1);
                             self.call_lookup(t, false);
                         }
                     },
@@ -1807,6 +1856,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.get_code(v);
                         let t = self.tmp_code();
                         self.emit(W::LocalSet(t));
+                        self.count(Event::IndirectCall, 1);
                         self.call_lookup(t, false);
                     }
                 }
@@ -1835,16 +1885,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.sync(dirty);
                 match self.m.direct_target(addr) {
                     Some(fi) => {
+                        self.count(Event::DirectExit, 1);
                         self.emit(W::LocalGet(0));
                         self.emit(W::ReturnCall(fi));
                     }
                     None => {
+                        self.count(Event::ExternalExit, 1);
                         self.code_const(addr);
                         self.emit(W::Return);
                     }
                 }
             }
             Term::Ret(v) => {
+                self.count(Event::Return, 1);
                 self.sync(dirty);
                 self.get_code(v);
                 self.emit(W::Return);
