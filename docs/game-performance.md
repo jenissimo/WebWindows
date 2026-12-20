@@ -174,3 +174,32 @@ collect these events.
 
 State counts measure emitted register transfers at run time. They exclude
 ordinary guest memory operations. Preemption polls are distinct from yields.
+
+### Indirect call samples
+
+Build the Fast i386 provider with
+`cargo build --locked -p wwt-wasm --target wasm32-unknown-unknown --profile release-wasm --features wwt/call-samples`.
+This also enables event counters. Use a distinct cache and a runtime that
+allocates the full advertised CPU size. The diagnostic x86 CPU has an extra
+512 KiB for a ring. The standard provider keeps its 640-byte CPU layout.
+
+Every 1,024th indirect call that passed the call depth check records four
+little-endian u32 words before table lookup. The ring starts at
+`abi.cpu.CALL_SAMPLES` bytes from the CPU base and holds
+`abi.cpu.CALL_SAMPLE_CAPACITY` records. The period is
+`abi.cpu.CALL_SAMPLE_PERIOD`. The current slot is
+`floor(eventCounters[3] / period) % capacity`, including after counter wrap.
+
+| Word | Value |
+|---|---|
+| 0 | Guest return PC, which identifies the call site |
+| 1 | Guest destination before lookup |
+| 2 | Dirty GPR mask in bits 0–7 and continuation reload mask in bits 16–23 |
+| 3 | Entry PC of the enclosing translated function, after inlining |
+
+The masks use x86 register encoding order. The reload mask describes an
+ordinary matching return. A fault or unwind can skip the reload. A sampled
+target is a prediction candidate only. A periodic sampler can miss a rare
+target or correlate with a loop period. Keep the original indirect path on
+guard failure. Check the independent workload transcript and benchmark with
+sampling disabled.

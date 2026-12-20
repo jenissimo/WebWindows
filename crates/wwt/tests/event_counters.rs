@@ -27,3 +27,35 @@ fn event_stores_match_the_advertised_cpu_layout() {
         assert!(!(0..13).any(has_store));
     }
 }
+
+#[test]
+fn sampling_only_instruments_indirect_calls() {
+    let abi: serde_json::Value = serde_json::from_str(&wwt::abi::abi_json()).unwrap();
+    let cpu = &abi["cpu"];
+    let cfg = Config::default();
+    // call eax / ret
+    let (f, unsupported) = translate_snippet(&[0xff, 0xd0, 0xc3], 0x401000, &cfg);
+    assert!(unsupported.is_empty());
+    let wasm = build_module(&[f], &cfg);
+    wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+        .validate_all(&wasm)
+        .unwrap();
+    let text = wasmprinter::print_bytes(&wasm).unwrap();
+    if cfg!(feature = "call-samples") {
+        assert_eq!(cpu["CALL_SAMPLE_PERIOD"], 1024);
+        assert_eq!(cpu["CALL_SAMPLE_CAPACITY"], 32768);
+        assert_eq!(cpu["CALL_SAMPLES"], 640);
+        assert_eq!(cpu["SIZE"], 640 + 32768 * 16);
+        for offset in [640, 644, 648, 652] {
+            assert_eq!(
+                text.matches(&format!("i32.store offset={offset}\n"))
+                    .count(),
+                1
+            );
+        }
+    } else {
+        assert!(cpu["CALL_SAMPLES"].is_null());
+        assert_eq!(cpu["SIZE"], 640);
+        assert!(!text.contains("i32.store offset=640\n"));
+    }
+}

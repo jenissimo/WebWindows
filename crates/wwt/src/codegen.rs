@@ -1052,6 +1052,51 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let _ = (event, amount);
     }
 
+    /// Sample after the depth check and before lookup. The event count is
+    /// already incremented, so sample one occupies slot one, not slot zero.
+    #[cfg(feature = "call-samples")]
+    fn sample_call(&mut self, target: u32, ret: u64, dirty: StateMask, cont: BlockId) {
+        if self.mem64() || self.f.mode != Mode::X86 {
+            return;
+        }
+        let scratch = self.tmp_i32b;
+        debug_assert_ne!(scratch, target);
+        let offset = cpu::EVENT_COUNTERS + 4 * Event::IndirectCall as u32;
+        let period = cpu::CALL_SAMPLE_PERIOD;
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(offset, 2)));
+        self.emit(W::LocalTee(scratch));
+        self.emit(W::I32Const((period - 1) as i32));
+        self.emit(W::I32And);
+        self.emit(W::I32Eqz);
+        self.emit(W::If(BlockType::Empty));
+        // Scale the sample number to a 16-byte offset in a single shift.
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(scratch));
+        self.emit(W::I32Const(period.trailing_zeros() as i32 - 4));
+        self.emit(W::I32ShrU);
+        self.emit(W::I32Const(((cpu::CALL_SAMPLE_CAPACITY - 1) * 16) as i32));
+        self.emit(W::I32And);
+        self.emit(W::I32Add);
+        self.emit(W::LocalSet(scratch));
+        let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
+        let masks = (dirty & 0xff) | ((live & 0xff) << 16);
+        for (i, value) in [
+            W::I32Const(ret as i32),
+            W::LocalGet(target),
+            W::I32Const(masks as i32),
+            W::I32Const(self.f.entry as i32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.emit(W::LocalGet(scratch));
+            self.emit(value);
+            self.emit(W::I32Store(memarg(cpu::CALL_SAMPLES + i as u32 * 4, 2)));
+        }
+        self.emit(W::End);
+    }
+
     fn emit(&mut self, i: W<'static>) {
         match i {
             W::Block(_) | W::Loop(_) | W::If(_) => self.open_labels += 1,
@@ -1857,6 +1902,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         let t = self.tmp_code();
                         self.emit(W::LocalSet(t));
                         self.count(Event::IndirectCall, 1);
+                        #[cfg(feature = "call-samples")]
+                        self.sample_call(t, ret, dirty, cont);
                         self.call_lookup(t, false);
                     }
                 }

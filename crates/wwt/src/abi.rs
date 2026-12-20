@@ -70,7 +70,22 @@ pub mod cpu {
     /// A zero end means there is no pending invalidation.
     pub const SMC_FIRST_PAGE: u32 = 580;
     pub const SMC_END_PAGE: u32 = 584;
+    #[cfg(not(feature = "call-samples"))]
     pub const SIZE: u32 = 640;
+    #[cfg(feature = "call-samples")]
+    pub const CALL_SAMPLES: u32 = 640;
+    #[cfg(feature = "call-samples")]
+    pub const CALL_SAMPLE_CAPACITY: u32 = 32768;
+    #[cfg(feature = "call-samples")]
+    pub const CALL_SAMPLE_PERIOD: u32 = 1024;
+    #[cfg(feature = "call-samples")]
+    pub const SIZE: u32 = CALL_SAMPLES + 16 * CALL_SAMPLE_CAPACITY;
+    #[cfg(feature = "call-samples")]
+    const _: () = assert!(
+        CALL_SAMPLE_CAPACITY.is_power_of_two()
+            && CALL_SAMPLE_PERIOD.is_power_of_two()
+            && CALL_SAMPLE_PERIOD >= 16
+    );
     // Diagnostic x86 builds use the padding after the SMC range. The x64 GPR
     // bank overlaps this area, so its emitter never writes these words.
     #[cfg(feature = "event-counters")]
@@ -380,6 +395,12 @@ pub fn abi_json() -> String {
         ("EVENT_COUNTERS", EVENT_COUNTERS),
         #[cfg(feature = "event-counters")]
         ("EVENT_COUNT", EVENT_COUNT),
+        #[cfg(feature = "call-samples")]
+        ("CALL_SAMPLES", CALL_SAMPLES),
+        #[cfg(feature = "call-samples")]
+        ("CALL_SAMPLE_CAPACITY", CALL_SAMPLE_CAPACITY),
+        #[cfg(feature = "call-samples")]
+        ("CALL_SAMPLE_PERIOD", CALL_SAMPLE_PERIOD),
         ("SIZE", SIZE),
     ]
     .into_iter()
