@@ -110,6 +110,69 @@ pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
     changed
 }
 
+/// Consider only direct calls still present after ordinary inlining. The profile
+/// ranks opportunities but never supplies a control-flow target.
+pub(crate) fn inline_profiled(funcs: &mut [Function], edges: &[(u64, u64)]) -> Vec<usize> {
+    let mut callers = HashMap::<u64, HashMap<u64, usize>>::new();
+    let mut targets = std::collections::HashSet::new();
+    for (rank, &(caller, target)) in edges.iter().take(512).enumerate() {
+        if caller != target {
+            callers
+                .entry(caller)
+                .or_default()
+                .entry(target)
+                .or_insert(rank);
+            targets.insert(target);
+        }
+    }
+    // Snapshot before mutating callers so a chain cannot expand transitively.
+    let bodies: HashMap<_, _> = funcs
+        .iter()
+        .filter(|g| targets.contains(&g.entry) && size(g) <= MEDIUM && is_inlinable(g))
+        .map(|g| (g.entry, g.clone()))
+        .collect();
+    let mut changed = Vec::new();
+    for (i, f) in funcs.iter_mut().enumerate() {
+        let Some(ranks) = callers.get(&f.entry) else {
+            continue;
+        };
+        let mut sites = Vec::new();
+        for (b, block) in f.blocks.iter().enumerate() {
+            if let Term::Call {
+                target: CallTarget::Direct(t),
+                ret,
+                cont,
+            } = block.term
+            {
+                if let (Some(&rank), Some(g)) = (ranks.get(&t), bodies.get(&t)) {
+                    sites.push((rank, b, g, ret, cont));
+                }
+            }
+        }
+        sites.sort_unstable_by_key(|&(rank, b, ..)| (rank, b));
+        let mut remaining = MEDIUM.min(MAX_CALLER.saturating_sub(size(f)));
+        for (_, b, g, ret, cont) in sites {
+            // Each return also adds a comparison and a mismatch exit.
+            let cost = size(g)
+                + 3 * g
+                    .blocks
+                    .iter()
+                    .filter(|b| matches!(b.term, Term::Ret(_)))
+                    .count();
+            if cost > remaining {
+                continue;
+            }
+            remaining -= cost;
+            let entry = splice(f, g, ret, cont);
+            f.blocks[b].term = Term::Jump(entry);
+            if changed.last() != Some(&i) {
+                changed.push(i);
+            }
+        }
+    }
+    changed
+}
+
 /// Copies `g` into `f`, returning the block that starts it. Returns of `g`
 /// continue at `cont` when they pop `ret`, and leave the function for the
 /// popped address otherwise.
@@ -253,6 +316,55 @@ mod tests {
         }
         // The callee itself is unchanged.
         assert!(matches!(funcs[1].blocks[0].term, Term::Ret(_)));
+    }
+
+    #[test]
+    fn profile_does_not_override_control_flow_or_target_eligibility() {
+        let (f, g) = caller_and_callee();
+        let mut funcs = [f, g];
+        let edges = [(0x1000, 0x2000)];
+        assert!(inline_profiled(&mut funcs, &[(0x2000, 0x1000), (0x1000, 0x3000)]).is_empty());
+        funcs[1].blocks[0].term = Term::Exit(0x3000);
+        assert!(inline_profiled(&mut funcs, &edges).is_empty());
+        funcs[1].blocks[0].term = Term::Ret(EAX);
+        funcs[0].blocks[0].term = Term::Call {
+            target: CallTarget::Indirect(ECX),
+            ret: 0x1005,
+            cont: 1,
+        };
+        assert!(inline_profiled(&mut funcs, &edges).is_empty());
+    }
+
+    #[test]
+    fn profile_respects_priority_growth_and_return_checks() {
+        let (mut f, mut g) = caller_and_callee();
+        f.new_block(0x100a);
+        f.blocks[1].term = Term::Call {
+            target: CallTarget::Direct(0x3000),
+            ret: 0x100a,
+            cont: 2,
+        };
+        f.blocks[2].term = Term::Ret(EAX);
+        let mut h = g.clone();
+        h.entry = 0x3000;
+        h.blocks[0].addr = h.entry;
+        // Each body fits separately. Copying both would exceed the growth limit.
+        for body in [&mut g, &mut h] {
+            for _ in 0..MEDIUM / 2 {
+                body.new_block(body.entry);
+            }
+        }
+        let mut funcs = [f, g, h];
+        let edges = [(0x1000, 0x3000), (0x1000, 0x2000), (0x1000, 0x3000)];
+        assert_eq!(inline_profiled(&mut funcs, &edges), vec![0]);
+        let f = &funcs[0];
+        assert!(matches!(f.blocks[0].term, Term::Call { .. }));
+        assert!(matches!(f.blocks[1].term, Term::Jump(3)));
+        let Term::Branch { t: 2, f: leave, .. } = f.blocks[3].term else {
+            panic!()
+        };
+        assert!(matches!(f.blocks[leave as usize].term, Term::JmpInd(_)));
+        assert!(size(f) <= MEDIUM + 3);
     }
 
     #[test]

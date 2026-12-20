@@ -31,6 +31,8 @@ pub struct Config {
     pub scan_data: bool,
     /// Inline small leaf functions into their callers (opt level 1).
     pub inline: bool,
+    /// Direct (caller, callee) addresses in descending profile priority.
+    pub inline_profile: Vec<(u64, u64)>,
     /// Give exported memory functions (`memmove`, `memset`, ...) built-in
     /// bodies using WebAssembly's bulk memory operations.
     pub builtins: bool,
@@ -59,6 +61,7 @@ impl Default for Config {
             opt_level: 1,
             scan_data: true,
             inline: true,
+            inline_profile: Vec::new(),
             builtins: true,
             c_abi: None,
             prove_flags_abi: false,
@@ -652,6 +655,11 @@ fn translate_discovered_reporting(
     if cfg.opt_level > 0 && cfg.inline {
         for i in crate::inline::inline_calls(&mut funcs) {
             opt::optimize(&mut funcs[i], cfg.opt_level);
+        }
+        if !cfg.inline_profile.is_empty() && cfg.mode() == Mode::X86 && !cfg.codegen.mem64 {
+            for i in crate::inline::inline_profiled(&mut funcs, &cfg.inline_profile) {
+                opt::optimize(&mut funcs[i], cfg.opt_level);
+            }
         }
     }
     funcs.sort_by_key(|f| f.entry);
