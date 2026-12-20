@@ -518,6 +518,11 @@ fn translate_discovered_reporting(
     report.jump_tables = d.jump_tables.len();
     report.x86_instructions = d.insts.len();
     let mut funcs: Vec<Function> = vec![];
+    // dlmalloc grows Wasm memory in small increments. After a growth,
+    // leave a free extent for subsequent IR allocations. Never require it.
+    #[cfg(target_arch = "wasm32")]
+    let mut heap_pages = 0;
+    let mut covered = (meta.is_some() && cfg.prove_flags_abi).then(HashSet::new);
     let mut done: BTreeSet<u64> = BTreeSet::new();
     loop {
         let todo: Vec<u64> = d
@@ -547,7 +552,8 @@ fn translate_discovered_reporting(
                 (Some(n), _) => crate::builtin::native_body(entry, n, cfg.lift.mem64),
                 (None, Some(b)) => crate::builtin::body(entry, b, cfg.lift.mem64),
                 (None, None) => {
-                    let lifted = lift_function(src, d, entry, &cfg.lift);
+                    let lifted =
+                        crate::lift::lift_region(src, d, entry, &cfg.lift, covered.as_mut());
                     report.unsupported.extend(lifted.unsupported);
                     for e in lifted.extra_entries {
                         d.add_function_seed(e, SeedKind::Call);
@@ -562,6 +568,17 @@ fn translate_discovered_reporting(
             };
             f.trapping_mem = cfg.trapping_mem();
             funcs.push(f);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let pages = core::arch::wasm32::memory_size::<0>();
+                if pages > heap_pages && pages >= 1024 {
+                    let mut spare = Vec::<u8>::new();
+                    if spare.try_reserve_exact((pages / 4).min(1024) << 16).is_ok() {
+                        drop(std::hint::black_box(spare));
+                    }
+                    heap_pages = core::arch::wasm32::memory_size::<0>();
+                }
+            }
             if funcs.len() % 64 == 0 {
                 if let Some(progress) = &mut progress {
                     progress(PePhase::Lift, funcs.len(), 0);

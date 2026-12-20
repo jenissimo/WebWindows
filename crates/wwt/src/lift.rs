@@ -10,7 +10,7 @@
 //! zero-extends (as the hardware does) and 8/16-bit writes merge. Only
 //! 64-bit operand sizes take the i64 paths.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
@@ -238,6 +238,21 @@ pub fn lift_function(
     entry: u64,
     cfg: &LiftConfig,
 ) -> Lifted {
+    lift_region(src, disc, entry, cfg, None)
+}
+
+pub(crate) fn lift_region(
+    src: &dyn CodeSource,
+    disc: &Discovery,
+    entry: u64,
+    cfg: &LiftConfig,
+    covered: Option<&mut HashSet<u64>>,
+) -> Lifted {
+    // Cut only incoming edges to a previously full region. An entry
+    // created at the cut must be able to traverse the region itself.
+    let boundary = covered
+        .as_deref()
+        .filter(|set| !set.is_empty() && !set.contains(&entry));
     // Collect the function's x86 blocks: everything reachable from the entry
     // through jumps, branches and call continuations, without entering
     // other functions.
@@ -260,7 +275,7 @@ pub fn lift_function(
         if b != entry && !disc.insts.contains_key(&b) {
             continue;
         }
-        if order.len() >= cfg.max_blocks {
+        if order.len() >= cfg.max_blocks || boundary.is_some_and(|set| set.contains(&b)) {
             extra.push(b);
             continue;
         }
@@ -268,6 +283,11 @@ pub fn lift_function(
         order.push(b);
         for s in x86_successors(src, disc, b) {
             work.push_back((s, Some(b)));
+        }
+    }
+    if order.len() == cfg.max_blocks {
+        if let Some(set) = covered {
+            set.extend(order.iter().copied());
         }
     }
     let mut f = Function::new_in(entry, cfg.mode, cfg.mem64);
