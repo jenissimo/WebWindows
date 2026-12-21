@@ -62,6 +62,9 @@ pub mod cpu {
     /// Translated calls currently nested in WebAssembly calls on this
     /// thread: past a limit a call unwinds to the dispatch loop instead.
     pub const CALL_DEPTH: u32 = 376;
+    /// Non-zero when code translated with `CodegenConfig::smc_record` has
+    /// marked pages in the store map (`store_map::WRITTEN`).
+    pub const SMC_WRITTEN: u32 = 380;
     /// Scratch space for the host and kernel.
     pub const SCRATCH: u32 = 384;
     pub const FPU_I64: u32 = 512;
@@ -86,8 +89,8 @@ pub mod cpu {
             && CALL_SAMPLE_PERIOD.is_power_of_two()
             && CALL_SAMPLE_PERIOD >= 16
     );
-    // Diagnostic x86 builds use the padding after the SMC range. The x64 GPR
-    // bank overlaps this area, so its emitter never writes these words.
+    // Diagnostic x86 builds use the padding after the SMC range, and their
+    // call samples the x64 extension, so the x64 emitter writes neither.
     #[cfg(feature = "event-counters")]
     pub const EVENT_COUNTERS: u32 = SMC_END_PAGE + 4;
     #[cfg(feature = "event-counters")]
@@ -108,20 +111,23 @@ pub mod cpu {
 pub mod cpu64 {
     /// The sixteen general registers (rax, rcx, rdx, rbx, rsp, rbp, rsi,
     /// rdi, r8..r15), 8 bytes each.
-    pub const GPR: u32 = 512;
+    pub const GPR: u32 = 640;
+    // x87 and MMX code writes the exact-integer registers in both modes.
+    #[cfg(not(feature = "call-samples"))]
+    const _: () = assert!(GPR >= super::cpu::SIZE);
     /// Lazy flag result and operands, 8 bytes each.
-    pub const FR: u32 = 640;
-    pub const FA: u32 = 648;
-    pub const FB: u32 = 656;
-    pub const FC: u32 = 664;
-    pub const FS_BASE: u32 = 672;
-    pub const GS_BASE: u32 = 680;
+    pub const FR: u32 = 768;
+    pub const FA: u32 = 776;
+    pub const FB: u32 = 784;
+    pub const FC: u32 = 792;
+    pub const FS_BASE: u32 = 800;
+    pub const GS_BASE: u32 = 808;
     /// xmm8..xmm15 (16 bytes each); xmm0..7 stay at [`super::cpu::XMM`].
-    pub const XMM8: u32 = 688;
+    pub const XMM8: u32 = 816;
     /// The instruction pointer of 64-bit code (8 bytes); [`super::cpu::EIP`]
     /// is unused in this layout.
-    pub const RIP: u32 = 816;
-    pub const SIZE: u32 = 832;
+    pub const RIP: u32 = 944;
+    pub const SIZE: u32 = 960;
 
     pub const fn gpr(i: u32) -> u32 {
         GPR + i * 8
@@ -267,6 +273,9 @@ pub mod store_map {
     pub const EDGE: u8 = 2;
     /// A store crossing the end of this page can reach translated code.
     pub const CODE_NEXT: u8 = 4;
+    /// A store reached translated code on this page, or crossed into the
+    /// next one, and the host has not looked yet (`cpu::SMC_WRITTEN`).
+    pub const WRITTEN: u8 = 8;
 }
 
 /// Where the runtime puts its tables, as offsets from the guest limit (the
@@ -386,6 +395,7 @@ pub fn abi_json() -> String {
         ("PREEMPT_AT", PREEMPT_AT),
         ("CODE_WRITABLE", CODE_WRITABLE),
         ("CALL_DEPTH", CALL_DEPTH),
+        ("SMC_WRITTEN", SMC_WRITTEN),
         ("SCRATCH", SCRATCH),
         ("FPU_I64", FPU_I64),
         ("FPU_I64_VALID", FPU_I64_VALID),

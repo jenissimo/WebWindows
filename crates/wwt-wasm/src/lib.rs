@@ -20,7 +20,9 @@ use wwt::discover::FlatCode;
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
 /// the code is x86-64 (for `wwt_translate`; PE files carry their own mode);
 /// bit 3: target a 64-bit (memory64) memory; bit 4: fast mode (see
-/// `CodegenConfig::mem_traps`); bit 5: precise code-write deoptimization for 32-bit x86.
+/// `CodegenConfig::mem_traps`); bit 5: 32-bit x86 the guest can write
+/// (`CodegenConfig::smc_deopt`); bit 6: report the source ranges; bit 7:
+/// 32-bit x86 that only records code writes (`CodegenConfig::smc_record`).
 const FLAG_NO_MEM_CHECKS: u32 = 1;
 const FLAG_NO_SMC_CHECKS: u32 = 2;
 const FLAG_X64: u32 = 4;
@@ -28,6 +30,7 @@ const FLAG_MEM64: u32 = 8;
 const FLAG_MEM_TRAPS: u32 = 16;
 const FLAG_SMC_DEOPT: u32 = 32;
 const FLAG_SOURCE_RANGES: u32 = 64;
+const FLAG_SMC_RECORD: u32 = 128;
 
 fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let mut cfg = cfg;
@@ -38,7 +41,11 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     cfg.codegen.mem_traps = flags & FLAG_MEM_TRAPS != 0;
     cfg.lift.smc_checks = sc;
     cfg.codegen.smc_checks = sc;
-    let deopt = sc && flags & (FLAG_SMC_DEOPT | FLAG_X64 | FLAG_MEM64) == FLAG_SMC_DEOPT;
+    let precise = sc && flags & (FLAG_X64 | FLAG_MEM64) == 0;
+    let deopt = precise && flags & FLAG_SMC_DEOPT != 0;
+    let record = precise && !deopt && flags & FLAG_SMC_RECORD != 0;
+    cfg.lift.smc_record = record;
+    cfg.codegen.smc_record = record;
     cfg.lift.smc_deopt = deopt;
     cfg.codegen.smc_deopt = deopt;
     cfg.codegen.report_source_ranges = deopt || flags & FLAG_SOURCE_RANGES != 0;

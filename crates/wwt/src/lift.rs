@@ -84,6 +84,8 @@ pub struct LiftConfig {
     pub mem_checks: bool,
     /// Emit code-page checks on stores that might modify translated code.
     pub smc_checks: bool,
+    /// See `CodegenConfig::smc_record` and `CodegenConfig::smc_deopt`.
+    pub smc_record: bool,
     pub smc_deopt: bool,
     /// Make every guest memory access atomic (strict memory ordering).
     pub strict_ordering: bool,
@@ -107,6 +109,7 @@ impl Default for LiftConfig {
             rep_fill_limit: None,
             mem_checks: true,
             smc_checks: true,
+            smc_record: false,
             smc_deopt: false,
             strict_ordering: false,
             max_blocks: 4000,
@@ -3562,10 +3565,13 @@ impl<'a> Lifter<'a> {
         let last = self.bin(BinOp::I32Sub, last, len);
         let in_ram = self.bin(BinOp::I32LeU, start, last);
         let allowed = self.bin(BinOp::I32And, short, forward);
-        let allowed = self.bin(BinOp::I32And, allowed, in_ram);
-        let watched = self.load_native(Ty::I32, 4, crate::abi::cpu::CODE_WRITABLE);
-        let unwatched = self.is_zero(watched);
-        let allowed = self.bin(BinOp::I32And, allowed, unwatched);
+        let mut allowed = self.bin(BinOp::I32And, allowed, in_ram);
+        // A fill that only marks the pages it reached goes on afterwards.
+        if !self.cfg.smc_record {
+            let watched = self.load_native(Ty::I32, 4, crate::abi::cpu::CODE_WRITABLE);
+            let unwatched = self.is_zero(watched);
+            allowed = self.bin(BinOp::I32And, allowed, unwatched);
+        }
         let fill = self.new_block();
         self.terminate(Term::Branch {
             cond: allowed,
