@@ -54,6 +54,15 @@ pub struct CodegenConfig {
     /// instruction, with the registers as last written back.
     pub mem_traps: bool,
     pub smc_checks: bool,
+    /// With `smc_checks`, 32-bit x86 stores that reach translated code only
+    /// mark their page for the host (`store_map::WRITTEN`). For code the
+    /// guest cannot write: it is never stale itself, and the code the guest
+    /// can write must be translated with `smc_deopt`, which has the host
+    /// look at the marked pages before it runs.
+    pub smc_record: bool,
+    /// For 32-bit x86 the guest can write: leaves the translation when an
+    /// instruction wrote to translated code, and has the host look at the
+    /// pages other code marked on entry and after every call.
     pub smc_deopt: bool,
     /// Report which guest bytes a demand translation depends on.
     pub report_source_ranges: bool,
@@ -83,6 +92,7 @@ impl Default for CodegenConfig {
             mem_checks: true,
             mem_traps: false,
             smc_checks: true,
+            smc_record: false,
             smc_deopt: false,
             report_source_ranges: false,
             mem64: false,
@@ -134,6 +144,9 @@ const MAX_CALL_DEPTH: u32 = 1000;
 /// How far (bytes) a load may be from an address that passed a check and
 /// still skip its own (see `check_covered`).
 const CHECK_WINDOW: u32 = 0x8000 - 16;
+/// How many bytes one store-map lookup covers (see `record_spans`): no more
+/// than a page, so that they touch at most the next one.
+const RECORD_SPAN: i32 = 0x1000;
 /// Largest index range `root + [0, r]` tracked for check elimination.
 const MAX_INDEX: u32 = CHECK_WINDOW / 2;
 
@@ -792,6 +805,11 @@ struct FnGen<'g, 'a> {
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
     smc_pending: u32,
+    /// `CodegenConfig::smc_record`, in a function it applies to.
+    smc_record: bool,
+    /// The current block's `record_spans`, and that of the current store.
+    record_spans: Vec<Option<(i32, i32)>>,
+    record_span: Option<(i32, i32)>,
     /// `cpu.CODE_WRITABLE` as of the last time host code may have run, for
     /// functions with guest stores (see `refresh_code_writable`).
     code_writable_local: u32,
@@ -869,6 +887,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
             pending: vec![],
             tmp_map: 0,
             smc_pending: UNASSIGNED,
+            smc_record: false,
+            record_spans: vec![],
+            record_span: None,
             code_writable_local: UNASSIGNED,
             tmp_i32b: 0,
             tmp_i64: 0,
@@ -902,16 +923,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
             g.smc_pending = g.new_local(ValType::I32);
         }
-        let stores = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            matches!(
-                i.op,
-                Op::Store { .. }
-                    | Op::StoreIf { .. }
-                    | Op::AtomicRmw { .. }
-                    | Op::AtomicCmpxchg { .. }
-                    | Op::MemCopy { .. }
-                    | Op::MemFill { .. }
-            )
+        g.smc_record = m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64;
+        let stores = f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i.op {
+            Op::MemCopy { .. } | Op::MemFill { .. } => true,
+            Op::Store { .. }
+            | Op::StoreIf { .. }
+            | Op::AtomicRmw { .. }
+            | Op::AtomicCmpxchg { .. } => !g.smc_record,
+            _ => false,
         });
         if m.cfg.smc_checks && stores {
             g.code_writable_local = g.new_local(ValType::I32);
@@ -1530,6 +1549,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.compute_max_of(&order);
         self.count(Event::Entry, 1);
+        self.smc_poll(f.entry);
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
@@ -1918,6 +1938,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(t));
                 self.emit(W::Return);
                 self.emit(W::End);
+                self.smc_poll(ret);
                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
                 self.reload(live);
                 self.refresh_code_writable();
@@ -2046,6 +2067,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.alias.clear();
         self.cur_block = b;
         let deferred = self.stackify(blk);
+        self.record_spans = if self.smc_record {
+            self.record_spans(blk)
+        } else {
+            vec![]
+        };
         let regions = self.pc_regions(blk);
         let mut next = regions.iter().peekable();
         let mut k = 0;
@@ -2063,8 +2089,111 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
+    /// For a block that records its code writes: which bytes each store
+    /// looks up in the store map, relative to its own address, if any. The
+    /// first of the stores at constant distances from each other (a call's
+    /// arguments, a structure's fields, a matrix) does it for all of them.
+    /// The host, which takes the marks back when it looks at the pages, runs
+    /// within a block only for a fault, and the block then does not go on.
+    fn record_spans(&self, blk: &Block) -> Vec<Option<(i32, i32)>> {
+        struct Group {
+            root: V,
+            first: usize,
+            at: u32,
+            lo: i32,
+            hi: i32,
+        }
+        let mut spans = vec![None; blk.insts.len()];
+        let mut groups: Vec<Group> = vec![];
+        // Values known to be a root plus a constant.
+        let mut alias: Vec<(V, V, u32)> = vec![];
+        let resolve = |alias: &[(V, V, u32)], v: V| {
+            let known = alias.iter().find(|&&(t, _, _)| t == v);
+            known.map_or((v, 0), |&(_, root, off)| (root, off))
+        };
+        for (k, inst) in blk.insts.iter().enumerate() {
+            match &inst.op {
+                Op::Store { addr, mem, .. }
+                | Op::AtomicRmw { addr, mem, .. }
+                | Op::AtomicCmpxchg { addr, mem, .. }
+                    if mem.space != Space::Native =>
+                {
+                    let (root, off) = resolve(&alias, *addr);
+                    let at = off.wrapping_add(mem.offset);
+                    let last = mem.size as i32 - 1;
+                    let joined = groups.iter_mut().filter(|g| g.root == root).any(|g| {
+                        let from = at.wrapping_sub(g.at) as i32;
+                        if from.unsigned_abs() >= RECORD_SPAN as u32 {
+                            return false;
+                        }
+                        let (lo, hi) = (g.lo.min(from), g.hi.max(from + last));
+                        if hi - lo >= RECORD_SPAN {
+                            return false;
+                        }
+                        (g.lo, g.hi) = (lo, hi);
+                        spans[g.first] = Some((lo, hi));
+                        true
+                    });
+                    if !joined {
+                        spans[k] = Some((0, last));
+                        groups.push(Group {
+                            root,
+                            first: k,
+                            at,
+                            lo: 0,
+                            hi: last,
+                        });
+                    }
+                }
+                // It may not happen, so no other store can rely on it.
+                Op::StoreIf { mem, .. } => spans[k] = Some((0, mem.size as i32 - 1)),
+                _ => {}
+            }
+            let Some(d) = inst.dst else { continue };
+            let sum = match inst.op {
+                Op::Copy(x) => Some((x, 0)),
+                Op::Bin(BinOp::I32Add, x, y) => {
+                    match (self.const_of[x as usize], self.const_of[y as usize]) {
+                        (_, Some(c)) => Some((x, c)),
+                        (Some(c), _) => Some((y, c)),
+                        _ => None,
+                    }
+                }
+                Op::Bin(BinOp::I32Sub, x, y) => {
+                    self.const_of[y as usize].map(|c| (x, c.wrapping_neg()))
+                }
+                _ => None,
+            };
+            let sum = sum.map(|(v, c)| {
+                let (root, off) = resolve(&alias, v);
+                (root, off.wrapping_add(c))
+            });
+            alias.retain(|&(t, _, _)| t != d);
+            match sum {
+                // The root moved (a push): so did all distances from it.
+                Some((root, by)) if root == d => {
+                    for a in alias.iter_mut().filter(|a| a.1 == d) {
+                        a.2 = a.2.wrapping_sub(by);
+                    }
+                    for g in groups.iter_mut().filter(|g| g.root == d) {
+                        g.at = g.at.wrapping_sub(by);
+                    }
+                }
+                _ => {
+                    alias.retain(|&(_, root, _)| root != d);
+                    groups.retain(|g| g.root != d);
+                    if let Some((root, off)) = sum {
+                        alias.push((d, root, off));
+                    }
+                }
+            }
+        }
+        spans
+    }
+
     fn block_inst(&mut self, blk: &Block, k: usize, trace: &[StateMask], deferred: &[bool]) {
         let inst = &blk.insts[k];
+        self.record_span = self.record_spans.get(k).copied().flatten();
         if deferred[k] {
             self.pending
                 .push((inst.dst.unwrap(), inst.clone(), trace[k]));
@@ -2573,6 +2702,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::End);
             return;
         }
+        if self.smc_record {
+            self.mark_written(a, self.tmp_map);
+            self.emit(W::End);
+            return;
+        }
         // l1[page] = zero_l2
         self.emit(W::LocalGet(a));
         self.emit(W::I32Const(2));
@@ -2606,7 +2740,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// path: the map covers only the guest region, so the address is
     /// checked first, then the map's CODE bit.
     fn check_store(&mut self, v: V, off: u32, size: u8, covered: bool, dirty: StateMask, eip: u64) {
-        let (mem, smc) = (self.m.cfg.mem_checks, self.m.cfg.smc_checks);
+        let mem = self.m.cfg.mem_checks;
+        let smc = self.m.cfg.smc_checks && !self.smc_record;
         let plain = mem && !covered;
         if !smc {
             if plain {
@@ -2629,6 +2764,84 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::Else);
             self.check_addr(v, off, true, dirty, eip);
         }
+        self.emit(W::End);
+    }
+
+    /// Marks the page a store reaches, for code that only records its code
+    /// writes. `addr` is a local holding the address without `off`.
+    fn record_code_write(&mut self, addr: u32, off: u32) {
+        let Some((lo, hi)) = self.record_span else {
+            return;
+        };
+        let (page, map) = (self.tmp_i32b, self.tmp_map);
+        self.push_page(addr, off.wrapping_add(lo as u32));
+        self.emit(W::LocalTee(page));
+        let o = self.native_table(G_STORE_MAP);
+        self.emit(W::I32Load8U(memarg(o, 0)));
+        self.emit(W::LocalTee(map));
+        self.emit(W::I32Const((store_map::CODE | store_map::CODE_NEXT) as i32));
+        self.emit(W::I32And);
+        self.emit(W::If(BlockType::Empty));
+        // The next page's code matters only to a store that crosses into it.
+        self.emit(W::LocalGet(map));
+        self.emit(W::I32Const(store_map::CODE as i32));
+        self.emit(W::I32And);
+        self.emit(W::LocalGet(page));
+        self.push_page(addr, off.wrapping_add(hi as u32));
+        self.emit(W::I32Xor);
+        self.emit(W::I32Or);
+        self.emit(W::If(BlockType::Empty));
+        self.mark_written(page, map);
+        self.emit(W::End);
+        self.emit(W::End);
+    }
+
+    /// Marks page `page`, whose store-map byte is `map` (both locals).
+    /// Inline, because a call here, even untaken, makes V8 spill around
+    /// every store.
+    fn mark_written(&mut self, page: u32, map: u32) {
+        self.emit(W::LocalGet(page));
+        let o = self.native_table(G_STORE_MAP);
+        self.emit(W::LocalGet(map));
+        self.emit(W::I32Const(store_map::WRITTEN as i32));
+        self.emit(W::I32Or);
+        self.emit(W::I32Store8(memarg(o, 0)));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Store(memarg(cpu::SMC_WRITTEN, 2)));
+    }
+
+    /// Pushes the page number of `addr + off` (an i32 local).
+    fn push_page(&mut self, addr: u32, off: u32) {
+        self.emit(W::LocalGet(addr));
+        if off != 0 {
+            self.emit(W::I32Const(off as i32));
+            self.emit(W::I32Add);
+        }
+        self.emit(W::I32Const(12));
+        self.emit(W::I32ShrU);
+    }
+
+    /// In code the guest can write (`smc_deopt`): has the host look at the
+    /// pages other code marked before this function goes on at `resume`.
+    /// The x86 state must be in the CPU struct.
+    fn smc_poll(&mut self, resume: u64) {
+        if self.smc_pending == UNASSIGNED {
+            return;
+        }
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::SMC_WRITTEN, 2)));
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
+        self.code_const(resume);
+        self.emit(W::I32Const(0));
+        self.emit(W::Call(F_FAULT));
+        self.emit(W::LocalTee(self.tmp_i32));
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(self.tmp_i32));
+        self.emit(W::Return);
+        self.emit(W::End);
         self.emit(W::End);
     }
 
@@ -2815,6 +3028,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             {
                 self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
                 let la = self.addr_local(*addr);
+                self.record_code_write(la, mem.offset);
                 self.trap_addr(la, mem.offset);
                 self.get(*val);
                 self.trap_sites.push((self.out.len(), inst.eip, true));
@@ -2830,6 +3044,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     }
                 }
                 let la = self.addr_local(*addr);
+                self.record_code_write(la, mem.offset);
                 if mem.space == Space::Trusted {
                     self.note_nonstandard_code_store(la, mem.offset, mem.size);
                 }
@@ -2857,6 +3072,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
                 let mut la = self.addr_local(*addr);
+                self.record_code_write(la, mem.offset);
                 if mem.space != Space::Native {
                     self.note_nonstandard_code_store(la, mem.offset, mem.size);
                 }
@@ -2919,6 +3135,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 if mem.space == Space::Guest
                     && self.m.cfg.smc_checks
                     && self.smc_pending == UNASSIGNED
+                    && !self.smc_record
                 {
                     if let Some(d) = inst.dst {
                         self.set(d);
@@ -2942,6 +3159,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
                 }
                 let la = self.addr_local(*addr);
+                self.record_code_write(la, mem.offset);
                 if mem.space != Space::Native {
                     self.note_nonstandard_code_store(la, mem.offset, mem.size);
                 }

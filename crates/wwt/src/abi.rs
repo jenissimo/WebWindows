@@ -62,6 +62,9 @@ pub mod cpu {
     /// Translated calls currently nested in WebAssembly calls on this
     /// thread: past a limit a call unwinds to the dispatch loop instead.
     pub const CALL_DEPTH: u32 = 376;
+    /// Non-zero when code translated with `CodegenConfig::smc_record` has
+    /// marked pages in the store map (`store_map::WRITTEN`).
+    pub const SMC_WRITTEN: u32 = 380;
     /// Scratch space for the host and kernel.
     pub const SCRATCH: u32 = 384;
     pub const FPU_I64: u32 = 512;
@@ -270,6 +273,9 @@ pub mod store_map {
     pub const EDGE: u8 = 2;
     /// A store crossing the end of this page can reach translated code.
     pub const CODE_NEXT: u8 = 4;
+    /// A store reached translated code on this page, or crossed into the
+    /// next one, and the host has not looked yet (`cpu::SMC_WRITTEN`).
+    pub const WRITTEN: u8 = 8;
 }
 
 /// Where the runtime puts its tables, as offsets from the guest limit (the
@@ -389,6 +395,7 @@ pub fn abi_json() -> String {
         ("PREEMPT_AT", PREEMPT_AT),
         ("CODE_WRITABLE", CODE_WRITABLE),
         ("CALL_DEPTH", CALL_DEPTH),
+        ("SMC_WRITTEN", SMC_WRITTEN),
         ("SCRATCH", SCRATCH),
         ("FPU_I64", FPU_I64),
         ("FPU_I64_VALID", FPU_I64_VALID),
