@@ -67,7 +67,7 @@ A fixed-base image above 4 GB runs only on a 64-bit memory.
 * **CPU struct:** `abi::cpu64` keeps every field of the 32-bit struct that
   does not widen at the same offset (EIP, flag kind, x87, MMX, xmm0–7,
   MXCSR, fault information) and adds the 64-bit registers, lazy operands,
-  FS/GS bases, xmm8–15 and RIP after it (832 bytes).
+  FS/GS bases, xmm8–15 and RIP after it (960 bytes).
 * **Lifter:** 64-bit operand sizes, REX byte registers, RIP-relative
   operands folded to constants (trusted when they point into image data),
   8-byte stack slots, `cdqe`/`cqo`/`movsxd`/`jrcxz`/`cmpxchg16b`/

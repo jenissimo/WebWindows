@@ -30,12 +30,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Run translator and i386 oracle tests
+      - name: Run translator and oracle tests
         run: |
           cargo test --locked -p wwt -p wwt-wasm
           cargo test --locked -p wwt --features call-samples --test event_counters
-          cargo test --locked -p wwt-testkit --test mem_forward
-          cargo test --locked -p wwt-testkit --test instructions i386::
+          cargo test --locked -p wwt-testkit --test mem_forward --test instructions
       - name: Build the BottleShip provider
         run: cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm
       - name: Check out the pinned BottleShip host

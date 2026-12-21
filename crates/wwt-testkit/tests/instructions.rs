@@ -1,7 +1,15 @@
 //! Layer 1: every instruction form against results recorded on real CPUs.
 
-use wwt_testkit::case::read_fixtures;
+use wwt_testkit::case::{hex, read_fixtures, Case};
+use wwt_testkit::exec::{Executor, Run};
 use wwt_testkit::suite::{fixture_path, run_fixtures};
+
+/// The native oracle recorded BMI1/ABM results. The translator reports
+/// neither feature and decodes these as BSF/BSR with a prefix that has no
+/// effect (`bit_counts_without_the_feature_ignore_the_prefix`).
+fn counts_bits(case: &Case) -> bool {
+    case.form.starts_with("Lzcnt_") || case.form.starts_with("Tzcnt_")
+}
 
 fn run_group(group: &str) {
     run_group_with(group, &[]);
@@ -10,13 +18,7 @@ fn run_group(group: &str) {
 /// Runs a group optimized and in fast mode, plus the `extra` configurations.
 fn run_group_with(group: &str, extra: &[(&str, wwt::Config)]) {
     let mut fixtures = read_fixtures(&fixture_path(group)).unwrap();
-    if group == "integer" {
-        // The native oracle recorded BMI1/ABM results. BottleShip's i386
-        // profile exposes neither feature and decodes these as BSF/BSR.
-        // BottleShip's wwt-instruction-coverage.test.ts checks those aliases.
-        fixtures
-            .retain(|f| !f.case.form.starts_with("Lzcnt_") && !f.case.form.starts_with("Tzcnt_"));
-    }
+    fixtures.retain(|f| !counts_bits(&f.case));
     let configs = [
         ("optimized", wwt::Config::default()),
         ("fast mode", wwt::Config::fast()),
@@ -52,6 +54,41 @@ mod i386 {
     fn sse() {
         run_group("sse");
     }
+}
+
+/// F3 0F BC/BD gives what BSF/BSR give after a prefix of the same length
+/// that never has an effect here (a DS override).
+fn ignores_bit_count_prefix(group: &str) {
+    let fixtures = read_fixtures(&fixture_path(group)).unwrap();
+    let (mut cases, mut plain) = (Vec::new(), Vec::new());
+    for f in fixtures.iter().filter(|f| counts_bits(&f.case)) {
+        let mut code = f.case.code_bytes();
+        let prefix = code.iter().position(|&b| b == 0xf3).unwrap();
+        code[prefix] = 0x3e;
+        cases.push(f.case.clone());
+        plain.push(Case {
+            code: hex(&code),
+            ..f.case.clone()
+        });
+    }
+    assert!(!cases.is_empty());
+    let exec = Executor::new().unwrap();
+    for cfg in [wwt::Config::default(), wwt::Config::fast()] {
+        let counts = exec.run(&cases, &cfg).unwrap();
+        let scans = exec.run(&plain, &cfg).unwrap();
+        for ((case, count), scan) in cases.iter().zip(counts).zip(scans) {
+            let (Run::Ok(count), Run::Ok(scan)) = (count, scan) else {
+                panic!("{} {} is not supported", case.form, case.code);
+            };
+            assert_eq!(count, scan, "{} {}", case.form, case.code);
+        }
+    }
+}
+
+#[test]
+fn bit_counts_without_the_feature_ignore_the_prefix() {
+    ignores_bit_count_prefix("integer");
+    ignores_bit_count_prefix("integer64");
 }
 
 // x86-64: the executor runs these in the translator's 64-bit mode, also
