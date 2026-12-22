@@ -15,6 +15,9 @@
 //!   `wwt_kernel_code64()` for x86-64 code on one (64-bit code addresses).
 //! * `wwt_abi() -> ptr` — the ABI JSON, same format.
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod heap;
+
 use wwt::discover::FlatCode;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
@@ -81,11 +84,15 @@ pub unsafe extern "C" fn wwt_free(ptr: *mut u8, len: usize) {
     drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
 }
 
-fn result(bytes: Vec<u8>) -> *mut u8 {
-    let mut out = Vec::with_capacity(bytes.len() + 4);
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&bytes);
-    let mut out = std::mem::ManuallyDrop::new(out);
+/// `bytes` with their length in front. A module comes with room for that:
+/// a copy of a large one would raise the memory peak.
+fn result(mut bytes: Vec<u8>) -> *mut u8 {
+    let len = bytes.len();
+    bytes.reserve_exact(4);
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.copy_within(..len, 4);
+    bytes[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    let mut out = std::mem::ManuallyDrop::new(bytes);
     out.shrink_to_fit();
     out.as_mut_ptr()
 }

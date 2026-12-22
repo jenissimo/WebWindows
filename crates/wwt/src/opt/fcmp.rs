@@ -106,6 +106,11 @@ fn holds(op: BinOp) -> Option<u8> {
     })
 }
 
+/// Whether `op` compares f64 values.
+pub(super) fn is_compare(op: BinOp) -> bool {
+    holds(op).is_some()
+}
+
 /// `set` with the operands swapped (`a < b` is `b > a`).
 fn swapped(set: u8) -> u8 {
     (set & (EQ | UN)) | ((set & LT) << 1) | ((set & GT) >> 1)
@@ -344,6 +349,10 @@ pub fn fuse_fcmp(f: &mut Function) -> usize {
         let Term::Branch { cond, .. } = f.blocks[b].term else {
             continue;
         };
+        let compares = |i: &Inst| matches!(i.op, Op::Bin(op, ..) if is_compare(op));
+        if !f.blocks[b].insts.iter().any(compares) {
+            continue;
+        }
         let decided = {
             let blk = Scope::new(f, &f.blocks[b].insts);
             blk.truth(cond)

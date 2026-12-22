@@ -93,6 +93,7 @@ fn pe_reentry_into_a_full_region_keeps_the_shared_tail_reachable() {
     cfg.prove_flags_abi = true;
     cfg.lift.define_all_flags = true;
     cfg.lift.max_blocks = 2;
+    cfg.keep_ir = true;
     let out = translate_discovered(
         &src,
         &mut d,
@@ -137,6 +138,7 @@ fn profile_continuations_keep_external_entries_without_copying_every_suffix() {
     let mut cfg = Config::default();
     cfg.prove_flags_abi = true;
     cfg.lift.define_all_flags = true;
+    cfg.keep_ir = true;
     let out = translate_discovered(
         &src,
         &mut d,

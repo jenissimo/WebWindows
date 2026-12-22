@@ -12,10 +12,12 @@
 
 use crate::ir::*;
 
-use super::{call_preserved, preempt_points, term_sync, StateMask, ALL_STATE, FAULT_SYNC};
+use super::cfg::Cfg;
+use super::copies::each;
+use super::operands::reads;
+use super::{call_preserved, reset, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
 
 const ALL: u32 = u32::MAX;
-const NS: usize = NUM_STATE as usize;
 
 /// Every bit up to the highest of `d`: what an add, subtract or multiply
 /// needs of its operands for those bits of its result.
@@ -63,36 +65,52 @@ fn is_bool(op: BinOp) -> bool {
     )
 }
 
-struct Facts {
-    /// Constant value of single-definition 32-bit temporaries.
-    konst: Vec<Option<u32>>,
-    /// Bits that may be one, per single-definition 32-bit temporary (all
-    /// for anything else).
-    ones: Vec<u32>,
+/// What is known of a single-definition 32-bit temporary.
+#[derive(Clone, Copy)]
+struct Fact {
+    /// Bits that may be one: all for anything else.
+    ones: u32,
+    /// `ones` is its constant value.
+    konst: bool,
 }
 
-fn facts(f: &Function, order: &[BlockId]) -> Facts {
-    let n = f.vtypes.len();
-    let mut defs = vec![0u8; n];
-    for b in &f.blocks {
-        for i in &b.insts {
-            if let Some(d) = i.dst {
-                defs[d as usize] = defs[d as usize].saturating_add(1);
-            }
-        }
+impl Fact {
+    fn konst(self) -> Option<u32> {
+        self.konst.then_some(self.ones)
     }
-    let tracked = |d: V| d >= NUM_STATE && defs[d as usize] == 1 && f.vtypes[d as usize] == Ty::I32;
-    let mut konst = vec![None; n];
-    let mut ones = vec![ALL; n];
-    for &b in order {
-        for i in &f.blocks[b as usize].insts {
-            let Some(d) = i.dst else { continue };
-            if !tracked(d) {
+}
+
+/// Fills in `Demand::facts` and `Demand::def`. Whether an operation can turn
+/// out to be reducible (see `reduced`).
+fn facts(f: &Function, cfg: &Cfg, defs: &[u8], out: &mut Demand) -> bool {
+    let unknown = Fact {
+        ones: ALL,
+        konst: false,
+    };
+    let (facts, def) = (&mut out.facts, &mut out.def);
+    reset(facts, f.vtypes.len(), unknown);
+    reset(def, f.vtypes.len(), (0, 0));
+    let mut reducible = false;
+    for &b in &cfg.order {
+        for (k, i) in f.blocks[b as usize].insts.iter().enumerate() {
+            let at = k as u32;
+            let k = |v: V| facts[v as usize].konst();
+            let p = |v: V| facts[v as usize].ones;
+            match i.op {
+                Op::Bin(BinOp::I32And, a, b) => reducible |= k(a).is_some() || k(b).is_some(),
+                Op::Bin(BinOp::I32Or | BinOp::I32Xor, a, b) => {
+                    reducible |= p(a) != ALL || p(b) != ALL
+                }
+                _ => {}
+            }
+            let Some(d) = i.dst.filter(|&d| d >= NUM_STATE) else {
+                continue;
+            };
+            def[d as usize] = (b, at);
+            if defs[d as usize] != 1 || f.vtypes[d as usize] != Ty::I32 {
                 continue;
             }
-            let k = |v: V| konst[v as usize];
-            let p = |v: V| ones[v as usize];
-            let v = match &i.op {
+            let ones = match &i.op {
                 Op::Const(c) => *c as u32,
                 Op::Copy(a) => p(*a),
                 Op::Bin(BinOp::I32And, a, b) => p(*a) & p(*b),
@@ -106,20 +124,20 @@ fn facts(f: &Function, order: &[BlockId]) -> Facts {
                 Op::Load { mem, .. } if mem.size < 4 && !mem.signed => (1u32 << (8 * mem.size)) - 1,
                 _ => ALL,
             };
-            ones[d as usize] = v;
-            if let Op::Const(c) = i.op {
-                konst[d as usize] = Some(c as u32);
-            }
+            facts[d as usize] = Fact {
+                ones,
+                konst: matches!(i.op, Op::Const(_)),
+            };
         }
     }
-    Facts { konst, ones }
+    reducible
 }
 
 /// The operation `op` becomes when only the bits `d` of its result are
 /// read, if it simplifies to a copy.
-fn reduced(op: &Op, d: u32, x: &Facts) -> Option<V> {
-    let k = |v: V| x.konst[v as usize];
-    let p = |v: V| x.ones[v as usize];
+fn reduced(op: &Op, d: u32, facts: &[Fact]) -> Option<V> {
+    let k = |v: V| facts[v as usize].konst();
+    let p = |v: V| facts[v as usize].ones;
     match *op {
         Op::Bin(BinOp::I32Or | BinOp::I32Xor, a, b) if p(b) & d == 0 => Some(a),
         Op::Bin(BinOp::I32Or | BinOp::I32Xor, a, b) if p(a) & d == 0 => Some(b),
@@ -131,8 +149,8 @@ fn reduced(op: &Op, d: u32, x: &Facts) -> Option<V> {
 
 /// Calls `read(v, bits)` for what `op` reads of each operand when the bits
 /// `d` of its 32-bit result are read.
-fn operand_demand(op: &Op, d: u32, x: &Facts, mut read: impl FnMut(V, u32)) {
-    let k = |v: V| x.konst[v as usize];
+fn operand_demand(op: &Op, d: u32, facts: &[Fact], mut read: impl FnMut(V, u32)) {
+    let k = |v: V| facts[v as usize].konst();
     match *op {
         Op::Copy(a) => read(a, d),
         Op::Bin(BinOp::I32And, a, b) => {
@@ -173,152 +191,244 @@ fn operand_demand(op: &Op, d: u32, x: &Facts, mut read: impl FnMut(V, u32)) {
             read(f, d);
         }
         _ => {
-            for u in op.uses() {
+            let mut buf = [0; 3];
+            for &u in reads(op, &mut buf) {
                 read(u, ALL);
             }
         }
     }
 }
 
-/// What a block's terminator and successors read of the state at its end.
-fn term_demand(f: &Function, b: usize, d_in: &[[u32; NS]], preempt: &[bool]) -> [u32; NS] {
-    let blk = &f.blocks[b];
-    let mut out = [0u32; NS];
-    let full = |out: &mut [u32; NS], mask: StateMask| {
-        for (s, o) in out.iter_mut().enumerate() {
-            if mask >> s & 1 != 0 {
-                *o = ALL;
-            }
-        }
+/// The bits read of each state vreg.
+#[derive(Clone, Copy)]
+struct StateDemand {
+    /// State vregs of which every bit is read.
+    whole: StateMask,
+    /// Those of which only `bits` are.
+    part: StateMask,
+    bits: [u32; NUM_STATE as usize],
+}
+
+impl StateDemand {
+    const NONE: StateDemand = StateDemand {
+        whole: 0,
+        part: 0,
+        bits: [0; NUM_STATE as usize],
     };
-    match &blk.term {
-        Term::Call { cont, .. } => {
-            let keep = call_preserved(f);
-            for (s, o) in out.iter_mut().enumerate() {
-                if keep >> s & 1 != 0 {
-                    *o |= d_in[*cont as usize][s];
-                }
-            }
-            full(&mut out, term_sync(f, b as BlockId));
+
+    fn read_whole(&mut self, mask: StateMask) {
+        self.whole |= mask & STATE_BITS;
+        self.part &= !mask;
+    }
+
+    fn read(&mut self, s: usize, bits: u32) {
+        let mask = 1 << s;
+        if self.whole & mask != 0 || bits == 0 {
+            return;
         }
-        t => {
-            for s in t.successors() {
-                for (o, i) in out.iter_mut().zip(&d_in[s as usize]) {
-                    *o |= *i;
-                }
-            }
-            if t.syncs() {
-                full(&mut out, term_sync(f, b as BlockId));
-            } else if preempt[b] {
-                full(&mut out, ALL_STATE);
-            }
+        let all = bits
+            | if self.part & mask != 0 {
+                self.bits[s]
+            } else {
+                0
+            };
+        if all == ALL {
+            self.read_whole(mask);
+        } else {
+            self.part |= mask;
+            self.bits[s] = all;
         }
+    }
+
+    /// The bits read of `s`, which none of are before its definition.
+    fn define(&mut self, s: usize) -> u32 {
+        let mask = 1 << s;
+        let d = if self.whole & mask != 0 {
+            ALL
+        } else if self.part & mask != 0 {
+            self.bits[s]
+        } else {
+            0
+        };
+        self.whole &= !mask;
+        self.part &= !mask;
+        d
+    }
+
+    /// Adds what `other` reads of the state vregs in `mask`.
+    fn add(&mut self, other: &StateDemand, mask: StateMask) {
+        self.read_whole(other.whole & mask);
+        for s in each(other.part & mask) {
+            self.read(s, other.bits[s]);
+        }
+    }
+
+    fn same(&self, other: &StateDemand) -> bool {
+        self.whole == other.whole
+            && self.part == other.part
+            && each(self.part).all(|s| self.bits[s] == other.bits[s])
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Demand {
+    facts: Vec<Fact>,
+    /// The block and index of each temporary's (last) definition.
+    def: Vec<(BlockId, u32)>,
+    /// What each block reads of the state at its start.
+    state: Vec<StateDemand>,
+    /// The bits read of each temporary anywhere.
+    temp: Vec<u32>,
+    /// Reachable blocks to visit, by position.
+    pending: Vec<bool>,
+    /// Where a visit of a block found an operation that reduces to a copy:
+    /// the visit, the block, the index and the operand.
+    found: Vec<(u32, BlockId, u32, V)>,
+    /// The last visit of each block.
+    visit: Vec<u32>,
+}
+
+/// What a block's terminator and successors read of the state at its end.
+fn term_demand(f: &Function, cfg: &Cfg, b: BlockId, state: &[StateDemand]) -> StateDemand {
+    let mut out = StateDemand::NONE;
+    let term = &f.blocks[b as usize].term;
+    let pass = match term {
+        Term::Call { .. } => call_preserved(f),
+        _ => !0,
+    };
+    if term.syncs() {
+        out.read_whole(cfg.sync(f, b));
+    } else if cfg.preempt[b as usize] {
+        out.read_whole(ALL_STATE);
+    }
+    for &s in cfg.succs(b) {
+        out.add(&state[s as usize], pass);
     }
     out
 }
 
-/// One backward pass over block `b`: grows the temporaries' demand in
-/// `temp`, returns state demand on entry and whether `temp` grew, and with
-/// `rewrite` replaces the operations that reduce to copies.
-fn walk(
-    f: &mut Function,
-    b: usize,
-    d_in: &[[u32; NS]],
-    preempt: &[bool],
-    x: &Facts,
-    temp: &mut [u32],
-    rewrite: bool,
-) -> ([u32; NS], bool) {
-    let mut st = term_demand(f, b, d_in, preempt);
-    // Temporary demand only grows by union. Detect new bits here instead
-    // of scanning every temporary in the function for each block.
-    let mut temp_changed = false;
-    let mut read = |st: &mut [u32; NS], temp: &mut [u32], v: V, bits: u32| {
+/// One backward pass over the block at position `at`: grows the temporaries'
+/// demand and records what reduces to a copy. Whether a block at `at` or
+/// after it has to be visited again.
+fn walk(f: &Function, cfg: &Cfg, defs: &[u8], x: &mut Demand, at: usize, visit: u32) -> bool {
+    let b = cfg.order[at];
+    let mut again = false;
+    let mut st = term_demand(f, cfg, b, &x.state);
+    let Demand {
+        facts,
+        def,
+        temp,
+        pending,
+        found,
+        ..
+    } = x;
+    x.visit[b as usize] = visit;
+    // Demand of a temporary defined earlier in this block is still to be
+    // passed on by this visit; its other definitions are visited again.
+    let mut read = |st: &mut StateDemand, temp: &mut [u32], v: V, bits: u32, k: usize| {
         if v < NUM_STATE {
-            st[v as usize] |= bits;
-        } else {
-            let slot = &mut temp[v as usize];
-            temp_changed |= bits & !*slot != 0;
-            *slot |= bits;
+            st.read(v as usize, bits);
+            return;
+        }
+        let slot = &mut temp[v as usize];
+        if bits & !*slot == 0 {
+            return;
+        }
+        *slot |= bits;
+        let (block, index) = def[v as usize];
+        match defs[v as usize] {
+            0 => {}
+            1 if block == b && (index as usize) < k => {}
+            1 => {
+                let to = cfg.pos[block as usize] as usize;
+                if let Some(p) = pending.get_mut(to) {
+                    *p = true;
+                    again |= to >= at;
+                }
+            }
+            _ => {
+                pending.fill(true);
+                again = true;
+            }
         }
     };
-    for u in f.blocks[b].term.uses() {
-        read(&mut st, temp, u, ALL);
+    let insts = &f.blocks[b as usize].insts;
+    for u in f.blocks[b as usize].term.uses() {
+        read(&mut st, temp, u, ALL, insts.len());
     }
-    for k in (0..f.blocks[b].insts.len()).rev() {
-        let inst = &f.blocks[b].insts[k];
-        let precise = f.faults_precisely(&inst.op);
-        let smc = matches!(inst.op, Op::SmcBarrier(_));
+    for (k, inst) in insts.iter().enumerate().rev() {
         let pure = !inst.op.has_side_effects() && !inst.op.may_fault();
         let mut d = match inst.dst {
-            Some(v) if v < NUM_STATE => std::mem::take(&mut st[v as usize]),
+            Some(v) if v < NUM_STATE => st.define(v as usize),
             Some(v) => temp[v as usize],
             None => ALL,
         };
-        if let Some(v) = inst.dst {
-            if f.vtypes[v as usize] != Ty::I32 && d != 0 {
-                d = ALL;
-            }
+        if pure && d == 0 {
+            continue;
         }
-        if !(pure && d == 0) {
-            let i32_result = inst.dst.is_some_and(|v| f.vtypes[v as usize] == Ty::I32);
-            let reduce = if i32_result && pure {
-                reduced(&inst.op, d, x)
+        let i32_result = inst.dst.is_some_and(|v| f.vtypes[v as usize] == Ty::I32);
+        if inst.dst.is_some() && !i32_result && d != 0 {
+            d = ALL;
+        }
+        if i32_result && pure {
+            if let Some(a) = reduced(&inst.op, d, facts) {
+                read(&mut st, temp, a, d, k);
+                found.push((visit, b, k as u32, a));
             } else {
-                None
-            };
-            match reduce {
-                Some(a) => {
-                    read(&mut st, temp, a, d);
-                    if rewrite {
-                        f.blocks[b].insts[k].op = Op::Copy(a);
-                    }
-                }
-                None if i32_result && pure => {
-                    operand_demand(&inst.op, d, x, |v, bits| read(&mut st, temp, v, bits))
-                }
-                None => {
-                    for u in inst.op.uses() {
-                        read(&mut st, temp, u, ALL);
-                    }
-                }
+                operand_demand(&inst.op, d, facts, |v, bits| {
+                    read(&mut st, temp, v, bits, k)
+                });
             }
+            continue;
         }
-        if precise {
-            let mask = if smc { ALL_STATE } else { FAULT_SYNC };
-            for (s, o) in st.iter_mut().enumerate() {
-                if mask >> s & 1 != 0 {
-                    *o = ALL;
-                }
+        let mut buf = [0; 3];
+        for &u in reads(&inst.op, &mut buf) {
+            read(&mut st, temp, u, ALL, k);
+        }
+        if f.faults_precisely(&inst.op) {
+            let smc = matches!(inst.op, Op::SmcBarrier(_));
+            st.read_whole(if smc { ALL_STATE } else { FAULT_SYNC });
+        }
+    }
+    if !st.same(&x.state[b as usize]) {
+        x.state[b as usize] = st;
+        for &p in cfg.preds(b) {
+            if let Some(q) = x.pending.get_mut(cfg.pos[p as usize] as usize) {
+                *q = true;
+                again |= cfg.pos[p as usize] as usize >= at;
             }
         }
     }
-    (st, temp_changed)
+    again
 }
 
 /// Replaces operations whose result is read only in bits they do not
-/// change with a copy of their operand (see the module comment).
-pub fn demanded_bits(f: &mut Function) {
-    let order = f.rpo();
-    let x = facts(f, &order);
-    let preempt = preempt_points(f);
-    let n = f.blocks.len();
-    let mut d_in = vec![[0u32; NS]; n];
-    let mut temp = vec![0u32; f.vtypes.len()];
-    loop {
-        let mut changed = false;
-        for &b in order.iter().rev() {
-            let (st, temp_changed) = walk(f, b as usize, &d_in, &preempt, &x, &mut temp, false);
-            if st != d_in[b as usize] || temp_changed {
-                d_in[b as usize] = st;
-                changed = true;
+/// change with a copy of their operand (see the module comment). `defs`
+/// counts the definitions of each vreg, up to 2.
+pub(super) fn demanded_bits(f: &mut Function, cfg: &Cfg, defs: &[u8], x: &mut Demand) {
+    if !facts(f, cfg, defs, x) {
+        return;
+    }
+    reset(&mut x.state, f.blocks.len(), StateDemand::NONE);
+    reset(&mut x.temp, f.vtypes.len(), 0);
+    reset(&mut x.pending, cfg.order.len(), true);
+    reset(&mut x.visit, f.blocks.len(), 0);
+    x.found.clear();
+    let mut visit = 0;
+    let mut again = true;
+    while again {
+        again = false;
+        for at in (0..cfg.order.len()).rev() {
+            if std::mem::take(&mut x.pending[at]) {
+                visit += 1;
+                again |= walk(f, cfg, defs, x, at, visit);
             }
         }
-        if !changed {
-            break;
-        }
     }
-    for &b in &order {
-        walk(f, b as usize, &d_in, &preempt, &x, &mut temp, true);
+    // Nothing a block depends on changed after its last visit.
+    for &(visit, b, k, a) in &x.found {
+        if x.visit[b as usize] == visit {
+            f.blocks[b as usize].insts[k as usize].op = Op::Copy(a);
+        }
     }
 }

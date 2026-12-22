@@ -111,71 +111,271 @@ pub fn merge_switches(f: &mut Function) -> bool {
 /// The test code generation uses: every retreating edge goes to a block
 /// that dominates its source.
 pub fn is_reducible(f: &Function) -> bool {
-    let order = f.rpo();
-    let n = f.blocks.len();
-    let mut rpo_num = vec![u32::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        rpo_num[b as usize] = i as u32;
-    }
-    let preds = f.predecessors();
-    let idom = dominators(&order, &preds, &rpo_num);
-    let dominates = |a: BlockId, mut b: BlockId| loop {
-        if a == b {
-            return true;
-        }
-        let d = idom[b as usize];
-        if b == 0 || d == u32::MAX || d == b {
-            return false;
-        }
-        b = d;
-    };
-    for &b in &order {
-        for &p in &preds[b as usize] {
-            let rp = rpo_num[p as usize];
-            if rp != u32::MAX && rp >= rpo_num[b as usize] && !dominates(b, p) {
-                return false;
-            }
-        }
-    }
-    true
+    Cfg::of(f).reducible
 }
 
-fn dominators(order: &[BlockId], preds: &[Vec<BlockId>], rpo_num: &[u32]) -> Vec<u32> {
-    let mut idom = vec![u32::MAX; preds.len()];
-    idom[0] = 0;
-    let intersect = |idom: &[u32], mut a: u32, mut b: u32| {
-        while a != b {
-            while rpo_num[a as usize] > rpo_num[b as usize] {
-                a = idom[a as usize];
-            }
-            while rpo_num[b as usize] > rpo_num[a as usize] {
-                b = idom[b as usize];
+const NONE: u32 = u32::MAX;
+
+/// Control-flow facts of a function. Its buffers are reused by the next
+/// `compute`.
+#[derive(Default)]
+pub struct Cfg {
+    /// The blocks reachable from the entry in reverse postorder, the order
+    /// of [`Function::rpo`].
+    pub order: Vec<BlockId>,
+    /// Every retreating edge goes to a block that dominates its source.
+    pub reducible: bool,
+    /// Each block's place in `order`, `u32::MAX` when unreachable.
+    num: Vec<u32>,
+    /// Block `b`'s successors are `succs[succ_at[b]..succ_at[b + 1]]`; the
+    /// same for predecessors.
+    succ_at: Vec<u32>,
+    succs: Vec<BlockId>,
+    pred_at: Vec<u32>,
+    preds: Vec<BlockId>,
+    // By place in `order`: the immediate dominator's place, and where the
+    // block's subtree starts in the dominator tree's preorder, with its size.
+    idom: Vec<u32>,
+    subtree: Vec<(u32, u32)>,
+    cursor: Vec<u32>,
+    stack: Vec<(BlockId, u32)>,
+}
+
+impl Cfg {
+    pub fn of(f: &Function) -> Cfg {
+        let mut cfg = Cfg::default();
+        cfg.compute(f);
+        cfg
+    }
+
+    pub fn compute(&mut self, f: &Function) {
+        let n = f.blocks.len();
+        self.succs.clear();
+        self.succ_at.clear();
+        for b in &f.blocks {
+            self.succ_at.push(self.succs.len() as u32);
+            push_successors(&b.term, &mut self.succs);
+        }
+        self.succ_at.push(self.succs.len() as u32);
+        // Counting sort by target: while filling, `pred_at[b + 1]` is where
+        // block b's next predecessor goes.
+        self.pred_at.clear();
+        self.pred_at.resize(n + 2, 0);
+        for &s in &self.succs {
+            self.pred_at[s as usize + 2] += 1;
+        }
+        for b in 2..n + 2 {
+            self.pred_at[b] += self.pred_at[b - 1];
+        }
+        self.preds.clear();
+        self.preds.resize(self.succs.len(), 0);
+        for b in 0..n {
+            for k in self.succ_at[b]..self.succ_at[b + 1] {
+                let at = &mut self.pred_at[self.succs[k as usize] as usize + 1];
+                self.preds[*at as usize] = b as BlockId;
+                *at += 1;
             }
         }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in order.iter().skip(1) {
-            let mut new = u32::MAX;
-            for &p in &preds[b as usize] {
-                if idom[p as usize] == u32::MAX {
-                    continue;
+        self.number_blocks(n);
+        self.find_dominators();
+    }
+
+    fn number_blocks(&mut self, n: usize) {
+        self.num.clear();
+        self.num.resize(n, NONE);
+        self.order.clear();
+        // Any number marks a block as visited until it gets its own.
+        self.num[0] = 0;
+        self.stack.push((0, self.succ_at[0]));
+        while let Some((b, at)) = self.stack.last_mut() {
+            if *at < self.succ_at[*b as usize + 1] {
+                let s = self.succs[*at as usize];
+                *at += 1;
+                if self.num[s as usize] == NONE {
+                    self.num[s as usize] = 0;
+                    self.stack.push((s, self.succ_at[s as usize]));
                 }
-                new = if new == u32::MAX {
-                    p
-                } else {
-                    intersect(&idom, p, new)
-                };
+            } else {
+                self.order.push(*b);
+                self.stack.pop();
             }
-            if new != idom[b as usize] {
-                idom[b as usize] = new;
-                changed = true;
-            }
+        }
+        self.order.reverse();
+        for (i, &b) in self.order.iter().enumerate() {
+            self.num[b as usize] = i as u32;
         }
     }
-    idom
+
+    /// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm".
+    fn find_dominators(&mut self) {
+        let n = self.order.len();
+        self.idom.clear();
+        self.idom.resize(n, NONE);
+        self.idom[0] = 0;
+        let mut loops = false;
+        loop {
+            let mut changed = false;
+            for i in 1..n {
+                let mut new = NONE;
+                for &p in preds_of(&self.pred_at, &self.preds, self.order[i]) {
+                    let p = self.num[p as usize];
+                    loops |= p != NONE && p >= i as u32;
+                    if p == NONE || self.idom[p as usize] == NONE {
+                        continue;
+                    }
+                    new = if new == NONE {
+                        p
+                    } else {
+                        intersect(&self.idom, p, new)
+                    };
+                }
+                if new != self.idom[i] {
+                    self.idom[i] = new;
+                    changed = true;
+                }
+            }
+            // Without retreating edges the first pass saw every predecessor.
+            if !changed || !loops {
+                break;
+            }
+        }
+        self.subtree.clear();
+        self.subtree.resize(n, (0, 1));
+        for i in (1..n).rev() {
+            let size = self.subtree[i].1;
+            self.subtree[self.idom[i] as usize].1 += size;
+        }
+        self.cursor.clear();
+        self.cursor.push(1);
+        for i in 1..n {
+            let next = &mut self.cursor[self.idom[i] as usize];
+            let start = *next;
+            *next += self.subtree[i].1;
+            self.subtree[i].0 = start;
+            self.cursor.push(start + 1);
+        }
+        self.reducible = true;
+        if self.retreating_into(0).next().is_some() {
+            loops = true;
+        }
+        if loops {
+            self.reducible = self
+                .order
+                .iter()
+                .all(|&b| self.retreating_into(b).all(|p| self.dominates(b, p)));
+        }
+    }
+
+    /// The number of blocks, with those that are unreachable.
+    pub fn blocks(&self) -> usize {
+        self.num.len()
+    }
+
+    pub fn successors(&self, b: BlockId) -> &[BlockId] {
+        let b = b as usize;
+        &self.succs[self.succ_at[b] as usize..self.succ_at[b + 1] as usize]
+    }
+
+    /// The blocks with an edge to `b`, reachable or not, in block order.
+    pub fn predecessors(&self, b: BlockId) -> &[BlockId] {
+        preds_of(&self.pred_at, &self.preds, b)
+    }
+
+    /// Place in `order`, `u32::MAX` for an unreachable block.
+    pub fn number(&self, b: BlockId) -> u32 {
+        self.num[b as usize]
+    }
+
+    pub fn is_reachable(&self, b: BlockId) -> bool {
+        self.num[b as usize] != NONE
+    }
+
+    /// The reachable predecessors of `b` that do not come before it.
+    pub fn retreating_into(&self, b: BlockId) -> impl Iterator<Item = BlockId> + '_ {
+        let to = self.num[b as usize];
+        self.predecessors(b).iter().copied().filter(move |&p| {
+            let from = self.num[p as usize];
+            from != NONE && from >= to
+        })
+    }
+
+    /// The immediate dominator of a reachable block (the entry's is itself).
+    pub fn idom(&self, b: BlockId) -> BlockId {
+        self.order[self.idom[self.num[b as usize] as usize] as usize]
+    }
+
+    /// Whether every path from the entry to `b` goes through `a`.
+    pub fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        let (na, nb) = (self.num[a as usize], self.num[b as usize]);
+        if na == NONE || nb == NONE {
+            return a == b;
+        }
+        let (start, size) = self.subtree[na as usize];
+        self.subtree[nb as usize].0.wrapping_sub(start) < size
+    }
+
+    /// See [`crate::opt::preempt_points`].
+    pub fn preempt_points(&self) -> Vec<bool> {
+        (0..self.num.len() as BlockId)
+            .map(|b| {
+                self.successors(b).iter().any(|&s| {
+                    self.num[s as usize] <= self.num[b as usize]
+                        || !self.reducible && self.predecessors(s).len() > 1
+                })
+            })
+            .collect()
+    }
+}
+
+fn preds_of<'a>(pred_at: &[u32], preds: &'a [BlockId], b: BlockId) -> &'a [BlockId] {
+    let b = b as usize;
+    &preds[pred_at[b] as usize..pred_at[b + 1] as usize]
+}
+
+fn intersect(idom: &[u32], mut a: u32, mut b: u32) -> u32 {
+    while a != b {
+        while a > b {
+            a = idom[a as usize];
+        }
+        while b > a {
+            b = idom[b as usize];
+        }
+    }
+    a
+}
+
+/// Appends what [`Term::successors`] returns.
+fn push_successors(t: &Term, out: &mut Vec<BlockId>) {
+    match t {
+        Term::Jump(b) | Term::Call { cont: b, .. } | Term::NativeTry { fallback: b, .. } => {
+            out.push(*b)
+        }
+        Term::Branch { t, f, .. } => {
+            out.push(*t);
+            if f != t {
+                out.push(*f);
+            }
+        }
+        Term::Switch { targets, .. } => {
+            let start = out.len();
+            out.extend_from_slice(targets);
+            out[start..].sort_unstable();
+            let mut end = start;
+            for k in start..out.len() {
+                if k == start || out[k] != out[end - 1] {
+                    out[end] = out[k];
+                    end += 1;
+                }
+            }
+            out.truncate(end);
+        }
+        Term::Exit(_)
+        | Term::Ret(_)
+        | Term::JmpInd(_)
+        | Term::Fault { .. }
+        | Term::Native(_)
+        | Term::None => {}
+    }
 }
 
 fn retarget(t: &mut Term, from: BlockId, to: BlockId) {
@@ -431,6 +631,58 @@ mod tests {
         };
         f.blocks[3].term = Term::Ret(EAX);
         f
+    }
+
+    fn assert_matches_ir(f: &Function) {
+        let cfg = Cfg::of(f);
+        assert_eq!(cfg.order, f.rpo());
+        let preds = f.predecessors();
+        for b in 0..f.blocks.len() as BlockId {
+            assert_eq!(
+                cfg.successors(b),
+                f.blocks[b as usize].term.successors(),
+                "successors of {b}"
+            );
+            assert_eq!(cfg.predecessors(b), preds[b as usize]);
+        }
+        assert_eq!(cfg.preempt_points(), crate::opt::preempt_points(f));
+        // Dominance by definition: b is out of reach without a.
+        for &a in &cfg.order {
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![0];
+            while let Some(b) = work.pop() {
+                if b != a && !std::mem::replace(&mut seen[b as usize], true) {
+                    work.extend(cfg.successors(b));
+                }
+            }
+            for &b in &cfg.order {
+                assert_eq!(cfg.dominates(a, b), !seen[b as usize], "{a} dominates {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn facts_match_the_graph() {
+        let mut nested = three_entry_loop();
+        nested.blocks[4].term = Term::Switch {
+            index: EAX,
+            targets: vec![3, 1, 3, 2, 1],
+            fallback: ECX,
+        };
+        // Unreachable, with edges into the graph.
+        nested.new_block(0);
+        nested.blocks[6].term = Term::Branch {
+            cond: EAX,
+            t: 1,
+            f: 1,
+        };
+        let mut entry_loop = two_entry_loop();
+        entry_loop.blocks[3].term = Term::Jump(0);
+        let mut fixed = nested.clone();
+        make_reducible(&mut fixed);
+        for f in [&nested, &entry_loop, &fixed, &two_entry_loop()] {
+            assert_matches_ir(f);
+        }
     }
 
     #[test]

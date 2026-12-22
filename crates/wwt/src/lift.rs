@@ -352,6 +352,12 @@ pub(crate) fn lift_region(
             carried.insert(b, l.x87_stack);
         }
     }
+    // Lifting grows the lists as it goes; until the optimizer gets to the
+    // function, all others are lifted.
+    for b in &mut l.f.blocks {
+        b.insts.shrink_to_fit();
+    }
+    l.f.vtypes.shrink_to_fit();
     let mut extra_entries = l.extra_entries;
     extra_entries.extend(extra.into_iter().filter(|e| !disc.functions.contains(e)));
     extra_entries.sort_unstable();

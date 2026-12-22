@@ -11,7 +11,11 @@ fn translate(name: &str) -> wwt::Translation {
         .join("../../tests/fixtures/binaries")
         .join(name);
     let pe = PeFile::parse(std::fs::read(path).unwrap()).unwrap();
-    wwt::translate_pe(&pe, &wwt::Config::default(), &[]).unwrap()
+    let cfg = wwt::Config {
+        keep_ir: true,
+        ..wwt::Config::default()
+    };
+    wwt::translate_pe(&pe, &cfg, &[]).unwrap()
 }
 
 fn ir_of(t: &wwt::Translation, entry: u64) -> String {
