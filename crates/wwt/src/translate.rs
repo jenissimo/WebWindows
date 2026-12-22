@@ -298,7 +298,7 @@ fn discover_pe_reporting(
     }
     d.address_taken.extend(candidates.iter().map(|&(v, _)| v));
     for (v, kind) in candidates {
-        if !d.insts.contains_key(&v) {
+        if !d.insts.contains(&v) {
             d.add_function_seed(v, kind);
         }
     }
@@ -325,14 +325,12 @@ fn discover_pe_reporting(
         };
         // Import stubs: `jmp [slot]` (how MinGW calls undeclared imports).
         let stubs: Vec<u64> = d
-            .insts
-            .values()
+            .iter(img)
             .filter(|i| i.flow_control() == FlowControl::IndirectBranch && via_slot(i))
             .map(|i| i.ip())
             .collect();
         let returns: Vec<u64> = d
-            .insts
-            .values()
+            .iter(img)
             .filter(|i| {
                 (i.flow_control() == FlowControl::IndirectCall && via_slot(i))
                     || (i.flow_control() == FlowControl::Call
@@ -534,12 +532,7 @@ fn translate_discovered_reporting(
         (covered.is_some() && cfg.opt_level > 0 && cfg.mode() == Mode::X86).then(HashSet::new);
     let mut done: BTreeSet<u64> = BTreeSet::new();
     loop {
-        let todo: Vec<u64> = d
-            .functions
-            .iter()
-            .copied()
-            .filter(|f| !done.contains(f))
-            .collect();
+        let todo: Vec<u64> = d.functions.iter().filter(|f| !done.contains(f)).collect();
         if todo.is_empty() {
             break;
         }
@@ -547,7 +540,7 @@ fn translate_discovered_reporting(
             done.insert(entry);
             // Entries outside the decodable region (calls out of a fast-mode
             // window) are reached through the lookup instead.
-            if !d.insts.contains_key(&entry) {
+            if !d.insts.contains(&entry) {
                 continue;
             }
             let name = names.get(&entry);
@@ -591,7 +584,7 @@ fn translate_discovered_reporting(
         }
     }
     let sources = if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
-        source_ranges(d)
+        source_ranges(src, d)
     } else {
         vec![]
     };
@@ -727,10 +720,10 @@ fn inlined(plan: Plan, opt_level: u32) -> Vec<(usize, Function)> {
 
 /// The address ranges the module was made from, for the runtime to watch:
 /// decoded instructions and jump tables.
-fn source_ranges(d: &Discovery) -> Vec<(u32, u32)> {
+fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u32)> {
     let mut sources = BTreeSet::new();
-    for (&start, instruction) in &d.insts {
-        sources.insert((start as u32, start as u32 + instruction.len() as u32));
+    for i in d.iter(src) {
+        sources.insert((i.ip() as u32, i.ip() as u32 + i.len() as u32));
     }
     for table in d
         .jump_tables

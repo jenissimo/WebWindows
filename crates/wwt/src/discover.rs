@@ -5,13 +5,15 @@
 //! instructions with `iced-x86`, records basic-block leaders and function
 //! entries, and recovers jump tables behind indirect jumps.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use iced_x86::{
     Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind,
     Register,
 };
 
+use crate::addr::AddrSet;
+use crate::hash::IntMap;
 use crate::ir::Mode;
 use crate::lift::branch_target;
 use crate::pe::Image;
@@ -93,28 +95,36 @@ pub struct JumpTable {
 pub struct Discovery {
     /// 32-bit or 64-bit code (selects the decoder).
     pub mode: Mode,
-    pub insts: HashMap<u64, Instruction>,
+    /// Where instructions start. They are decoded again when needed (see
+    /// `Reader`), which takes less time than finding them among so many.
+    pub insts: AddrSet,
     /// Addresses where a basic block must start.
-    pub leaders: BTreeSet<u64>,
+    pub leaders: AddrSet,
     /// Function entry points.
-    pub functions: BTreeSet<u64>,
+    pub functions: AddrSet,
     /// Jump tables keyed by the address of the indirect `jmp`.
-    pub jump_tables: HashMap<u64, JumpTable>,
+    pub jump_tables: IntMap<u64, JumpTable>,
     /// Addresses where decoding failed.
-    pub invalid: BTreeSet<u64>,
+    pub invalid: AddrSet,
     /// Where each seed came from, for reporting.
     pub seed_kinds: BTreeMap<u64, SeedKind>,
     /// Function entries translated elsewhere (fast mode): treated as
     /// functions but not decoded or translated again.
     pub external: BTreeSet<u64>,
     /// Data addresses the decoded code refers to (RIP-relative and absolute
-    /// memory operands, `lea`), filled before tables are read without a
-    /// bound: a table ends where code refers to the next thing.
-    pub data_refs: HashSet<u64>,
+    /// memory operands, `lea`): a table without a known bound ends where
+    /// code refers to the next thing.
+    pub data_refs: AddrSet,
     /// Code addresses stored in the image's data (relocation targets,
     /// pointers found by a scan): code reachable through pointers, from
     /// this module or another.
     pub address_taken: HashSet<u64>,
+    /// Leaders whose code was followed, and those of them where it ended in
+    /// an indirect jump.
+    explored: AddrSet,
+    before_indirect: AddrSet,
+    /// Targets of the calls followed.
+    called: AddrSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -135,14 +145,45 @@ pub fn decode_one(src: &dyn CodeSource, va: u64) -> Option<Instruction> {
 }
 
 pub fn decode_one_in(src: &dyn CodeSource, va: u64, mode: Mode) -> Option<Instruction> {
-    let bytes = src.bytes(va);
-    if bytes.is_empty() {
-        return None;
+    Reader::new(src, mode).decode(va)
+}
+
+/// Decodes instructions of a source, most of them following one another.
+struct Reader<'a> {
+    src: &'a dyn CodeSource,
+    mode: Mode,
+    /// A decoder of the code from the first address to the second.
+    current: Option<(u64, u64, Decoder<'a>)>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(src: &'a dyn CodeSource, mode: Mode) -> Reader<'a> {
+        Reader {
+            src,
+            mode,
+            current: None,
+        }
     }
-    let n = bytes.len().min(15);
-    let mut d = Decoder::with_ip(mode.bitness(), &bytes[..n], va, DecoderOptions::NONE);
-    let i = d.decode();
-    (i.code() != Code::INVALID).then_some(i)
+
+    fn decode(&mut self, va: u64) -> Option<Instruction> {
+        let covers = |(start, end, _): &(u64, u64, Decoder)| (*start..*end).contains(&va);
+        if !self.current.as_ref().is_some_and(covers) {
+            let bytes = self.src.bytes(va);
+            if bytes.is_empty() {
+                return None;
+            }
+            let decoder = Decoder::with_ip(self.mode.bitness(), bytes, va, DecoderOptions::NONE);
+            self.current = Some((va, va.saturating_add(bytes.len() as u64), decoder));
+        }
+        let (start, _, decoder) = self.current.as_mut()?;
+        let at = (va - *start) as usize;
+        if decoder.position() != at {
+            decoder.set_position(at).ok()?;
+        }
+        decoder.set_ip(va);
+        let i = decoder.decode();
+        (i.code() != Code::INVALID).then_some(i)
+    }
 }
 
 /// True for instructions after which execution does not fall through.
@@ -183,10 +224,13 @@ impl Discovery {
     /// Frees what only lifting needs: the decoded code and what is known
     /// of its structure within functions.
     pub(crate) fn forget_code(&mut self) {
-        self.insts = HashMap::new();
-        self.leaders = BTreeSet::new();
-        self.jump_tables = HashMap::new();
-        self.data_refs = HashSet::new();
+        self.insts = AddrSet::default();
+        self.leaders = AddrSet::default();
+        self.jump_tables = IntMap::default();
+        self.data_refs = AddrSet::default();
+        self.explored = AddrSet::default();
+        self.before_indirect = AddrSet::default();
+        self.called = AddrSet::default();
     }
 
     /// Explores everything reachable from the current functions and leaders.
@@ -200,12 +244,18 @@ impl Discovery {
         src: &dyn CodeSource,
         progress: &mut Option<&mut dyn FnMut(usize)>,
     ) {
-        let mut work: VecDeque<u64> = self.leaders.iter().copied().collect();
-        let mut done: BTreeSet<u64> = BTreeSet::new();
+        // Following known code again leads nowhere new, except to a table
+        // that can be read, or read better, now that more is decoded.
+        let mut work: VecDeque<u64> = self
+            .leaders
+            .iter()
+            .filter(|a| !self.explored.contains(a) || self.before_indirect.contains(a))
+            .collect();
+        let mut reader = Reader::new(src, self.mode);
         // Indirect jumps whose table bound was not found when first seen.
         let mut deferred: Vec<(u64, Instruction)> = vec![];
         loop {
-            self.explore_from(src, &mut work, &mut done, &mut deferred, progress);
+            self.explore_from(&mut reader, &mut work, &mut deferred, progress);
             if deferred.is_empty() {
                 break;
             }
@@ -216,17 +266,13 @@ impl Discovery {
             let pending = std::mem::take(&mut deferred);
             let mut found = false;
             for unbounded in [false, true] {
-                if unbounded {
-                    self.collect_data_refs();
-                }
                 for &(va, inst) in &pending {
                     if self.jump_tables.contains_key(&va) {
                         continue;
                     }
                     if let Some(jt) = self.jump_table(src, va, &inst, unbounded) {
                         for &t in &jt.targets {
-                            self.leaders.insert(t);
-                            work.push_back(t);
+                            self.lead(t, &mut work);
                         }
                         self.jump_tables.insert(va, jt);
                         found = true;
@@ -247,23 +293,30 @@ impl Discovery {
         }
     }
 
-    fn collect_data_refs(&mut self) {
-        let mut refs = HashSet::new();
-        for i in self.insts.values() {
-            for k in 0..i.op_count() {
-                // RIP-relative, or absolute (32-bit tables: `[table + i*4]`).
-                if i.op_kind(k) == OpKind::Memory
-                    && (i.memory_base() == Register::None
-                        || (matches!(i.memory_base(), Register::RIP | Register::EIP)
-                            && i.memory_index() == Register::None))
-                {
-                    refs.insert(i.memory_displacement64());
-                }
-            }
-        }
-        self.data_refs = refs;
+    /// The instruction known to start at `va`.
+    pub fn inst(&self, src: &dyn CodeSource, va: u64) -> Option<Instruction> {
+        let known = self.insts.contains(&va);
+        known.then(|| decode_one_in(src, va, self.mode)).flatten()
     }
 
+    /// All known instructions, by address.
+    pub fn iter<'a>(&'a self, src: &'a dyn CodeSource) -> impl Iterator<Item = Instruction> + 'a {
+        let mut reader = Reader::new(src, self.mode);
+        self.insts.iter().filter_map(move |va| reader.decode(va))
+    }
+
+    fn add_data_refs(&mut self, i: &Instruction) {
+        for k in 0..i.op_count() {
+            // RIP-relative, or absolute (32-bit tables: `[table + i*4]`).
+            if i.op_kind(k) == OpKind::Memory
+                && (i.memory_base() == Register::None
+                    || (matches!(i.memory_base(), Register::RIP | Register::EIP)
+                        && i.memory_index() == Register::None))
+            {
+                self.data_refs.insert(i.memory_displacement64());
+            }
+        }
+    }
     fn jump_table(
         &self,
         src: &dyn CodeSource,
@@ -277,153 +330,145 @@ impl Discovery {
         }
     }
 
+    /// Makes `t` a leader. All leaders are in `work` or were taken from it:
+    /// a new one goes there.
+    fn lead(&mut self, t: u64, work: &mut VecDeque<u64>) {
+        if self.leaders.insert(t) {
+            work.push_back(t);
+        }
+    }
+
     fn explore_from(
         &mut self,
-        src: &dyn CodeSource,
+        reader: &mut Reader,
         work: &mut VecDeque<u64>,
-        done: &mut BTreeSet<u64>,
         deferred: &mut Vec<(u64, Instruction)>,
         progress: &mut Option<&mut dyn FnMut(usize)>,
     ) {
         while let Some(start) = work.pop_front() {
-            if !done.insert(start) || self.external.contains(&start) {
+            if self.external.contains(&start) {
                 continue;
             }
-            let mut va = start;
-            loop {
-                if !src.is_code(va) {
-                    self.invalid.insert(va);
-                    break;
+            self.explored.insert(start);
+            let Some(inst) = self.follow(reader, start, progress) else {
+                continue;
+            };
+            let next = inst.next_ip();
+            match inst.flow_control() {
+                FlowControl::ConditionalBranch => {
+                    if let Some(t) = branch_target(&inst, 0) {
+                        self.lead(t, work);
+                    }
+                    self.lead(next, work);
                 }
-                let inst = match self.insts.get(&va) {
-                    Some(i) => *i,
-                    None => match decode_one_in(src, va, self.mode) {
-                        Some(i) => {
-                            self.insts.insert(va, i);
-                            if let Some(report) = progress {
-                                let decoded = self.insts.len();
-                                if decoded % 4096 == 0 {
-                                    report(decoded);
-                                }
-                            }
-                            i
-                        }
-                        None => {
-                            self.invalid.insert(va);
-                            break;
-                        }
-                    },
-                };
-                let next = inst.next_ip();
-                let mut push = |d: &mut Discovery, t: u64, func: bool| {
-                    if func {
-                        d.functions.insert(t);
-                        d.seed_kinds.entry(t).or_insert(SeedKind::Call);
-                    }
-                    d.leaders.insert(t);
-                    work.push_back(t);
-                };
-                match inst.flow_control() {
-                    FlowControl::Next => {
-                        va = next;
-                        if self.leaders.contains(&va) {
-                            work.push_back(va);
-                            break;
-                        }
-                        continue;
-                    }
-                    FlowControl::ConditionalBranch => {
-                        if let Some(t) = branch_target(&inst, 0) {
-                            push(self, t, false);
-                        }
-                        push(self, next, false);
-                    }
-                    FlowControl::UnconditionalBranch => {
-                        if let Some(t) = branch_target(&inst, 0) {
-                            push(self, t, false);
-                        }
-                    }
-                    FlowControl::Call => {
-                        if let Some(t) = branch_target(&inst, 0) {
-                            // `call $+5` is a get-PC idiom, not a call.
-                            push(self, t, t != next);
-                        }
-                        push(self, next, false);
-                    }
-                    FlowControl::IndirectCall => push(self, next, false),
-                    FlowControl::IndirectBranch => {
-                        // A table whose range check is not decoded yet (its
-                        // dispatch block reached first through a branch)
-                        // waits; see below.
-                        match self.jump_table(src, va, &inst, false) {
-                            Some(jt) => {
-                                for &t in &jt.targets {
-                                    push(self, t, false);
-                                }
-                                self.jump_tables.insert(va, jt);
-                            }
-                            None => deferred.push((va, inst)),
-                        }
-                    }
-                    FlowControl::Return => {}
-                    _ => {
-                        if !no_fallthrough(&inst) {
-                            push(self, next, false);
-                        }
+                FlowControl::UnconditionalBranch => {
+                    if let Some(t) = branch_target(&inst, 0) {
+                        self.lead(t, work);
                     }
                 }
-                break;
+                FlowControl::Call => {
+                    if let Some(t) = branch_target(&inst, 0) {
+                        // `call $+5` is a get-PC idiom, not a call.
+                        if t != next && self.called.insert(t) {
+                            self.functions.insert(t);
+                            self.seed_kinds.entry(t).or_insert(SeedKind::Call);
+                        }
+                        self.lead(t, work);
+                    }
+                    self.lead(next, work);
+                }
+                FlowControl::IndirectCall => self.lead(next, work),
+                FlowControl::IndirectBranch => {
+                    self.before_indirect.insert(start);
+                    // A table whose range check is not decoded yet (its
+                    // dispatch block reached first through a branch)
+                    // waits; see `explore_reporting`.
+                    match self.jump_table(reader.src, inst.ip(), &inst, false) {
+                        Some(jt) => {
+                            for &t in &jt.targets {
+                                self.lead(t, work);
+                            }
+                            self.jump_tables.insert(inst.ip(), jt);
+                        }
+                        None => deferred.push((inst.ip(), inst)),
+                    }
+                }
+                FlowControl::Return => {}
+                _ => {
+                    if !no_fallthrough(&inst) {
+                        self.lead(next, work);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decodes from `start` to the next control-flow instruction, which it
+    /// returns, unless a leader or something other than code comes first.
+    fn follow(
+        &mut self,
+        reader: &mut Reader,
+        start: u64,
+        progress: &mut Option<&mut dyn FnMut(usize)>,
+    ) -> Option<Instruction> {
+        let mut va = start;
+        loop {
+            let code = reader.src.is_code(va);
+            let Some(inst) = code.then(|| reader.decode(va)).flatten() else {
+                self.invalid.insert(va);
+                return None;
+            };
+            if self.insts.insert(va) {
+                self.add_data_refs(&inst);
+                if let Some(report) = progress {
+                    let decoded = self.insts.len();
+                    if decoded % 4096 == 0 {
+                        report(decoded);
+                    }
+                }
+            }
+            if inst.flow_control() != FlowControl::Next {
+                return Some(inst);
+            }
+            va = inst.next_ip();
+            if self.leaders.contains(&va) {
+                return None;
             }
         }
     }
 
     /// Instructions of the basic block starting at `start`, ending at a
-    /// control-flow instruction, a leader or undecodable bytes. Returns the
-    /// instructions and, when the block ran into a leader or ended in an
-    /// instruction that falls through, the fall-through address.
-    pub fn block(&self, start: u64) -> (Vec<Instruction>, Option<u64>) {
-        let mut out = vec![];
-        let mut va = start;
-        loop {
-            let Some(inst) = self.insts.get(&va) else {
-                // Falling through into bytes that were not decoded (outside
-                // the region): leave the function there; decoding is retried
-                // when execution actually reaches them.
-                return (out, if va == start { None } else { Some(va) });
-            };
-            out.push(*inst);
-            let next = inst.next_ip();
-            if ends_block(inst) {
-                return (out, (!no_fallthrough(inst)).then_some(next));
-            }
-            if self.leaders.contains(&next) {
-                return (out, Some(next));
-            }
-            va = next;
+    /// control-flow instruction, a leader or undecodable bytes.
+    pub fn block<'a>(&'a self, src: &'a dyn CodeSource, start: u64) -> Block<'a> {
+        Block {
+            disc: self,
+            reader: Reader::new(src, self.mode),
+            start,
+            at: Some(start),
+            fall: None,
         }
     }
-
     /// Whether `va` falls inside (not at the start of) a decoded instruction.
-    fn inside_inst(&self, va: u64) -> bool {
+    fn inside_inst(&self, src: &dyn CodeSource, va: u64) -> bool {
         (1..15u64).any(|back| {
             va.checked_sub(back)
-                .and_then(|a| self.insts.get(&a))
+                .and_then(|a| self.inst(src, a))
                 .is_some_and(|i| i.next_ip() > va)
         })
     }
 
     /// Finds the instruction that ends just before `va` in linear order.
-    fn prev_inst(&self, va: u64) -> Option<Instruction> {
+    fn prev_inst(&self, src: &dyn CodeSource, va: u64) -> Option<Instruction> {
         // Several decodings can end at `va` when code was also decoded from
         // a wrong address (the tail bytes of a real instruction read as
         // another one). The real one has the longest run of instructions
         // before it.
         let mut best: Option<(usize, Instruction)> = None;
-        for c in self.prev_candidates(va) {
+        for c in self.prev_candidates(src, va) {
             let mut depth = 0;
             let mut at = c.ip();
             while depth < 8 {
-                match self.prev_candidates(at).next() {
+                match self.prev_candidates(src, at).next() {
                     Some(p) => {
                         at = p.ip();
                         depth += 1;
@@ -438,11 +483,51 @@ impl Discovery {
         best.map(|(_, i)| i)
     }
 
-    fn prev_candidates(&self, va: u64) -> impl Iterator<Item = Instruction> + '_ {
+    fn prev_candidates<'a>(
+        &'a self,
+        src: &'a dyn CodeSource,
+        va: u64,
+    ) -> impl Iterator<Item = Instruction> + 'a {
         (1..=15u64).filter_map(move |back| {
             let a = va.checked_sub(back)?;
-            self.insts.get(&a).filter(|i| i.next_ip() == va).copied()
+            self.inst(src, a).filter(|i| i.next_ip() == va)
         })
+    }
+}
+
+/// The instructions of a basic block, see [`Discovery::block`].
+pub struct Block<'a> {
+    disc: &'a Discovery,
+    reader: Reader<'a>,
+    start: u64,
+    at: Option<u64>,
+    /// After the last instruction: where execution goes on when the block ran
+    /// into a leader or its last instruction can fall through.
+    pub fall: Option<u64>,
+}
+
+impl Iterator for Block<'_> {
+    type Item = Instruction;
+
+    fn next(&mut self) -> Option<Instruction> {
+        let va = self.at.take()?;
+        let known = self.disc.insts.contains(&va);
+        let Some(inst) = known.then(|| self.reader.decode(va)).flatten() else {
+            // Falling through into bytes that were not decoded (outside
+            // the region): leave the function there; decoding is retried
+            // when execution actually reaches them.
+            self.fall = (va != self.start).then_some(va);
+            return None;
+        };
+        let next = inst.next_ip();
+        if ends_block(&inst) {
+            self.fall = (!no_fallthrough(&inst)).then_some(next);
+        } else if self.disc.leaders.contains(&next) {
+            self.fall = Some(next);
+        } else {
+            self.at = Some(next);
+        }
+        Some(inst)
     }
 }
 
@@ -574,7 +659,7 @@ fn find_jump_table(
     let mut insts = vec![*jmp];
     let mut va = jmp_va;
     while insts.len() < 12 {
-        let Some(p) = d.prev_inst(va) else { break };
+        let Some(p) = d.prev_inst(src, va) else { break };
         if matches!(
             p.flow_control(),
             FlowControl::UnconditionalBranch | FlowControl::Return | FlowControl::IndirectBranch
@@ -606,7 +691,7 @@ fn find_jump_table(
         },
         _ => None,
     };
-    let bound = find_bound(&insts).or_else(|| guard_bound(d, &insts, jidx, index?));
+    let bound = find_bound(&insts).or_else(|| guard_bound(d, src, &insts, jidx, index?));
     if bound.is_none() && !unbounded {
         return None;
     }
@@ -651,11 +736,16 @@ fn find_jump_table(
 
 /// The instructions of the block before `jmp_va` (walking back through
 /// fall-through predecessors), ending with the jump.
-fn block_before(d: &Discovery, jmp_va: u64, jmp: &Instruction) -> Vec<Instruction> {
+fn block_before(
+    d: &Discovery,
+    src: &dyn CodeSource,
+    jmp_va: u64,
+    jmp: &Instruction,
+) -> Vec<Instruction> {
     let mut insts = vec![*jmp];
     let mut va = jmp_va;
     while insts.len() < 12 {
-        let Some(p) = d.prev_inst(va) else { break };
+        let Some(p) = d.prev_inst(src, va) else { break };
         if matches!(
             p.flow_control(),
             FlowControl::UnconditionalBranch | FlowControl::Return | FlowControl::IndirectBranch
@@ -710,7 +800,7 @@ fn find_jump_table64(
     jmp: &Instruction,
     unbounded: bool,
 ) -> Option<JumpTable> {
-    let insts = block_before(d, jmp_va, jmp);
+    let insts = block_before(d, src, jmp_va, jmp);
     let jidx = insts.len() - 1;
     if !src.is_code(jmp_va) {
         return None;
@@ -720,7 +810,7 @@ fn find_jump_table64(
     // function: reading on would take the next table's entries, relative to
     // another base, as code addresses.
     let bounds = |index: Register, at: usize| {
-        let bound = find_bound(&insts).or_else(|| guard_bound(d, &insts, at, index));
+        let bound = find_bound(&insts).or_else(|| guard_bound(d, src, &insts, at, index));
         if bound.is_none() && !unbounded {
             return None;
         }
@@ -732,7 +822,8 @@ fn find_jump_table64(
         Some((bound, range))
     };
     let in_range = |t: u64, bound: Option<u32>, range: Option<(u64, u64)>| {
-        range.is_none_or(|(lo, hi)| t >= lo && t < hi) && (bound.is_some() || !d.inside_inst(t))
+        range.is_none_or(|(lo, hi)| t >= lo && t < hi)
+            && (bound.is_some() || !d.inside_inst(src, t))
     };
     let mut targets = vec![];
     if jmp.op0_kind() == OpKind::Memory {
@@ -853,13 +944,8 @@ fn find_bound(insts: &[Instruction]) -> Option<u32> {
 /// before `va` to the next one.
 fn function_extent(d: &Discovery, src: &dyn CodeSource, va: u64) -> Option<(u64, u64)> {
     src.function_range(va).or_else(|| {
-        let lo = *d.functions.range(..=va).next_back()?;
-        let hi = d
-            .functions
-            .range(va + 1..)
-            .next()
-            .copied()
-            .unwrap_or(u64::MAX);
+        let lo = d.functions.last_up_to(va)?;
+        let hi = d.functions.first_from(va + 1).unwrap_or(u64::MAX);
         Some((lo, hi))
     })
 }
@@ -871,7 +957,13 @@ fn function_extent(d: &Discovery, src: &dyn CodeSource, va: u64) -> Option<(u64,
 /// register the table load at `insts[at]` uses, and nothing in the block
 /// changes that register first (a call clobbers the volatile ones), other
 /// than extending it in place (`mov eax, eax`).
-fn guard_bound(d: &Discovery, insts: &[Instruction], at: usize, index: Register) -> Option<u32> {
+fn guard_bound(
+    d: &Discovery,
+    src: &dyn CodeSource,
+    insts: &[Instruction],
+    at: usize,
+    index: Register,
+) -> Option<u32> {
     let full = index.full_register();
     let volatile = [
         Register::RAX,
@@ -905,12 +997,12 @@ fn guard_bound(d: &Discovery, insts: &[Instruction], at: usize, index: Register)
     let block = insts[0].ip();
     let mut va = block;
     for _ in 0..64 {
-        let j = d.prev_inst(va)?;
+        let j = d.prev_inst(src, va)?;
         va = j.ip();
         if j.flow_control() != FlowControl::ConditionalBranch || j.near_branch_target() != block {
             continue;
         }
-        let c = d.prev_inst(va)?;
+        let c = d.prev_inst(src, va)?;
         if c.mnemonic() != Mnemonic::Cmp
             || c.op0_kind() != OpKind::Register
             || c.op0_register().full_register() != full
