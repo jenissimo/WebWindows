@@ -20,8 +20,8 @@
 //! frame, and its return would then reach its own caller's check unexpected
 //! and go through the dispatcher.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::ir::*;
 use crate::opt::operands::{change_reads, change_term_reads};
@@ -34,6 +34,27 @@ const MEDIUM: usize = 1500;
 const FEW_SITES: usize = 2;
 /// A caller stops growing past this many instructions.
 const MAX_CALLER: usize = 6000;
+
+/// Keyed by code addresses, which need no protection against collisions.
+type ByAddress<T> = HashMap<u64, T, BuildHasherDefault<AddressHasher>>;
+
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        let x = (self.0 ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ x >> 32;
+    }
+}
 
 fn size(f: &Function) -> usize {
     f.blocks.iter().map(|b| b.insts.len() + 1).sum()
@@ -94,7 +115,7 @@ fn direct_calls(f: &Function) -> impl Iterator<Item = Call> + '_ {
 }
 
 /// The bodies to inline, as they were before any inlining.
-pub struct Bodies<'a>(Vec<Cow<'a, Function>>);
+pub struct Bodies<'a>(Vec<&'a Function>);
 
 /// A function that calls are inlined into.
 pub struct Caller<'a> {
@@ -102,15 +123,24 @@ pub struct Caller<'a> {
     pub index: usize,
     /// Its size in IR instructions once inlined into.
     pub size: usize,
-    func: &'a mut Function,
+    func: Before<'a>,
     /// The calls to replace, in that order, and which of the bodies by.
     calls: Vec<(Call, usize)>,
+}
+
+/// A caller as it was before inlining.
+enum Before<'a> {
+    /// Nothing else needs it: what it holds moves to the new function.
+    Own(&'a mut Function),
+    /// One of the bodies.
+    Body(&'a Function),
 }
 
 /// What to inline where, decided for a whole module before any of its
 /// functions changes. Each caller can then be handled on its own, in any
 /// order or at the same time as others: that takes nothing but the caller
-/// and the bodies.
+/// and the bodies. The functions made that way replace the callers once all
+/// of them are made.
 pub struct Plan<'a> {
     /// In the order of their indexes.
     pub callers: Vec<Caller<'a>>,
@@ -120,12 +150,12 @@ pub struct Plan<'a> {
 impl<'a> Plan<'a> {
     /// Small callees into their callers across `funcs`, one level deep.
     pub fn new(funcs: &'a mut [Function]) -> Plan<'a> {
-        let mut sites: HashMap<u64, usize> = HashMap::new();
+        let mut sites = ByAddress::<usize>::default();
         for call in funcs.iter().flat_map(direct_calls) {
             *sites.entry(call.target).or_default() += 1;
         }
         let sizes: Vec<usize> = funcs.iter().map(size).collect();
-        let inlinable: HashMap<u64, Callee> = funcs
+        let inlinable: ByAddress<Callee> = funcs
             .iter()
             .enumerate()
             .filter(|&(i, g)| {
@@ -152,8 +182,8 @@ impl<'a> Plan<'a> {
     /// profile `edges` (caller, callee) first to last. The profile ranks
     /// opportunities but never supplies a control-flow target.
     pub fn profiled(funcs: &'a mut [Function], edges: &[(u64, u64)]) -> Plan<'a> {
-        let mut callers = HashMap::<u64, HashMap<u64, usize>>::new();
-        let mut callees = HashMap::<u64, Option<Callee>>::new();
+        let mut callers = ByAddress::<ByAddress<usize>>::default();
+        let mut callees = ByAddress::<Option<Callee>>::default();
         for (rank, &(caller, target)) in edges.iter().take(512).enumerate() {
             if caller != target {
                 callers
@@ -217,27 +247,22 @@ impl<'a> Plan<'a> {
         let mut callers = vec![];
         let mut bodies = vec![];
         for (index, (func, (mut calls, size))) in funcs.iter_mut().zip(chosen).enumerate() {
-            let used = body[index] != UNUSED;
-            if used {
+            let func = if body[index] == UNUSED {
+                Before::Own(func)
+            } else {
                 body[index] = bodies.len();
+                bodies.push(&*func);
+                Before::Body(func)
+            };
+            if !calls.is_empty() {
+                calls.shrink_to_fit();
+                callers.push(Caller {
+                    index,
+                    size,
+                    func,
+                    calls,
+                });
             }
-            if calls.is_empty() {
-                if used {
-                    bodies.push(Cow::Borrowed(&*func));
-                }
-                continue;
-            }
-            // Its own calls are inlined, but not into its callers.
-            if used {
-                bodies.push(Cow::Owned(func.clone()));
-            }
-            calls.shrink_to_fit();
-            callers.push(Caller {
-                index,
-                size,
-                func,
-                calls,
-            });
         }
         for (_, g) in callers.iter_mut().flat_map(|c| &mut c.calls) {
             *g = body[*g];
@@ -248,14 +273,11 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// Inlines into every caller. Returns their indexes.
-    fn apply(self) -> Vec<usize> {
-        let mut changed = Vec::with_capacity(self.callers.len());
-        for mut c in self.callers {
-            c.inline(&self.bodies);
-            changed.push(c.index);
-        }
-        changed
+    /// Inlines into every caller. Returns the new functions and what they
+    /// replace.
+    fn apply(self) -> Vec<(usize, Function)> {
+        let callers = self.callers.into_iter();
+        callers.map(|c| (c.index, c.inline(&self.bodies))).collect()
     }
 }
 
@@ -278,37 +300,70 @@ impl Callee {
 }
 
 impl Caller<'_> {
-    /// Replaces the calls with the bodies. The function needs optimizing
-    /// again after that.
-    pub fn inline(&mut self, bodies: &Bodies) -> &mut Function {
-        let calls = std::mem::take(&mut self.calls);
+    /// The function with the calls replaced by the bodies. It needs
+    /// optimizing again.
+    pub fn inline(self, bodies: &Bodies) -> Function {
         let (mut blocks, mut vregs) = (0, 0);
-        for &(_, g) in &calls {
-            let (g, n) = (&bodies.0[g], returns(&bodies.0[g]));
-            blocks += g.blocks.len() + n;
-            vregs += g.vtypes.len() - NUM_STATE as usize + 2 * n;
+        for &(_, g) in &self.calls {
+            let n = returns(bodies.0[g]);
+            blocks += bodies.0[g].blocks.len() + n;
+            vregs += bodies.0[g].vtypes.len() - NUM_STATE as usize + 2 * n;
         }
-        self.func.blocks.reserve_exact(blocks);
-        self.func.vtypes.reserve_exact(vregs);
-        for (call, g) in calls {
-            let entry = splice(self.func, &bodies.0[g], call.ret, call.cont);
-            self.func.blocks[call.block as usize].term = Term::Jump(entry);
+        let mut f = match self.func {
+            Before::Own(f) => Function {
+                blocks: with_room(std::mem::take(&mut f.blocks), blocks),
+                vtypes: with_room(std::mem::take(&mut f.vtypes), vregs),
+                abi: f.abi.clone(),
+                ..*f
+            },
+            Before::Body(f) => Function {
+                blocks: copy_with_room(&f.blocks, blocks),
+                vtypes: copy_with_room(&f.vtypes, vregs),
+                abi: f.abi.clone(),
+                ..*f
+            },
+        };
+        for (call, g) in self.calls {
+            let entry = splice(&mut f, bodies.0[g], call.ret, call.cont);
+            f.blocks[call.block as usize].term = Term::Jump(entry);
         }
-        self.func
+        f
     }
+}
+
+fn with_room<T>(mut v: Vec<T>, more: usize) -> Vec<T> {
+    v.reserve_exact(more);
+    v
+}
+
+fn copy_with_room<T: Clone>(of: &[T], more: usize) -> Vec<T> {
+    let mut v = Vec::with_capacity(of.len() + more);
+    v.extend_from_slice(of);
+    v
+}
+
+/// Puts the functions a plan made where they belong. Returns their indexes.
+fn replace(funcs: &mut [Function], new: Vec<(usize, Function)>) -> Vec<usize> {
+    let put = |(i, f)| {
+        funcs[i] = f;
+        i
+    };
+    new.into_iter().map(put).collect()
 }
 
 /// Inlines small callees into their callers across `funcs` (see
 /// [`Plan::new`]). Returns the indexes of the functions that changed (they
 /// need optimizing again).
 pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
-    Plan::new(funcs).apply()
+    let new = Plan::new(funcs).apply();
+    replace(funcs, new)
 }
 
 /// Inlines what a profile names (see [`Plan::profiled`]). Returns the
 /// indexes of the functions that changed.
 pub(crate) fn inline_profiled(funcs: &mut [Function], edges: &[(u64, u64)]) -> Vec<usize> {
-    Plan::profiled(funcs, edges).apply()
+    let new = Plan::profiled(funcs, edges).apply();
+    replace(funcs, new)
 }
 
 /// Copies `g` into `f`, returning the block that starts it. Returns of `g`
@@ -533,5 +588,48 @@ mod tests {
             }
         ));
         assert!(matches!(f.blocks[3].term, Term::Branch { t: 1, .. }));
+    }
+
+    /// Callers made on threads of their own, from callees that are callers
+    /// themselves, are what `inline_calls` makes in turn.
+    #[test]
+    fn callers_do_not_depend_on_each_other() {
+        let (f, h) = caller_and_callee();
+        let at = |entry: u64, target: u64| {
+            let mut f = f.clone();
+            f.entry = entry;
+            f.blocks[0].term = Term::Call {
+                target: CallTarget::Direct(target),
+                ret: entry + 5,
+                cont: 1,
+            };
+            f
+        };
+        let mut in_turn = vec![
+            at(0x1000, 0x3000),
+            at(0x3000, 0x1000),
+            at(0x4000, 0x2000),
+            h,
+        ];
+        let mut funcs = in_turn.clone();
+        let changed = inline_calls(&mut in_turn);
+        let Plan { callers, bodies } = Plan::new(&mut funcs);
+        let new: Vec<(usize, usize, Function)> = std::thread::scope(|s| {
+            let bodies = &bodies;
+            let run = |c: Caller<'_>| (c.index, c.size, c.inline(bodies));
+            let tasks: Vec<_> = callers
+                .into_iter()
+                .rev()
+                .map(|c| s.spawn(move || run(c)))
+                .collect();
+            tasks.into_iter().rev().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(changed, vec![0, 1, 2]);
+        for ((i, planned, f), at) in new.iter().zip(changed) {
+            assert_eq!(*i, at);
+            assert_eq!(*planned, size(f));
+            assert_eq!(f.blocks, in_turn[at].blocks);
+            assert_eq!(f.vtypes, in_turn[at].vtypes);
+        }
     }
 }
