@@ -8,10 +8,13 @@
 //!    `[stack top: u32, thread-local storage: u32]`.
 //! 2. The worker instantiates the module, sets `__stack_pointer` to the
 //!    stack top, calls `__wasm_init_tls` with the storage's address, then
-//!    `wwt_thread_run` with the stack top. That call only ends with a trap:
-//!    the host terminates the worker.
-//! 3. When it traps, the worker resets `__stack_pointer` and calls
+//!    `wwt_thread_run` with the stack top.
+//! 3. When that traps, the worker resets `__stack_pointer` and calls
 //!    `wwt_thread_failed`. The translation then traps too.
+//! 4. After its last translation, the first instance calls
+//!    `wwt_threads_end`, and `wwt_thread_run` returns. A browser takes
+//!    seconds to end a worker that is blocked, and the shared memory lives
+//!    as long.
 //!
 //! Threads can join while a translation runs, so it need not wait for them.
 //! Before each batch of functions they ask the host's `pe_thread_limit` how
@@ -42,6 +45,7 @@ struct Pool {
     working: usize,
     threads: u32,
     failed: bool,
+    ended: bool,
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool {
@@ -50,6 +54,7 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
     working: 0,
     threads: 0,
     failed: false,
+    ended: false,
 });
 static NEW_JOB: Condvar = Condvar::new();
 static JOB_DONE: Condvar = Condvar::new();
@@ -121,7 +126,7 @@ pub extern "C" fn wwt_thread_new(tls_size: usize, tls_align: usize) -> *const [u
     Box::leak(Box::new([stack as u32 + STACK as u32, tls as u32]))
 }
 
-/// Works on every job of the translation, on the stack that ends at
+/// Works on every job until `wwt_threads_end`, on the stack that ends at
 /// `stack_top`.
 #[no_mangle]
 pub extern "C" fn wwt_thread_run(stack_top: *const u8) {
@@ -129,7 +134,7 @@ pub extern "C" fn wwt_thread_run(stack_top: *const u8) {
     pool.threads += 1;
     NUMBER.set(pool.threads);
     let mut last = pool.jobs.wrapping_sub(1);
-    loop {
+    while !pool.ended {
         let job = match pool.job {
             Some(job) if pool.jobs != last && WorkerThreads.goes_on() => job,
             _ => {
@@ -155,6 +160,14 @@ pub extern "C" fn wwt_thread_run(stack_top: *const u8) {
             JOB_DONE.notify_one();
         }
     }
+}
+
+/// Lets the other threads go. Only after a translation that did not trap:
+/// one that did may still hold the lock.
+#[no_mangle]
+pub extern "C" fn wwt_threads_end() {
+    POOL.lock().unwrap().ended = true;
+    NEW_JOB.notify_all();
 }
 
 /// Ends the translation: a thread trapped and what it held is lost.
