@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::abi;
 use crate::codegen::{CodegenConfig, ModuleGen, Scratch};
 use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
+use crate::inline::{Caller, Plan};
 use crate::ir::{
     BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
     Term, Ty,
@@ -52,8 +53,8 @@ pub struct Config {
     /// Try the host's native string and locale functions before the
     /// translated ones (`builtin::NATIVE_TRY`); applies to Wine's own DLLs.
     pub native_strings: bool,
-    /// Return the optimized IR (`Translation::ir`). Without it, a function's
-    /// IR is freed as soon as its code is generated.
+    /// Return the optimized IR (`Translation::ir`). Without it, decoded code
+    /// and IR are freed as soon as the next step has what it needs of them.
     pub keep_ir: bool,
 }
 
@@ -496,7 +497,8 @@ pub fn translate_region_with_known(
 /// Lifts, optimizes and generates code for every discovered function.
 /// `names` (symbols by address) label functions in the module's name
 /// section, for profilers and debuggers, and select native heap functions;
-/// `tried` gives functions a native implementation to try first.
+/// `tried` gives functions a native implementation to try first. The decoded
+/// code in `d` is gone afterwards without `Config::keep_ir`.
 pub fn translate_discovered(
     src: &dyn CodeSource,
     d: &mut Discovery,
@@ -527,10 +529,6 @@ fn translate_discovered_reporting(
     report.jump_tables = d.jump_tables.len();
     report.x86_instructions = d.insts.len();
     let mut funcs: Vec<Function> = vec![];
-    // dlmalloc grows Wasm memory in small increments. After a growth,
-    // leave a free extent for subsequent IR allocations. Never require it.
-    #[cfg(target_arch = "wasm32")]
-    let mut heap_pages = 0;
     let mut covered = (meta.is_some() && cfg.prove_flags_abi).then(HashSet::new);
     let mut joined =
         (covered.is_some() && cfg.opt_level > 0 && cfg.mode() == Mode::X86).then(HashSet::new);
@@ -585,23 +583,20 @@ fn translate_discovered_reporting(
             };
             f.trapping_mem = cfg.trapping_mem();
             funcs.push(f);
-            #[cfg(target_arch = "wasm32")]
-            {
-                let pages = core::arch::wasm32::memory_size::<0>();
-                if pages > heap_pages && pages >= 1024 {
-                    let mut spare = Vec::<u8>::new();
-                    if spare.try_reserve_exact((pages / 4).min(1024) << 16).is_ok() {
-                        drop(std::hint::black_box(spare));
-                    }
-                    heap_pages = core::arch::wasm32::memory_size::<0>();
-                }
-            }
             if funcs.len() % 64 == 0 {
                 if let Some(progress) = &mut progress {
                     progress(PePhase::Lift, funcs.len(), 0);
                 }
             }
         }
+    }
+    let sources = if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
+        source_ranges(d)
+    } else {
+        vec![]
+    };
+    if !cfg.keep_ir {
+        d.forget_code();
     }
     let total = funcs.len();
     if let Some(progress) = &mut progress {
@@ -659,12 +654,13 @@ fn translate_discovered_reporting(
         }
     }
     if cfg.opt_level > 0 && cfg.inline {
-        for i in crate::inline::inline_calls(&mut funcs) {
-            opt::optimize(&mut funcs[i], cfg.opt_level);
+        for (i, f) in inlined(Plan::new(&mut funcs), cfg.opt_level) {
+            funcs[i] = f;
         }
         if !cfg.inline_profile.is_empty() && cfg.mode() == Mode::X86 && !cfg.codegen.mem64 {
-            for i in crate::inline::inline_profiled(&mut funcs, &cfg.inline_profile) {
-                opt::optimize(&mut funcs[i], cfg.opt_level);
+            let plan = Plan::profiled(&mut funcs, &cfg.inline_profile);
+            for (i, f) in inlined(plan, cfg.opt_level) {
+                funcs[i] = f;
             }
         }
     }
@@ -684,33 +680,8 @@ fn translate_discovered_reporting(
     let gen = ModuleGen::new(&cfg.codegen, &funcs)
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
-        .with_code(src);
-    let gen = if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
-        let mut sources = BTreeSet::new();
-        for (&start, instruction) in &d.insts {
-            sources.insert((start as u32, start as u32 + instruction.len() as u32));
-        }
-        for table in d
-            .jump_tables
-            .values()
-            .filter(|table| !table.targets.is_empty())
-        {
-            let start = table.base as u32;
-            let end = start + table.targets.len() as u32 * table.entry_size as u32;
-            sources.insert((start, end));
-        }
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for (start, end) in sources {
-            if let Some((_, previous_end)) = ranges.last_mut().filter(|r| r.1 >= start) {
-                *previous_end = (*previous_end).max(end);
-            } else {
-                ranges.push((start, end));
-            }
-        }
-        gen.with_smc_ranges(ranges)
-    } else {
-        gen
-    };
+        .with_code(src)
+        .with_smc_ranges(sources);
     let mut scratch = Scratch::default();
     let mut bodies = Vec::with_capacity(total);
     let mut ir = vec![];
@@ -739,6 +710,46 @@ fn translate_discovered_reporting(
         report,
         ir,
     })
+}
+
+/// The functions `plan` makes, with the indexes of those they replace. Each
+/// is optimized before the next is made: until then it takes much more
+/// memory.
+fn inlined(plan: Plan, opt_level: u32) -> Vec<(usize, Function)> {
+    let make = |caller: Caller| {
+        let index = caller.index;
+        let mut f = caller.inline(&plan.bodies);
+        opt::optimize(&mut f, opt_level);
+        (index, f)
+    };
+    plan.callers.into_iter().map(make).collect()
+}
+
+/// The address ranges the module was made from, for the runtime to watch:
+/// decoded instructions and jump tables.
+fn source_ranges(d: &Discovery) -> Vec<(u32, u32)> {
+    let mut sources = BTreeSet::new();
+    for (&start, instruction) in &d.insts {
+        sources.insert((start as u32, start as u32 + instruction.len() as u32));
+    }
+    for table in d
+        .jump_tables
+        .values()
+        .filter(|table| !table.targets.is_empty())
+    {
+        let start = table.base as u32;
+        let end = start + table.targets.len() as u32 * table.entry_size as u32;
+        sources.insert((start, end));
+    }
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in sources {
+        if let Some((_, previous_end)) = ranges.last_mut().filter(|r| r.1 >= start) {
+            *previous_end = (*previous_end).max(end);
+        } else {
+            ranges.push((start, end));
+        }
+    }
+    ranges
 }
 
 /// A direct call to an import stub (`jmp [slot]`, how MinGW programs
