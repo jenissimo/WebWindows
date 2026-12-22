@@ -54,6 +54,11 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
 static NEW_JOB: Condvar = Condvar::new();
 static JOB_DONE: Condvar = Condvar::new();
 
+extern "C" {
+    /// In `heap.rs`.
+    fn wwt_release_thread_heap();
+}
+
 #[link(wasm_import_module = "bottleship")]
 unsafe extern "C" {
     safe fn pe_thread_limit() -> u32;
@@ -140,6 +145,10 @@ pub extern "C" fn wwt_thread_run(stack_top: *const u8) {
         // SAFETY: the stack's lowest word, written by `wwt_thread_new`.
         let end = unsafe { stack_top.sub(STACK).cast::<u32>().read_volatile() };
         assert_eq!(end, CANARY, "stack overflow");
+        // The next job may be far off, and what this thread freed could not
+        // serve the others until then.
+        // SAFETY: it only touches this thread's own part of the heap.
+        unsafe { wwt_release_thread_heap() };
         pool = POOL.lock().unwrap();
         pool.working -= 1;
         if pool.working == 0 {
