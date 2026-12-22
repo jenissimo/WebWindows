@@ -35,6 +35,7 @@ pub(super) struct Addresses {
     of: Vec<(Root, u32)>,
     known: Vec<Known>,
 }
+
 #[derive(Clone, Copy, Debug)]
 struct Known {
     root: Root,
@@ -168,6 +169,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                 | Op::AtomicCmpxchg { .. }
                 | Op::MemCopy { .. }
                 | Op::MemFill { .. }
+                | Op::MemFillPattern { .. }
                 | Op::SmcBarrier(_) => known.clear(),
                 _ => {}
             }
@@ -188,6 +190,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
     }
     replaced
 }
+
 /// The operation that gives a load of type `ty` the value `k` holds, of type
 /// `have`; `None` when they differ in a way not worth bridging.
 fn reuse(k: &Known, have: Ty, ty: Ty, signed: bool) -> Option<Op> {
@@ -220,6 +223,75 @@ fn reuse(k: &Known, have: Ty, ty: Ty, signed: bool) -> Option<Op> {
 #[cfg(test)]
 mod tests {
     use super::overlaps;
+    use crate::ir::*;
+
+    /// eax = [ecx]; `op`; edx = [ecx]: whether the second load is replaced.
+    fn forwards_across(op: Op) -> bool {
+        let mut f = Function::new(0x1000);
+        let load = |dst: V| Inst {
+            dst: Some(dst),
+            op: Op::Load {
+                addr: ECX,
+                mem: Mem::guest(4),
+            },
+            eip: 0x1000,
+        };
+        let between = Inst {
+            dst: None,
+            op,
+            eip: 0x1000,
+        };
+        f.new_block(0x1000);
+        f.blocks[0].insts = vec![load(EAX), between, load(EDX)];
+        f.blocks[0].term = Term::Ret(EAX);
+        crate::opt::forward_memory(&mut f) == 1
+    }
+
+    #[test]
+    fn whatever_writes_a_range_or_is_atomic_forces_the_reload() {
+        let (dst, val, len, addr) = (EDI, EBX, ESI, EDI);
+        let mem = Mem {
+            atomic: true,
+            ..Mem::guest(4)
+        };
+        for op in [
+            Op::MemCopy { dst, src: EBX, len },
+            Op::MemFill { dst, val, len },
+            Op::MemFillPattern {
+                dst,
+                val,
+                len,
+                size: 4,
+            },
+            Op::AtomicRmw {
+                op: RmwOp::Add,
+                addr,
+                val,
+                mem,
+            },
+            Op::AtomicCmpxchg {
+                addr,
+                expected: EBX,
+                new: ESI,
+                mem,
+            },
+            Op::Store { addr, val, mem },
+            Op::StoreIf {
+                cond: ESI,
+                addr,
+                val,
+                mem: Mem::guest(4),
+            },
+            Op::SmcBarrier(EBX),
+        ] {
+            assert!(!forwards_across(op.clone()), "{op:?}");
+        }
+        assert!(forwards_across(Op::Store {
+            addr: CPU,
+            val,
+            mem: Mem::native(4, 0),
+        }));
+    }
 
     #[test]
     fn ranges_overlap_modulo_the_address_space() {

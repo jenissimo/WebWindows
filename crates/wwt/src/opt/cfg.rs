@@ -30,6 +30,10 @@ pub struct Cfg {
     pub order: Vec<BlockId>,
     /// Each block's position in `order`, or `UNREACHED`.
     pub pos: Vec<u32>,
+    /// Stretches of `order` (first and last position), later ones first, that
+    /// contain every retreating edge: from a block outside them control never
+    /// comes back to it, and a block after one never leads into it.
+    pub loops: Vec<(u32, u32)>,
     /// Every retreating edge goes to a block that dominates its source.
     pub reducible: bool,
     /// Blocks whose edges may get a preemption check in code generation
@@ -64,7 +68,7 @@ impl Cfg {
     pub fn build_with_dominators(&mut self, f: &Function) {
         self.build(f);
         if self.idom.is_empty() {
-            self.find_dominators(false);
+            self.find_dominators();
         }
         let n = self.order.len();
         reset(&mut self.subtree, n, (0, 1));
@@ -85,9 +89,10 @@ impl Cfg {
     /// Computes the rest after `build_order`.
     pub fn complete(&mut self, f: &Function) {
         self.build_preds();
+        self.build_loops();
         self.idom.clear();
-        self.reducible = !self.has_retreating_edge() || {
-            self.find_dominators(true);
+        self.reducible = self.loops.is_empty() || {
+            self.find_dominators();
             self.loops_have_one_entry()
         };
         self.preempt.clear();
@@ -176,17 +181,30 @@ impl Cfg {
         }
     }
 
-    fn has_retreating_edge(&self) -> bool {
-        self.order.iter().enumerate().any(|(i, &b)| {
-            self.succs(b)
-                .iter()
-                .any(|&s| self.pos[s as usize] <= i as u32)
-        })
+    fn build_loops(&mut self) {
+        // The first position the block at `i` jumps back to.
+        let back = |cfg: &Cfg, i: u32| {
+            let to = cfg.succs(cfg.order[i as usize]).iter();
+            to.map(|&s| cfg.pos[s as usize]).min().filter(|&p| p <= i)
+        };
+        self.loops.clear();
+        let mut at = self.order.len() as u32;
+        while at > 0 {
+            at -= 1;
+            let Some(mut first) = back(self, at) else {
+                continue;
+            };
+            let last = at;
+            while at > first {
+                at -= 1;
+                first = back(self, at).map_or(first, |p| p.min(first));
+            }
+            self.loops.push((first, last));
+        }
     }
 
     /// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm".
-    /// Without `loops`, one pass has seen every predecessor.
-    fn find_dominators(&mut self, loops: bool) {
+    fn find_dominators(&mut self) {
         let mut idom = std::mem::take(&mut self.idom);
         reset(&mut idom, self.order.len(), UNREACHED);
         idom[0] = 0;
@@ -214,7 +232,8 @@ impl Cfg {
                 }
                 if new != idom[i] {
                     idom[i] = new;
-                    changed = loops;
+                    // Without loops, the pass has seen every predecessor.
+                    changed = !self.loops.is_empty();
                 }
             }
         }

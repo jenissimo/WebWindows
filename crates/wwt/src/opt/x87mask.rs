@@ -11,6 +11,7 @@ use super::operands::reads;
 use super::reset;
 use super::simplify::Values;
 use super::x87::{i32_const, TopRel, TopTable, TopTrack};
+
 /// `c` in every byte: rotating it by `p` (0..8) rotates each byte by `p`.
 fn bytes(c: u8) -> u64 {
     c as u64 * 0x0101_0101
@@ -254,6 +255,7 @@ fn coalesce_block(
     }
     done
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
