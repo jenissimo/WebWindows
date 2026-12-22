@@ -21,6 +21,7 @@ use crate::ir::{
 };
 use crate::lift::{lift_function, LiftConfig};
 use crate::opt;
+use crate::parallel::{self, OneThread, Threads};
 use crate::pe::{ExportTarget, PeFile};
 
 #[derive(Debug, Clone)]
@@ -349,12 +350,16 @@ fn discover_pe_reporting(
     d
 }
 
+/// The host knows the phases by these numbers, which are not in the order
+/// they run in: `Inline` comes before `Emit`.
 #[repr(u32)]
 pub enum PePhase {
-    Discover,
-    Lift,
-    Optimize,
-    Emit,
+    Discover = 0,
+    Lift = 1,
+    Optimize = 2,
+    Emit = 3,
+    /// Copying callees into their callers, which are then optimized again.
+    Inline = 4,
 }
 
 /// Reports phase, completed work and total work (zero when still unknown).
@@ -371,13 +376,25 @@ pub fn translate_pe_with_progress(
     pe: &PeFile,
     cfg: &Config,
     profile: &[u64],
+    progress: Option<&mut PeProgress<'_>>,
+) -> Result<Translation> {
+    translate_pe_on(&OneThread, pe, cfg, profile, progress)
+}
+
+/// `translate_pe_with_progress` on several threads. The module is the same
+/// for any number of them.
+pub fn translate_pe_on(
+    threads: &dyn Threads,
+    pe: &PeFile,
+    cfg: &Config,
+    profile: &[u64],
     mut progress: Option<&mut PeProgress<'_>>,
 ) -> Result<Translation> {
     let mut cfg = cfg.clone().with_mode(pe.mode);
     if !cfg.codegen.mem64 && pe.image_base >> 32 != 0 {
         let mut low = pe.clone();
         low.fold_below_4gb()?;
-        return translate_pe_with_progress(&low, &cfg, profile, progress);
+        return translate_pe_on(threads, &low, &cfg, profile, progress);
     }
     match cfg.c_abi {
         Some(true) => cfg.lift.abi = CallAbi::c(),
@@ -419,7 +436,16 @@ pub fn translate_pe_with_progress(
     } else {
         HashMap::new()
     };
-    translate_discovered_reporting(&img, &mut d, cfg, Some(&meta), &names, &tried, progress)
+    translate_discovered_on(
+        threads,
+        &img,
+        &mut d,
+        cfg,
+        Some(&meta),
+        &names,
+        &tried,
+        progress,
+    )
 }
 
 /// Native implementations to try first, by function entry: those
@@ -505,10 +531,12 @@ pub fn translate_discovered(
     names: &HashMap<u64, String>,
     tried: &HashMap<u64, (&'static str, Vec<u32>)>,
 ) -> Result<Translation> {
-    translate_discovered_reporting(src, d, cfg, meta, names, tried, None)
+    translate_discovered_on(&OneThread, src, d, cfg, meta, names, tried, None)
 }
 
-fn translate_discovered_reporting(
+#[allow(clippy::too_many_arguments)]
+fn translate_discovered_on(
+    threads: &dyn Threads,
     src: &dyn CodeSource,
     d: &mut Discovery,
     cfg: &Config,
@@ -518,9 +546,12 @@ fn translate_discovered_reporting(
     mut progress: Option<&mut PeProgress<'_>>,
 ) -> Result<Translation> {
     let mut report = Report::default();
-    if let Some(progress) = &mut progress {
-        progress(PePhase::Lift, 0, 0);
-    }
+    let mut progress = |phase, completed, total| {
+        if let Some(report) = &mut progress {
+            report(phase, completed, total);
+        }
+    };
+    progress(PePhase::Lift, 0, 0);
     for k in d.seed_kinds.values() {
         *report.seeds.entry(format!("{k:?}")).or_default() += 1;
     }
@@ -577,9 +608,7 @@ fn translate_discovered_reporting(
             f.trapping_mem = cfg.trapping_mem();
             funcs.push(f);
             if funcs.len() % 64 == 0 {
-                if let Some(progress) = &mut progress {
-                    progress(PePhase::Lift, funcs.len(), 0);
-                }
+                progress(PePhase::Lift, funcs.len(), 0);
             }
         }
     }
@@ -592,10 +621,8 @@ fn translate_discovered_reporting(
         d.forget_code();
     }
     let total = funcs.len();
-    if let Some(progress) = &mut progress {
-        progress(PePhase::Lift, total, 0);
-        progress(PePhase::Optimize, 0, total);
-    }
+    progress(PePhase::Lift, total, 0);
+    progress(PePhase::Optimize, 0, total);
     call_through_import_stubs(&mut funcs);
     if cfg.prove_flags_abi {
         // Imports: Wine's exports never read the flags on entry, except
@@ -611,9 +638,7 @@ fn translate_discovered_reporting(
             .unwrap_or_default();
         // Condition reads name the flag operands they use once lowered
         // (`jp` after `sahf` reads only the flags `sahf` set).
-        for f in &mut funcs {
-            opt::lower_flags(f);
-        }
+        parallel::for_each(threads, &mut funcs, |_, f| opt::lower_flags(f), |_| {});
         // A DLL's functions are also called by other modules, which may read
         // the flags they return with: those whose address leaves the module
         // (exports, pointers in data, entries found at run time). Without
@@ -635,26 +660,34 @@ fn translate_discovered_reporting(
             );
             out
         });
-        report.flag_free_returns = prove_flags_abi(&mut funcs, reading, outside.as_ref());
+        report.flag_free_returns =
+            prove_flags_abi_on(threads, &mut funcs, reading, outside.as_ref());
     }
-    for (index, f) in funcs.iter_mut().enumerate() {
-        opt::optimize(f, cfg.opt_level);
-        report.blocks += f.blocks.len();
-        if (index + 1) % 64 == 0 || index + 1 == total {
-            if let Some(progress) = &mut progress {
-                progress(PePhase::Optimize, index + 1, total);
-            }
-        }
-    }
+    parallel::for_each(
+        threads,
+        &mut funcs,
+        |_, f| opt::optimize(f, cfg.opt_level),
+        |n| progress(PePhase::Optimize, n, total),
+    );
+    report.blocks = funcs.iter().map(|f| f.blocks.len()).sum();
     if cfg.opt_level > 0 && cfg.inline {
-        for (i, f) in inlined(Plan::new(&mut funcs), cfg.opt_level) {
-            funcs[i] = f;
-        }
+        progress(PePhase::Inline, 0, total);
+        inline_on(
+            threads,
+            &mut funcs,
+            |f| Plan::new(f),
+            cfg.opt_level,
+            |n, of| progress(PePhase::Inline, n, of),
+        );
         if !cfg.inline_profile.is_empty() && cfg.mode() == Mode::X86 && !cfg.codegen.mem64 {
-            let plan = Plan::profiled(&mut funcs, &cfg.inline_profile);
-            for (i, f) in inlined(plan, cfg.opt_level) {
-                funcs[i] = f;
-            }
+            let edges = &cfg.inline_profile;
+            inline_on(
+                threads,
+                &mut funcs,
+                |f| Plan::profiled(f, edges),
+                cfg.opt_level,
+                |_, _| {},
+            );
         }
     }
     funcs.sort_by_key(|f| f.entry);
@@ -675,47 +708,65 @@ fn translate_discovered_reporting(
         .with_names(names)
         .with_code(src)
         .with_smc_ranges(sources);
-    let mut scratch = Scratch::default();
-    let mut bodies = Vec::with_capacity(total);
-    let mut ir = vec![];
-    if let Some(progress) = &mut progress {
-        progress(PePhase::Emit, 0, total);
-    }
-    for f in funcs {
-        let f = if cfg.keep_ir {
-            ir.push(f);
-            Cow::Borrowed(&ir[ir.len() - 1])
-        } else {
-            Cow::Owned(f)
-        };
-        bodies.push(gen.function_code(f, &mut scratch));
-        if bodies.len() % 64 == 0 || bodies.len() == total {
-            if let Some(progress) = &mut progress {
-                progress(PePhase::Emit, bodies.len(), total);
-            }
-        }
-    }
+    progress(PePhase::Emit, 0, total);
+    let mut code: Vec<_> = funcs.into_iter().map(|f| (Some(f), None)).collect();
+    parallel::for_each_with(
+        threads,
+        &mut code,
+        Scratch::default,
+        |scratch, _, (f, code)| {
+            let f = if cfg.keep_ir {
+                f.as_ref().map(Cow::Borrowed)
+            } else {
+                f.take().map(Cow::Owned)
+            };
+            *code = f.map(|f| gen.function_code(f, scratch));
+        },
+        |n| progress(PePhase::Emit, n, total),
+    );
+    let (ir, bodies): (Vec<_>, Vec<_>) = code.into_iter().unzip();
+    let bodies = bodies.into_iter().flatten().collect();
     let wasm = gen.assemble(&entries, bodies, &meta_json);
     report.wasm_bytes = wasm.len();
     Ok(Translation {
         wasm,
         entries,
         report,
-        ir,
+        ir: ir.into_iter().flatten().collect(),
     })
 }
 
-/// The functions `plan` makes, with the indexes of those they replace. Each
-/// is optimized before the next is made: until then it takes much more
-/// memory.
-fn inlined(plan: Plan, opt_level: u32) -> Vec<(usize, Function)> {
-    let make = |caller: Caller| {
-        let index = caller.index;
-        let mut f = caller.inline(&plan.bodies);
-        opt::optimize(&mut f, opt_level);
-        (index, f)
-    };
-    plan.callers.into_iter().map(make).collect()
+/// Inlines what `plan` decides. Each function made is optimized before its
+/// thread makes the next: until then it takes much more memory.
+fn inline_on(
+    threads: &dyn Threads,
+    funcs: &mut [Function],
+    plan: impl for<'a> FnOnce(&'a mut [Function]) -> Plan<'a>,
+    opt_level: u32,
+    mut progress: impl FnMut(usize, usize),
+) {
+    let Plan { callers, bodies } = plan(funcs);
+    let total = callers.len();
+    let mut work: Vec<(usize, Option<Caller>, Option<Function>)> = callers
+        .into_iter()
+        .map(|c| (c.index, Some(c), None))
+        .collect();
+    parallel::for_each(
+        threads,
+        &mut work,
+        |_, (_, caller, new)| {
+            *new = caller.take().map(|c| {
+                let mut f = c.inline(&bodies);
+                opt::optimize(&mut f, opt_level);
+                f
+            });
+        },
+        |n| progress(n, total),
+    );
+    let new: Vec<(usize, Option<Function>)> = work.into_iter().map(|(i, _, f)| (i, f)).collect();
+    for (i, f) in new {
+        funcs[i] = f.unwrap();
+    }
 }
 
 /// The address ranges the module was made from, for the runtime to watch:
@@ -858,6 +909,15 @@ pub fn prove_flags_abi(
     reading_slots: HashSet<u64>,
     outside: Option<&HashSet<u64>>,
 ) -> usize {
+    prove_flags_abi_on(&OneThread, funcs, reading_slots, outside)
+}
+
+fn prove_flags_abi_on(
+    threads: &dyn Threads,
+    funcs: &mut [Function],
+    reading_slots: HashSet<u64>,
+    outside: Option<&HashSet<u64>>,
+) -> usize {
     let n = funcs.len();
     let index: HashMap<u64, usize> = funcs
         .iter()
@@ -904,18 +964,27 @@ pub fn prove_flags_abi(
     let mut queued = vec![true; n];
     let mut work: Vec<usize> = (0..n).collect();
     loop {
-        // Callees that need the flags on entry, until none is added.
-        while let Some(i) = work.pop() {
-            queued[i] = false;
-            need[i] = flags_needed(&funcs[i]);
-            if need[i][0] != 0 && shared.needing.write().unwrap().insert(funcs[i].entry) {
-                for &c in &callers[i] {
-                    if !queued[c] {
-                        queued[c] = true;
-                        work.push(c);
+        // Callees that need the flags on entry, until none is added. Each
+        // round looks at its functions with the callees found so far.
+        while !work.is_empty() {
+            let found = parallel::map(threads, &work, |&i| flags_needed(&funcs[i]));
+            for (&i, n) in work.iter().zip(found) {
+                queued[i] = false;
+                need[i] = n;
+            }
+            let mut needing = shared.needing.write().unwrap();
+            let mut next = vec![];
+            for &i in &work {
+                if need[i][0] != 0 && needing.insert(funcs[i].entry) {
+                    for &c in &callers[i] {
+                        if !queued[c] {
+                            queued[c] = true;
+                            next.push(c);
+                        }
                     }
                 }
             }
+            work = next;
         }
         // Whose returns are observed: callees of calls whose continuation
         // needs the flags, and, through tail jumps, the functions those

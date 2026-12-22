@@ -1,10 +1,12 @@
 //! Translates every captured PE and compares the output with a golden list:
-//! `pe_check <fixture dir> <golden file> [--write] [--only prefix]`.
+//! `pe_check <fixture dir> <golden file> [--write] [--only prefix] [--threads n]`.
 //! Each fixture runs twice: as captured, and with synthetic inlining hints.
+//! `--threads` is how many threads work on one PE (1 when not given).
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::{atomic::AtomicUsize, atomic::Ordering, Mutex};
 use wwt::ir::{CallTarget, Function, Term};
+use wwt::parallel::NativeThreads;
 use wwt::{pe::PeFile, translate, Config};
 
 fn size(f: &Function) -> usize {
@@ -58,10 +60,13 @@ fn hash(bytes: &[u8]) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let only = args
-        .iter()
-        .position(|a| a == "--only")
-        .map(|i| args[i + 1].clone());
+    let option = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .map(|i| args[i + 1].clone())
+    };
+    let only = option("--only");
+    let threads: usize = option("--threads").map_or(1, |n| n.parse().unwrap());
     let mut names: Vec<String> = std::fs::read_dir(&args[1])
         .unwrap()
         .filter_map(|e| {
@@ -85,7 +90,7 @@ fn main() {
     let got = Mutex::new(BTreeMap::new());
     let dir = &args[1];
     std::thread::scope(|s| {
-        for _ in 0..6 {
+        for _ in 0..(12 / threads).clamp(1, 6) {
             std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn_scoped(s, || loop {
@@ -97,12 +102,13 @@ fn main() {
                     let mut cfg =
                         config(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap());
                     cfg.keep_ir = true;
-                    let t = translate::translate_pe(&pe, &cfg, &[]).unwrap();
+                    let threads = NativeThreads(threads);
+                    let t = translate::translate_pe_on(&threads, &pe, &cfg, &[], None).unwrap();
                     got.lock().unwrap().insert(name.clone(), hash(&t.wasm));
                     cfg.inline_profile = edges(&t.ir);
                     drop(t);
                     cfg.keep_ir = false;
-                    let t = translate::translate_pe(&pe, &cfg, &[]).unwrap();
+                    let t = translate::translate_pe_on(&threads, &pe, &cfg, &[], None).unwrap();
                     got.lock()
                         .unwrap()
                         .insert(format!("{name}+edges"), hash(&t.wasm));

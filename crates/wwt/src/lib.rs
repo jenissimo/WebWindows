@@ -26,6 +26,7 @@ pub mod kernel;
 pub mod lift;
 pub mod opt;
 pub mod osr;
+pub mod parallel;
 pub mod pe;
 pub mod reducible;
 pub mod translate;

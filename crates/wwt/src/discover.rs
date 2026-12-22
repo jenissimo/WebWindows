@@ -20,7 +20,7 @@ use crate::pe::Image;
 
 /// Where code bytes come from: a PE image on disk or a snapshot of guest
 /// memory at run time.
-pub trait CodeSource {
+pub trait CodeSource: Sync {
     /// Bytes starting at `va`, as many as are available.
     fn bytes(&self, va: u64) -> &[u8];
     /// Whether `va` is plausibly executable code.
