@@ -21,13 +21,37 @@ use crate::flags::{self, E};
 use crate::ir::*;
 
 mod bits;
+mod cfg;
 mod fcmp;
+mod live;
 mod memfwd;
+mod operands;
 mod x87mask;
 pub use bits::demanded_bits;
 pub use fcmp::fuse_fcmp;
 pub use memfwd::forward_memory;
 pub use x87mask::coalesce_x87_masks;
+
+/// Tables the passes fill per function, kept for the next function on the
+/// same thread.
+#[derive(Default)]
+struct Scratch {
+    cfg: cfg::Cfg,
+    live: live::Liveness,
+}
+
+fn with_scratch<R>(run: impl FnOnce(&mut Scratch) -> R) -> R {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = Default::default();
+    }
+    SCRATCH.with(|s| run(&mut s.borrow_mut()))
+}
+
+/// Makes `v` hold `n` times `x`.
+fn reset<T: Clone>(v: &mut Vec<T>, n: usize, x: T) {
+    v.clear();
+    v.resize(n, x);
+}
 
 // ---- Flag lowering ---------------------------------------------------------
 
@@ -498,6 +522,8 @@ pub fn state_bit(v: V) -> StateMask {
 pub const FAULT_SYNC: StateMask =
     !(1u64 << FK | 1u64 << FR | 1u64 << FA | 1u64 << FB | 1u64 << FC | 1u64 << CPU);
 pub const ALL_STATE: StateMask = !(1u64 << CPU);
+/// The bits a state vreg can have.
+const STATE_BITS: StateMask = (1u64 << NUM_STATE) - 1;
 
 /// The import slot `v` was loaded from, when block `b` loads it from a
 /// constant address (`call [slot]`, `jmp [slot]`).
@@ -562,32 +588,32 @@ pub fn call_preserved(f: &Function) -> StateMask {
 
 /// A dense bit set.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BitSet(Vec<u64>);
+pub struct BitSet(Words);
 
-impl BitSet {
-    pub fn new(n: usize) -> BitSet {
-        BitSet(vec![0; n.div_ceil(64)])
-    }
-    pub fn insert(&mut self, i: usize) {
-        self.0[i / 64] |= 1 << (i % 64);
-    }
-    pub fn remove(&mut self, i: usize) {
-        self.0[i / 64] &= !(1 << (i % 64));
-    }
-    pub fn contains(&self, i: usize) -> bool {
-        self.0[i / 64] >> (i % 64) & 1 != 0
-    }
-    pub fn union(&mut self, o: &BitSet) -> bool {
-        let mut changed = false;
-        for (a, b) in self.0.iter_mut().zip(&o.0) {
-            let n = *a | *b;
-            changed |= n != *a;
-            *a = n;
-        }
-        changed
-    }
+/// Sets of most functions fit in place.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Words {
+    Few([u64; 2]),
+    Many(Box<[u64]>),
 }
 
+impl BitSet {
+    fn of(words: &[u64]) -> BitSet {
+        BitSet(match *words {
+            [] => Words::Few([0, 0]),
+            [a] => Words::Few([a, 0]),
+            [a, b] => Words::Few([a, b]),
+            _ => Words::Many(words.into()),
+        })
+    }
+    pub fn contains(&self, i: usize) -> bool {
+        let words: &[u64] = match &self.0 {
+            Words::Few(w) => w,
+            Words::Many(w) => w,
+        };
+        words[i / 64] >> (i % 64) & 1 != 0
+    }
+}
 /// Facts for code generation.
 pub struct Analysis {
     /// Dirty state vregs on entry to each block.
@@ -642,326 +668,26 @@ pub fn dirty_trace(b: &Block, dirty_in: StateMask) -> Vec<StateMask> {
 /// with several predecessors, since making it reducible turns edges into
 /// loop entries into back edges.
 pub fn preempt_points(f: &Function) -> Vec<bool> {
-    let order = f.rpo();
-    let mut rpo = vec![usize::MAX; f.blocks.len()];
-    for (i, &b) in order.iter().enumerate() {
-        rpo[b as usize] = i;
-    }
-    let irreducible = !crate::reducible::is_reducible(f);
-    let preds = f.predecessors();
-    (0..f.blocks.len())
-        .map(|b| {
-            f.blocks[b]
-                .term
-                .successors()
-                .iter()
-                .any(|&s| rpo[s as usize] <= rpo[b] || irreducible && preds[s as usize].len() > 1)
-        })
-        .collect()
+    with_scratch(|s| {
+        s.cfg.build(f);
+        s.cfg.preempt.clone()
+    })
 }
 
 pub fn analyze(f: &Function) -> Analysis {
-    analyze_cfg(f, &f.rpo(), preempt_points(f))
-}
-
-/// `analyze` with the control-flow facts precomputed (DCE keeps the CFG).
-fn analyze_cfg(f: &Function, order: &[BlockId], preempt: Vec<bool>) -> Analysis {
-    let n = f.blocks.len();
-    // Forward: dirty state.
-    let mut dirty_in = vec![0 as StateMask; n];
-    let mut dirty_end = vec![0 as StateMask; n];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in order {
-            let blk = &f.blocks[b as usize];
-            let end = *dirty_trace(blk, dirty_in[b as usize]).last().unwrap();
-            dirty_end[b as usize] = end;
-            let out = if blk.term.clobbers_state() { 0 } else { end };
-            for s in blk.term.successors() {
-                let m = dirty_in[s as usize] | out;
-                if m != dirty_in[s as usize] {
-                    dirty_in[s as usize] = m;
-                    changed = true;
-                }
-            }
-        }
-    }
-    // Global vregs: state vregs plus anything upward-exposed in some block.
-    let mut dense = vec![u32::MAX; f.vtypes.len()];
-    let mut global: Vec<V> = (0..NUM_STATE).collect();
-    for v in 0..NUM_STATE {
-        dense[v as usize] = v;
-    }
-    // A block stamp avoids clearing the entire definition set per block.
-    let mut defined = vec![usize::MAX; dense.len()];
-    for (b, blk) in f.blocks.iter().enumerate() {
-        let mut expose = |u: V, defined: &[usize]| {
-            if dense[u as usize] == u32::MAX && defined[u as usize] != b {
-                dense[u as usize] = global.len() as u32;
-                global.push(u);
-            }
-        };
-        for inst in &blk.insts {
-            for u in inst.op.uses() {
-                expose(u, &defined);
-            }
-            if let Some(d) = inst.dst {
-                defined[d as usize] = b;
-            }
-        }
-        for u in blk.term.uses() {
-            expose(u, &defined);
-        }
-    }
-    drop(defined);
-    let ng = global.len();
-    let mut live_in = vec![BitSet::new(ng); n];
-    // The same least fixpoint as sweeping all blocks until nothing changes:
-    // a block is recomputed only after a successor's live-in set grew.
-    let traces: Vec<Vec<StateMask>> = (0..n)
-        .map(|b| dirty_trace(&f.blocks[b], dirty_in[b]))
-        .collect();
-    let mut reachable = vec![false; n];
-    for &b in order {
-        reachable[b as usize] = true;
-    }
-    let preds = f.predecessors();
-    let mut queued = vec![false; n];
-    let mut work: std::collections::VecDeque<BlockId> = order.iter().rev().copied().collect();
-    for &b in &work {
-        queued[b as usize] = true;
-    }
-    while let Some(b) = work.pop_front() {
-        queued[b as usize] = false;
-        let live = block_live_in(
-            f,
-            b,
-            &traces[b as usize],
-            &dirty_end,
-            &dense,
-            &live_in,
-            ng,
-            &preempt,
-        );
-        if live != live_in[b as usize] {
-            live_in[b as usize] = live;
-            for &p in &preds[b as usize] {
-                if reachable[p as usize] && !queued[p as usize] {
-                    queued[p as usize] = true;
-                    work.push_back(p);
-                }
-            }
-        }
-    }
-    Analysis {
-        dirty_in,
-        dirty_end,
-        dense,
-        global,
-        live_in,
-        preempt,
-    }
-}
-
-fn add_mask(set: &mut BitSet, mask: StateMask) {
-    for v in 0..NUM_STATE {
-        if mask >> v & 1 != 0 {
-            set.insert(v as usize);
-        }
-    }
-}
-
-/// Live set at the end of a block's instructions (after the terminator's
-/// effects are accounted for).
-fn term_live(
-    f: &Function,
-    b: BlockId,
-    dirty_end: StateMask,
-    dense: &[u32],
-    live_in: &[BitSet],
-    ng: usize,
-    preempt: &[bool],
-) -> BitSet {
-    let blk = &f.blocks[b as usize];
-    let mut live = BitSet::new(ng);
-    match &blk.term {
-        Term::Call { cont, .. } => {
-            // State live after the call is reloaded (except what the call
-            // preserves); temporaries survive.
-            let mut l = live_in[*cont as usize].clone();
-            let keep = call_preserved(f);
-            for v in 0..NUM_STATE {
-                if keep >> v & 1 == 0 {
-                    l.remove(v as usize);
-                }
-            }
-            live.union(&l);
-            add_mask(&mut live, dirty_end & term_sync(f, b));
-        }
-        t => {
-            for s in t.successors() {
-                live.union(&live_in[s as usize]);
-            }
-            if t.syncs() {
-                add_mask(&mut live, dirty_end & term_sync(f, b));
-            } else if preempt[b as usize] {
-                add_mask(&mut live, dirty_end);
-            }
-        }
-    }
-    for u in blk.term.uses() {
-        let d = dense[u as usize];
-        if d != u32::MAX {
-            live.insert(d as usize);
-        }
-    }
-    live.insert(CPU as usize);
-    live
-}
-
-#[allow(clippy::too_many_arguments)]
-fn block_live_in(
-    f: &Function,
-    b: BlockId,
-    trace: &[StateMask],
-    dirty_end: &[StateMask],
-    dense: &[u32],
-    live_in: &[BitSet],
-    ng: usize,
-    preempt: &[bool],
-) -> BitSet {
-    let blk = &f.blocks[b as usize];
-    let mut live = term_live(f, b, dirty_end[b as usize], dense, live_in, ng, preempt);
-    for (k, inst) in blk.insts.iter().enumerate().rev() {
-        // Strong liveness: a pure instruction whose result is dead does not
-        // make its operands live (a shift by a variable count reads the old
-        // flags, which matters only when its own flags are read).
-        let mut dead = false;
-        if let Some(d) = inst.dst {
-            let dd = dense[d as usize];
-            if dd != u32::MAX {
-                dead = !live.contains(dd as usize)
-                    && !inst.op.has_side_effects()
-                    && !inst.op.may_fault();
-                live.remove(dd as usize);
-            }
-        }
-        if dead {
-            continue;
-        }
-        for u in inst.op.uses() {
-            let du = dense[u as usize];
-            if du != u32::MAX {
-                live.insert(du as usize);
-            }
-        }
-        if f.faults_precisely(&inst.op) {
-            add_mask(
-                &mut live,
-                trace[k]
-                    & if matches!(inst.op, Op::SmcBarrier(_)) {
-                        ALL_STATE
-                    } else {
-                        FAULT_SYNC
-                    },
-            );
-        }
-    }
-    live
+    with_scratch(|s| {
+        s.cfg.build(f);
+        live::analyze(f, &s.cfg, &mut s.live)
+    })
 }
 
 /// Removes instructions whose results are never used. Repeats until stable.
 pub fn dce(f: &mut Function) -> usize {
-    let mut removed = 0;
-    let order = f.rpo();
-    let preempt = preempt_points(f);
-    loop {
-        let a = analyze_cfg(f, &order, preempt.clone());
-        let ng = a.global.len();
-        let mut live_local = vec![usize::MAX; f.vtypes.len()];
-        let mut round = 0;
-        for b in 0..f.blocks.len() {
-            let blk = &f.blocks[b];
-            let mut live_g = term_live(
-                f,
-                b as BlockId,
-                a.dirty_end[b],
-                &a.dense,
-                &a.live_in,
-                ng,
-                &a.preempt,
-            );
-            // Local liveness for temporaries that never leave the block.
-            for u in blk.term.uses() {
-                if a.dense[u as usize] == u32::MAX {
-                    live_local[u as usize] = b;
-                }
-            }
-            let trace = dirty_trace(blk, a.dirty_in[b]);
-            let mut keep = vec![true; blk.insts.len()];
-            for (k, inst) in blk.insts.iter().enumerate().rev() {
-                let is_live = |v: V, lg: &BitSet, ll: &[usize]| {
-                    let d = a.dense[v as usize];
-                    if d != u32::MAX {
-                        lg.contains(d as usize)
-                    } else {
-                        ll[v as usize] == b
-                    }
-                };
-                let needed = inst.op.has_side_effects()
-                    || inst.dst.is_none()
-                    || is_live(inst.dst.unwrap(), &live_g, &live_local);
-                if !needed {
-                    keep[k] = false;
-                    round += 1;
-                    continue;
-                }
-                if let Some(d) = inst.dst {
-                    let dd = a.dense[d as usize];
-                    if dd != u32::MAX {
-                        live_g.remove(dd as usize);
-                    } else {
-                        live_local[d as usize] = usize::MAX;
-                    }
-                }
-                for u in inst.op.uses() {
-                    let du = a.dense[u as usize];
-                    if du != u32::MAX {
-                        live_g.insert(du as usize);
-                    } else {
-                        live_local[u as usize] = b;
-                    }
-                }
-                if f.faults_precisely(&inst.op) {
-                    add_mask(
-                        &mut live_g,
-                        trace[k]
-                            & if matches!(inst.op, Op::SmcBarrier(_)) {
-                                ALL_STATE
-                            } else {
-                                FAULT_SYNC
-                            },
-                    );
-                }
-            }
-            if round > 0 {
-                let mut k = 0;
-                f.blocks[b].insts.retain(|_| {
-                    let r = keep[k];
-                    k += 1;
-                    r
-                });
-            }
-        }
-        removed += round;
-        if round == 0 {
-            break;
-        }
-    }
-    removed
+    with_scratch(|s| {
+        s.cfg.build(f);
+        live::dce(f, &s.cfg, &mut s.live)
+    })
 }
-
 /// Folds `addr + const` into the memory operand's offset when the constant
 /// is small, saving an add per access.
 pub fn fold_address_offsets(f: &mut Function) {
