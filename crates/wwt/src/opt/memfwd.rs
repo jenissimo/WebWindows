@@ -16,16 +16,24 @@
 //! code-write barriers forget everything. The CPU struct (`Space::Native`)
 //! is separate from guest memory and does not take part.
 
-use std::collections::HashMap;
-
+use super::simplify::Values;
+use super::{reset, state_bit, StateMask};
 use crate::ir::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Root {
-    /// A temporary not computed from a constant offset of another address.
-    Temp(V),
-    /// A state register's value between two definitions in a block.
-    State { v: V, block: BlockId, version: u32 },
+const NONE: u32 = u32::MAX;
+
+/// Numbers a value addresses are computed from: a temporary not computed
+/// from a constant offset of another address (its own number), or a state
+/// register's value between two definitions in a block (numbers from the
+/// function's vreg count on).
+type Root = u32;
+
+#[derive(Default)]
+pub(super) struct Addresses {
+    /// Temporaries as root + offset, filled in block order; `NONE` for a
+    /// temporary that is its own root.
+    of: Vec<(Root, u32)>,
+    known: Vec<Known>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,78 +65,70 @@ fn fits(size: u8, ty: Ty) -> bool {
 
 /// Reuses guest loads and stores within each block (see the module docs).
 /// Returns how many loads were replaced.
-pub fn forward_memory(f: &mut Function) -> usize {
+pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresses) -> usize {
     if f.mode != Mode::X86 {
         return 0;
     }
-    let mut consts: HashMap<V, u32> = HashMap::new();
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if let (Some(d), Op::Const(c)) = (inst.dst, &inst.op) {
-                if d >= NUM_STATE && f.ty(d) == Ty::I32 {
-                    consts.insert(d, *c as u32);
-                }
-            }
-        }
-    }
-    // Temporaries as root + offset, filled in block order.
-    let mut addr_of: HashMap<V, (Root, u32)> = HashMap::new();
+    let Function { blocks, vtypes, .. } = f;
+    let ty = |v: V| vtypes[v as usize];
+    let Addresses { of, known } = a;
+    reset(of, vtypes.len(), (NONE, 0));
+    let mut roots = vtypes.len() as Root;
     let mut replaced = 0;
-    for bi in 0..f.blocks.len() {
-        let mut version = [0u32; NUM_STATE as usize];
-        let mut known: Vec<Known> = vec![];
-        let insts = std::mem::take(&mut f.blocks[bi].insts);
-        let mut out = Vec::with_capacity(insts.len());
-        let resolve = |v: V, addr_of: &HashMap<V, (Root, u32)>, version: &[u32]| -> (Root, u32) {
-            if v < NUM_STATE {
-                (
-                    Root::State {
-                        v,
-                        block: bi as BlockId,
-                        version: version[v as usize],
-                    },
-                    0,
-                )
-            } else {
-                addr_of.get(&v).copied().unwrap_or((Root::Temp(v), 0))
+    for blk in blocks {
+        // The number of each state register's current value, once used.
+        let mut current = [NONE; NUM_STATE as usize];
+        let mut resolve = |v: V, of: &[(Root, u32)], current: &mut [Root]| -> (Root, u32) {
+            if v >= NUM_STATE {
+                return match of[v as usize] {
+                    (NONE, _) => (v, 0),
+                    at => at,
+                };
             }
+            let root = &mut current[v as usize];
+            if *root == NONE {
+                *root = roots;
+                roots += 1;
+            }
+            (*root, 0)
         };
-        for mut inst in insts {
+        known.clear();
+        // State registers that hold a known value.
+        let mut holding: StateMask = 0;
+        for inst in &mut blk.insts {
             let mut learned: Option<Known> = None;
             match &inst.op {
                 Op::Bin(op @ (BinOp::I32Add | BinOp::I32Sub), x, y) => {
-                    if let (Some(d), Some(&c)) = (inst.dst, consts.get(y)) {
-                        if d >= NUM_STATE {
-                            let (r, o) = resolve(*x, &addr_of, &version);
-                            let o = if *op == BinOp::I32Add {
-                                o.wrapping_add(c)
-                            } else {
-                                o.wrapping_sub(c)
-                            };
-                            addr_of.insert(d, (r, o));
-                        }
+                    let d = inst.dst.filter(|&d| d >= NUM_STATE);
+                    if let (Some(d), Some(c)) = (d, values.constant(*y)) {
+                        let (r, o) = resolve(*x, of, &mut current);
+                        let o = if *op == BinOp::I32Add {
+                            o.wrapping_add(c as u32)
+                        } else {
+                            o.wrapping_sub(c as u32)
+                        };
+                        of[d as usize] = (r, o);
                     }
                 }
-                Op::Load { addr, mem } if mem.space != Space::Native && f.ty(*addr) == Ty::I32 => {
+                Op::Load { addr, mem } if mem.space != Space::Native && ty(*addr) == Ty::I32 => {
                     let (addr, mem) = (*addr, *mem);
                     if mem.atomic {
                         known.clear();
                     } else if let Some(d) = inst.dst {
-                        let (r, o) = resolve(addr, &addr_of, &version);
+                        let (r, o) = resolve(addr, of, &mut current);
                         let off = o.wrapping_add(mem.offset);
                         let (size, signed) = (mem.size, mem.signed && mem.size < 4);
-                        let ty = f.ty(d);
                         let hit = known
                             .iter()
                             .rev()
-                            .find(|k| k.root == r && k.off == off && k.size == size)
-                            .copied();
-                        match hit.and_then(|k| reuse(f, k, ty, signed)) {
-                            Some(op) => {
+                            .find(|k| k.root == r && k.off == off && k.size == size);
+                        match hit.map(|k| reuse(k, ty(k.val), ty(d), signed)) {
+                            Some(Some(op)) => {
                                 inst.op = op;
                                 replaced += 1;
                             }
-                            None if fits(size, ty) && hit.is_none() => {
+                            Some(None) => {}
+                            None if fits(size, ty(d)) => {
                                 learned = Some(Known {
                                     root: r,
                                     off,
@@ -146,14 +146,14 @@ pub fn forward_memory(f: &mut Function) -> usize {
                     if mem.space != Space::Native =>
                 {
                     let plain = matches!(inst.op, Op::Store { .. });
-                    if mem.atomic || f.ty(*addr) != Ty::I32 {
+                    if mem.atomic || ty(*addr) != Ty::I32 {
                         known.clear();
                     } else {
-                        let (r, o) = resolve(*addr, &addr_of, &version);
+                        let (r, o) = resolve(*addr, of, &mut current);
                         let off = o.wrapping_add(mem.offset);
                         let size = mem.size;
                         known.retain(|k| k.root == r && !overlaps(k.off, k.size, off, size));
-                        if plain && fits(size, f.ty(*val)) {
+                        if plain && fits(size, ty(*val)) {
                             learned = Some(Known {
                                 root: r,
                                 off,
@@ -169,29 +169,31 @@ pub fn forward_memory(f: &mut Function) -> usize {
                 | Op::AtomicCmpxchg { .. }
                 | Op::MemCopy { .. }
                 | Op::MemFill { .. }
+                | Op::MemFillPattern { .. }
                 | Op::SmcBarrier(_) => known.clear(),
                 _ => {}
             }
-            if let Some(d) = inst.dst {
-                if d < NUM_STATE {
-                    // Values held in the register are gone; addresses
-                    // computed from it keep their old version.
-                    version[d as usize] += 1;
+            if let Some(d) = inst.dst.filter(|&d| d < NUM_STATE) {
+                // Values held in the register are gone; addresses computed
+                // from it keep the number of its old value.
+                current[d as usize] = NONE;
+                if holding & state_bit(d) != 0 {
+                    holding &= !state_bit(d);
                     known.retain(|k| k.val != d);
                 }
             }
-            known.extend(learned);
-            out.push(inst);
+            if let Some(k) = learned {
+                holding |= state_bit(k.val);
+                known.push(k);
+            }
         }
-        f.blocks[bi].insts = out;
     }
     replaced
 }
 
-/// The operation that gives a load of type `ty` the value `k` holds; `None`
-/// when they differ in a way not worth bridging.
-fn reuse(f: &Function, k: Known, ty: Ty, signed: bool) -> Option<Op> {
-    let have = f.ty(k.val);
+/// The operation that gives a load of type `ty` the value `k` holds, of type
+/// `have`; `None` when they differ in a way not worth bridging.
+fn reuse(k: &Known, have: Ty, ty: Ty, signed: bool) -> Option<Op> {
     if k.size < 4 {
         if ty != Ty::I32 || have != Ty::I32 {
             return None;
@@ -221,6 +223,75 @@ fn reuse(f: &Function, k: Known, ty: Ty, signed: bool) -> Option<Op> {
 #[cfg(test)]
 mod tests {
     use super::overlaps;
+    use crate::ir::*;
+
+    /// eax = [ecx]; `op`; edx = [ecx]: whether the second load is replaced.
+    fn forwards_across(op: Op) -> bool {
+        let mut f = Function::new(0x1000);
+        let load = |dst: V| Inst {
+            dst: Some(dst),
+            op: Op::Load {
+                addr: ECX,
+                mem: Mem::guest(4),
+            },
+            eip: 0x1000,
+        };
+        let between = Inst {
+            dst: None,
+            op,
+            eip: 0x1000,
+        };
+        f.new_block(0x1000);
+        f.blocks[0].insts = vec![load(EAX), between, load(EDX)];
+        f.blocks[0].term = Term::Ret(EAX);
+        crate::opt::forward_memory(&mut f) == 1
+    }
+
+    #[test]
+    fn whatever_writes_a_range_or_is_atomic_forces_the_reload() {
+        let (dst, val, len, addr) = (EDI, EBX, ESI, EDI);
+        let mem = Mem {
+            atomic: true,
+            ..Mem::guest(4)
+        };
+        for op in [
+            Op::MemCopy { dst, src: EBX, len },
+            Op::MemFill { dst, val, len },
+            Op::MemFillPattern {
+                dst,
+                val,
+                len,
+                size: 4,
+            },
+            Op::AtomicRmw {
+                op: RmwOp::Add,
+                addr,
+                val,
+                mem,
+            },
+            Op::AtomicCmpxchg {
+                addr,
+                expected: EBX,
+                new: ESI,
+                mem,
+            },
+            Op::Store { addr, val, mem },
+            Op::StoreIf {
+                cond: ESI,
+                addr,
+                val,
+                mem: Mem::guest(4),
+            },
+            Op::SmcBarrier(EBX),
+        ] {
+            assert!(!forwards_across(op.clone()), "{op:?}");
+        }
+        assert!(forwards_across(Op::Store {
+            addr: CPU,
+            val,
+            mem: Mem::native(4, 0),
+        }));
+    }
 
     #[test]
     fn ranges_overlap_modulo_the_address_space() {

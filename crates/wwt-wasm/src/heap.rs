@@ -113,6 +113,21 @@ const SLAB_BLOCKS: [u32; CLASSES] = {
     table
 };
 
+/// Free blocks a thread keeps at hand per class: a slab's worth of the sizes
+/// that are allocated and freed all the time, none of the larger ones. Those
+/// hold what stays, and a block freed among them had better wait for the rest
+/// of its slab than take the next thing that stays: were the last block freed
+/// always reused first, few slabs would ever empty and serve another size.
+const CACHED: [i32; CLASSES] = {
+    let mut table = [0; CLASSES];
+    let mut c = 0;
+    while class_size(c) <= 256 {
+        table[c] = SLAB_BLOCKS[c] as i32;
+        c += 1;
+    }
+    table
+};
+
 /// The class of blocks `layout` is served from, or `None` for a span.
 #[inline(always)]
 fn small_class(layout: Layout) -> Option<usize> {
@@ -157,8 +172,9 @@ pub struct Local {
     /// Free blocks per class, linked like `Slab::free`: the ones freed last
     /// come first, still in the processor's cache.
     cache: [Cell<u32>; CLASSES],
-    /// How many more blocks each cache list takes; a slab's worth when empty.
-    room: [Cell<u32>; CLASSES],
+    /// `CACHED` less the length of each cache list: how many more it takes. A
+    /// list filled from a slab may be longer.
+    room: [Cell<i32>; CLASSES],
     /// The slabs this thread owns per class.
     slabs: [Cell<u32>; CLASSES],
 }
@@ -168,7 +184,7 @@ impl Local {
         let room = [const { Cell::new(0) }; CLASSES];
         let mut c = 0;
         while c < CLASSES {
-            room[c].replace(SLAB_BLOCKS[c]);
+            room[c].replace(CACHED[c]);
             c += 1;
         }
         Local {
@@ -270,9 +286,15 @@ impl<M: Memory> Heap<M> {
             let first = block / GRANULE as u32;
             return self.lock().release(self, first, granules(layout.size()));
         };
-        if local.room[class].get() == 0 {
-            self.flush(local, class, SLAB_BLOCKS[class] / 2);
+        if local.room[class].get() <= 0 {
+            return self.free_slow(local, class, block);
         }
+        self.keep(local, class, block);
+    }
+
+    /// Adds a block to a cache list.
+    #[inline(always)]
+    unsafe fn keep(&self, local: &Local, class: usize, block: u32) {
         self.link(block).set(local.cache[class].get());
         local.cache[class].set(block);
         local.room[class].set(local.room[class].get() - 1);
@@ -341,10 +363,19 @@ impl<M: Memory> Heap<M> {
         &*(self.memory.at(block) as *const Cell<u32>)
     }
 
-    /// Returns all but the first `keep` blocks of a cache list to their slabs.
+    /// Frees a block the cache has no room for.
     #[cold]
     #[inline(never)]
-    unsafe fn flush(&self, local: &Local, class: usize, keep: u32) {
+    unsafe fn free_slow(&self, local: &Local, class: usize, block: u32) {
+        if CACHED[class] == 0 {
+            return self.free_block(local, block);
+        }
+        self.flush(local, class, CACHED[class] / 2);
+        self.keep(local, class, block);
+    }
+
+    /// Returns all but the first `keep` blocks of a cache list to their slabs.
+    unsafe fn flush(&self, local: &Local, class: usize, keep: i32) {
         let mut last = &local.cache[class];
         for _ in 0..keep {
             last = self.link(last.get());
@@ -352,17 +383,22 @@ impl<M: Memory> Heap<M> {
         let mut block = last.replace(0);
         while block != 0 {
             let next = self.link(block).get();
-            let granule = block / GRANULE as u32;
-            let back = self.map[granule as usize].load(Ordering::Relaxed) as u32 - 1;
-            let slab_at = (granule - back) * GRANULE as u32;
-            if self.slab(slab_at).owner.load(Ordering::Relaxed) == local.id.get() {
-                self.free_own(local, slab_at, block);
-            } else {
-                self.free_remote(local, slab_at, block);
-            }
+            self.free_block(local, block);
             block = next;
         }
-        local.room[class].set(SLAB_BLOCKS[class] - keep);
+        local.room[class].set(CACHED[class] - keep);
+    }
+
+    /// Returns a block to its slab.
+    unsafe fn free_block(&self, local: &Local, block: u32) {
+        let granule = block / GRANULE as u32;
+        let back = self.map[granule as usize].load(Ordering::Relaxed) as u32 - 1;
+        let slab_at = (granule - back) * GRANULE as u32;
+        if self.slab(slab_at).owner.load(Ordering::Relaxed) == local.id.get() {
+            self.free_own(local, slab_at, block);
+        } else {
+            self.free_remote(local, slab_at, block);
+        }
     }
 
     unsafe fn free_own(&self, local: &Local, slab_at: u32, block: u32) {
@@ -433,7 +469,7 @@ impl<M: Memory> Heap<M> {
                 let n = slab.touched.get() - slab.used.get();
                 slab.used.set(slab.touched.get());
                 local.cache[class].set(self.link(block).get());
-                local.room[class].set(SLAB_BLOCKS[class] - (n - 1));
+                local.room[class].set(CACHED[class] - (n as i32 - 1));
                 return self.memory.at(block);
             }
             self.unlink(local, slab);

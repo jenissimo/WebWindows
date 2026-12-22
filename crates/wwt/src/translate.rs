@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::abi;
 use crate::codegen::{CodegenConfig, ModuleGen};
 use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
+use crate::inline::{Caller, Plan};
 use crate::ir::{
     BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
     Term, Ty,
@@ -682,23 +683,23 @@ fn translate_discovered_on(
     );
     report.blocks = funcs.iter().map(|f| f.blocks.len()).sum();
     if cfg.opt_level > 0 && cfg.inline {
-        let plan = crate::inline::InlinePlan::new(&funcs);
         progress(PePhase::Inline, 0, total);
-        parallel::for_each(
+        inline_on(
             threads,
             &mut funcs,
-            |_, f| {
-                if plan.apply(f) {
-                    opt::optimize(f, cfg.opt_level);
-                }
-            },
-            |n| progress(PePhase::Inline, n, total),
+            |f| Plan::new(f),
+            cfg.opt_level,
+            |n, of| progress(PePhase::Inline, n, of),
         );
-        drop(plan);
         if !cfg.inline_profile.is_empty() && cfg.mode() == Mode::X86 && !cfg.codegen.mem64 {
-            for i in crate::inline::inline_profiled(&mut funcs, &cfg.inline_profile) {
-                opt::optimize(&mut funcs[i], cfg.opt_level);
-            }
+            let edges = &cfg.inline_profile;
+            inline_on(
+                threads,
+                &mut funcs,
+                |f| Plan::profiled(f, edges),
+                cfg.opt_level,
+                |_, _| {},
+            );
         }
     }
     funcs.sort_by_key(|f| f.entry);
@@ -1104,4 +1105,37 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
 pub fn build_module(funcs: &[Function], cfg: &Config) -> Vec<u8> {
     let gen = ModuleGen::new(&cfg.codegen, funcs).without_direct_calls();
     gen.build(funcs, "{}")
+}
+
+/// Inlines what `plan` decides and optimizes the functions made, on up to
+/// `threads` threads.
+fn inline_on(
+    threads: &dyn parallel::Threads,
+    funcs: &mut [Function],
+    plan: impl for<'a> FnOnce(&'a mut [Function]) -> Plan<'a>,
+    opt_level: u32,
+    mut progress: impl FnMut(usize, usize),
+) {
+    let Plan { callers, bodies } = plan(funcs);
+    let total = callers.len();
+    let mut work: Vec<(usize, Option<Caller>, Option<Function>)> = callers
+        .into_iter()
+        .map(|c| (c.index, Some(c), None))
+        .collect();
+    parallel::for_each(
+        threads,
+        &mut work,
+        |_, (_, caller, new)| {
+            *new = caller.take().map(|c| {
+                let mut f = c.inline(&bodies);
+                opt::optimize(&mut f, opt_level);
+                f
+            });
+        },
+        |n| progress(n, total),
+    );
+    let new: Vec<(usize, Option<Function>)> = work.into_iter().map(|(i, _, f)| (i, f)).collect();
+    for (i, f) in new {
+        funcs[i] = f.unwrap();
+    }
 }
