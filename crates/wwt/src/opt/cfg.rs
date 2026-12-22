@@ -29,6 +29,10 @@ pub(super) struct Cfg {
     pub order: Vec<BlockId>,
     /// Each block's position in `order`, or `UNREACHED`.
     pub pos: Vec<u32>,
+    /// Stretches of `order` (first and last position), later ones first, that
+    /// contain every retreating edge: from a block outside them control never
+    /// comes back to it, and a block after one never leads into it.
+    pub loops: Vec<(u32, u32)>,
     /// `preempt_points`.
     pub preempt: Vec<bool>,
     sync: Vec<StateMask>,
@@ -46,6 +50,7 @@ impl Cfg {
     /// Computes the rest after `build_order`.
     pub fn complete(&mut self, f: &Function) {
         self.build_preds();
+        self.build_loops();
         let irreducible = !self.is_reducible();
         self.preempt.clear();
         for b in 0..f.blocks.len() as BlockId {
@@ -134,15 +139,32 @@ impl Cfg {
         }
     }
 
+    fn build_loops(&mut self) {
+        // The first position the block at `i` jumps back to.
+        let back = |cfg: &Cfg, i: u32| {
+            let to = cfg.succs(cfg.order[i as usize]).iter();
+            to.map(|&s| cfg.pos[s as usize]).min().filter(|&p| p <= i)
+        };
+        self.loops.clear();
+        let mut at = self.order.len() as u32;
+        while at > 0 {
+            at -= 1;
+            let Some(mut first) = back(self, at) else {
+                continue;
+            };
+            let last = at;
+            while at > first {
+                at -= 1;
+                first = back(self, at).map_or(first, |p| p.min(first));
+            }
+            self.loops.push((first, last));
+        }
+    }
+
     /// `reducible::is_reducible`: every retreating edge goes to a block that
     /// dominates its source.
     fn is_reducible(&mut self) -> bool {
-        let retreats = |cfg: &Cfg, i: usize| {
-            cfg.succs(cfg.order[i])
-                .iter()
-                .any(|&s| cfg.pos[s as usize] <= i as u32)
-        };
-        if !(0..self.order.len()).any(|i| retreats(self, i)) {
+        if self.loops.is_empty() {
             return true;
         }
         // Immediate dominators, by position in `order`.
