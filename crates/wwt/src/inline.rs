@@ -60,15 +60,17 @@ fn size(f: &Function) -> usize {
     f.blocks.iter().map(|b| b.insts.len() + 1).sum()
 }
 
-/// Returns, each of which becomes a comparison with the expected address and
-/// a block that leaves the function: `RETURN_SIZE` more than its own size.
+/// How much an inlined return grows its caller by: it becomes a comparison
+/// with the expected address and a block that leaves the function.
+const RETURN_SIZE: usize = 3;
+
+/// How many returns `f` has.
 fn returns(f: &Function) -> usize {
     f.blocks
         .iter()
         .filter(|b| matches!(b.term, Term::Ret(_)))
         .count()
 }
-const RETURN_SIZE: usize = 3;
 
 /// Whether `f` can be inlined: every way out of it is a return or a fault,
 /// and every call comes back into it.
@@ -440,6 +442,7 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
     }
     base
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

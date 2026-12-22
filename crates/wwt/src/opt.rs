@@ -327,6 +327,7 @@ pub fn simplify(f: &mut Function) {
     });
     f.remove_unreachable();
 }
+
 // ---- Analysis -----------------------------------------------------------------
 
 /// State vregs as a bit mask.
@@ -437,6 +438,7 @@ impl BitSet {
         words[i / 64] >> (i % 64) & 1 != 0
     }
 }
+
 /// Facts for code generation.
 pub struct Analysis {
     /// Dirty state vregs on entry to each block.
@@ -511,6 +513,7 @@ pub fn dce(f: &mut Function) -> usize {
         live::dce(f, &s.cfg, &mut s.live)
     })
 }
+
 /// Folds `addr + const` into the memory operand's offset when the constant
 /// is small, saving an add per access. Only when the base is a temporary
 /// (single definition), so that it is still valid at the access.
@@ -638,6 +641,7 @@ impl Scratch {
         seen
     }
 }
+
 pub fn flag_kind_count() -> u32 {
     fl::NUM_OPS
 }

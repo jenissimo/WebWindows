@@ -16,6 +16,7 @@ use super::cfg::Cfg;
 use super::copies::each;
 use super::operands::reads;
 use super::{call_preserved, reset, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
+
 const ALL: u32 = u32::MAX;
 
 /// Every bit up to the highest of `d`: what an add, subtract or multiply
@@ -131,6 +132,7 @@ fn facts(f: &Function, cfg: &Cfg, defs: &[u8], out: &mut Demand) -> bool {
     }
     reducible
 }
+
 /// The operation `op` becomes when only the bits `d` of its result are
 /// read, if it simplifies to a copy.
 fn reduced(op: &Op, d: u32, facts: &[Fact]) -> Option<V> {
