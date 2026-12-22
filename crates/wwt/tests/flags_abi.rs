@@ -50,7 +50,7 @@ fn flag_free_returns(outside: Option<&HashSet<u64>>) -> Vec<u64> {
     let mut funcs: Vec<_> = d
         .functions
         .iter()
-        .map(|&e| lift_function(&src, &d, e, &cfg).func)
+        .map(|e| lift_function(&src, &d, e, &cfg).func)
         .collect();
     for f in &mut funcs {
         wwt::opt::lower_flags(f);

@@ -326,11 +326,10 @@ fn main() -> Result<()> {
             let img = pe.image()?;
             let d = wwt::translate::discover_pe(&pe, &img, &[], &Config::default());
             let want = func.map(|f| parse_hex(&f)).transpose()?;
-            let mut addrs: Vec<u64> = d.insts.keys().copied().collect();
-            addrs.sort_unstable();
             let mut fmt = iced_x86::IntelFormatter::new();
             use iced_x86::Formatter;
-            for a in addrs {
+            for i in d.iter(&img) {
+                let a = i.ip();
                 if let Some(w) = want {
                     if a < w {
                         continue;
@@ -342,7 +341,7 @@ fn main() -> Result<()> {
                     println!("  {a:#010x}:");
                 }
                 let mut s = String::new();
-                fmt.format(&d.insts[&a], &mut s);
+                fmt.format(&i, &mut s);
                 println!("    {a:08x}  {s}");
             }
         }

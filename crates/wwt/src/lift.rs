@@ -10,12 +10,13 @@
 //! zero-extends (as the hardware does) and 8/16-bit writes merge. Only
 //! 64-bit operand sizes take the i64 paths.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 use crate::abi::{addr::NULL_LIMIT, fault, flags as fl};
 use crate::discover::{CodeSource, Discovery, SeedKind};
+use crate::hash::IntMap;
 use crate::ir::*;
 
 /// Instructions the lifter turns into nothing but a fault: privileged ones,
@@ -156,7 +157,7 @@ struct Lifter<'a> {
     src: &'a dyn CodeSource,
     disc: &'a Discovery,
     /// IR block for each x86 block start in the function.
-    blocks: &'a HashMap<u64, BlockId>,
+    blocks: &'a IntMap<u64, BlockId>,
     entry: u64,
     eip: u64,
     next: u64,
@@ -164,7 +165,6 @@ struct Lifter<'a> {
     /// x86 block (used to lower jump tables reached through a register).
     loaded_from: [Option<V>; 16],
     unsupported: Vec<(u64, String)>,
-    extra_entries: Vec<u64>,
 }
 
 fn width_mask(w: u32) -> u32 {
@@ -253,8 +253,42 @@ pub(crate) fn lift_region(
     entry: u64,
     cfg: &LiftConfig,
     covered: Option<&mut HashSet<u64>>,
-    mut joined: Option<&mut HashSet<u64>>,
+    joined: Option<&mut HashSet<u64>>,
 ) -> Lifted {
+    let (region, extra_entries) = plan_region(src, disc, entry, cfg, covered, joined);
+    let (func, unsupported) = lift_planned(src, disc, &region, cfg);
+    Lifted {
+        func,
+        extra_entries,
+        unsupported,
+    }
+}
+
+/// The x86 blocks of a function.
+pub(crate) struct Region {
+    entry: u64,
+    /// In the order they were reached from the entry.
+    blocks: Vec<u64>,
+    /// For functions of up to `X87_CARRY_MAX_BLOCKS` blocks: the index of the
+    /// only block that leads to each, or `SEVERAL`.
+    predecessors: Vec<u32>,
+}
+
+/// The entry has none, which is no different.
+const SEVERAL: u32 = u32::MAX;
+
+/// Decides which blocks the function at `entry` consists of, and which
+/// addresses have to become functions because it leaves them out. That
+/// depends on the functions decided on before (`covered`, `joined`, and the
+/// ones made of those addresses); the rest of lifting does not.
+pub(crate) fn plan_region(
+    src: &dyn CodeSource,
+    disc: &Discovery,
+    entry: u64,
+    cfg: &LiftConfig,
+    covered: Option<&mut HashSet<u64>>,
+    mut joined: Option<&mut HashSet<u64>>,
+) -> (Region, Vec<u64>) {
     // Cut only incoming edges to a previously full region. An entry
     // created at the cut must be able to traverse the region itself.
     let boundary = covered
@@ -265,22 +299,24 @@ pub(crate) fn lift_region(
     // resume PCs as well as calls. Keep those labels in one enclosing body
     // while still compiling each as a separate external entry. A joined
     // label cannot start another chain of overlapping copies.
-    let mut order: Vec<u64> = vec![];
-    let mut seen = BTreeMap::new();
-    let mut work = VecDeque::from([(entry, None)]);
+    let mut blocks: Vec<u64> = vec![];
+    let mut predecessors: Vec<u32> = vec![];
+    let mut index = IntMap::<u64, u32>::default();
+    let mut work = VecDeque::from([(entry, SEVERAL)]);
     let mut extra = vec![];
     let primary = joined.as_ref().is_some_and(|set| !set.contains(&entry));
     while let Some((b, predecessor)) = work.pop_front() {
-        if let Some(previous) = seen.get_mut(&b) {
+        if let Some(&known) = index.get(&b) {
+            let previous = &mut predecessors[known as usize];
             if *previous != predecessor {
-                *previous = None;
+                *previous = SEVERAL;
             }
             continue;
         }
         let alternate = b != entry && disc.functions.contains(&b);
         if alternate
             && (!primary
-                || order.len() >= PROFILE_JOIN_LIMIT
+                || blocks.len() >= PROFILE_JOIN_LIMIT
                 || disc.seed_kinds.get(&b) != Some(&SeedKind::Profile)
                 || joined.as_ref().is_some_and(|set| set.contains(&b)))
         {
@@ -288,10 +324,10 @@ pub(crate) fn lift_region(
         }
         // Addresses with no decoded code (outside the region being
         // translated) are left through the dispatcher.
-        if b != entry && !disc.insts.contains_key(&b) {
+        if b != entry && !disc.insts.contains(&b) {
             continue;
         }
-        if order.len() >= cfg.max_blocks || boundary.is_some_and(|set| set.contains(&b)) {
+        if blocks.len() >= cfg.max_blocks || boundary.is_some_and(|set| set.contains(&b)) {
             extra.push(b);
             continue;
         }
@@ -300,21 +336,46 @@ pub(crate) fn lift_region(
                 set.insert(b);
             }
         }
-        seen.insert(b, predecessor);
-        order.push(b);
-        for s in x86_successors(src, disc, b) {
-            work.push_back((s, Some(b)));
-        }
+        let this = blocks.len() as u32;
+        index.insert(b, this);
+        blocks.push(b);
+        predecessors.push(predecessor);
+        each_successor(src, disc, b, |s| work.push_back((s, this)));
     }
-    if order.len() == cfg.max_blocks {
+    if blocks.len() == cfg.max_blocks {
         if let Some(set) = covered {
-            set.extend(order.iter().copied());
+            set.extend(blocks.iter().copied());
         }
     }
+    if blocks.len() > X87_CARRY_MAX_BLOCKS {
+        predecessors = vec![];
+    }
+    blocks.shrink_to_fit();
+    predecessors.shrink_to_fit();
+    extra.retain(|e| !disc.functions.contains(e));
+    extra.sort_unstable();
+    extra.dedup();
+    let region = Region {
+        entry,
+        blocks,
+        predecessors,
+    };
+    (region, extra)
+}
+
+/// Lifts the function of `region`. Returns it with the instructions that
+/// could not be lifted (see [`Lifted`]).
+pub(crate) fn lift_planned(
+    src: &dyn CodeSource,
+    disc: &Discovery,
+    region: &Region,
+    cfg: &LiftConfig,
+) -> (Function, Vec<(u64, String)>) {
+    let entry = region.entry;
     let mut f = Function::new_in(entry, cfg.mode, cfg.mem64);
     f.abi = cfg.abi.clone();
-    let mut blocks = HashMap::new();
-    for &b in &order {
+    let mut blocks = IntMap::with_capacity_and_hasher(region.blocks.len(), Default::default());
+    for &b in &region.blocks {
         let id = f.new_block(b);
         blocks.insert(b, id);
     }
@@ -332,24 +393,23 @@ pub(crate) fn lift_region(
         next: entry,
         loaded_from: [None; 16],
         unsupported: vec![],
-        extra_entries: vec![],
     };
-    let mut carried = HashMap::new();
-    let carry_edges = order.len() <= X87_CARRY_MAX_BLOCKS;
-    for &b in &order {
-        l.x87_stack = seen[&b]
-            .filter(|_| carry_edges)
-            .and_then(|pred| carried.get(&pred).copied())
-            .unwrap_or([None; 8]);
-        l.lift_block(b);
-        if l.cur == blocks[&b]
+    // The x87 values at the end of each block that can pass them on.
+    let mut carried: Vec<Option<[Option<V>; 8]>> = vec![None; region.predecessors.len()];
+    for (id, &b) in region.blocks.iter().enumerate() {
+        let predecessor = region.predecessors.get(id);
+        let passed_on = predecessor.and_then(|&p| *carried.get(p as usize)?);
+        l.x87_stack = passed_on.unwrap_or([None; 8]);
+        l.lift_block(id as BlockId, b);
+        if id < carried.len()
+            && l.cur == id as BlockId
             && l.x87_stack.iter().any(Option::is_some)
             && matches!(
                 l.f.blocks[l.cur as usize].term,
                 Term::Jump(_) | Term::Branch { .. }
             )
         {
-            carried.insert(b, l.x87_stack);
+            carried[id] = Some(l.x87_stack);
         }
     }
     // Lifting grows the lists as it goes; until the optimizer gets to the
@@ -358,49 +418,35 @@ pub(crate) fn lift_region(
         b.insts.shrink_to_fit();
     }
     l.f.vtypes.shrink_to_fit();
-    let mut extra_entries = l.extra_entries;
-    extra_entries.extend(extra.into_iter().filter(|e| !disc.functions.contains(e)));
-    extra_entries.sort_unstable();
-    extra_entries.dedup();
-    Lifted {
-        func: l.f,
-        extra_entries,
-        unsupported: l.unsupported,
-    }
+    (l.f, l.unsupported)
 }
 
 /// Intra-procedural successors of an x86 block.
-fn x86_successors(src: &dyn CodeSource, disc: &Discovery, start: u64) -> Vec<u64> {
-    let _ = src;
-    let (insts, fall) = disc.block(start);
-    let mut out = vec![];
-    if let Some(last) = insts.last() {
+fn each_successor(
+    src: &dyn CodeSource,
+    disc: &Discovery,
+    start: u64,
+    mut successor: impl FnMut(u64),
+) {
+    let mut block = disc.block(src, start);
+    if let Some(last) = block.by_ref().last() {
         use iced_x86::FlowControl as FC;
         match last.flow_control() {
             FC::ConditionalBranch | FC::UnconditionalBranch => {
-                if let Some(t) = branch_target(last, 0) {
-                    out.push(t);
-                }
-            }
-            FC::Call => {
-                if branch_target(last, 0) == Some(last.next_ip()) {
-                    // get-PC idiom: falls through below.
-                }
+                branch_target(&last, 0).into_iter().for_each(&mut successor);
             }
             FC::IndirectBranch => {
                 if let Some(jt) = disc.jump_tables.get(&last.ip()) {
-                    out.extend(jt.targets.iter().copied());
+                    jt.targets.iter().copied().for_each(&mut successor);
                 }
             }
+            // The get-PC idiom, a call to the next instruction, falls
+            // through.
             _ => {}
         }
     }
-    if let Some(n) = fall {
-        out.push(n);
-    }
-    out
+    block.fall.into_iter().for_each(successor);
 }
-
 impl<'a> Lifter<'a> {
     // ---- Emission helpers ------------------------------------------------
 
@@ -1209,20 +1255,15 @@ impl<'a> Lifter<'a> {
 
     // ---- Blocks ----------------------------------------------------------
 
-    fn lift_block(&mut self, start: u64) {
-        self.cur = self.blocks[&start];
+    fn lift_block(&mut self, id: BlockId, start: u64) {
+        self.cur = id;
+        self.eip = start;
+        self.next = start;
         self.loaded_from = [None; 16];
         self.x87_clear = 0;
-        let (insts, fall) = self.disc.block(start);
-        if insts.is_empty() {
-            self.eip = start;
-            self.terminate(Term::Fault {
-                code: fault::ILLEGAL_INSTRUCTION,
-                eip: start,
-            });
-            return;
-        }
-        for i in &insts {
+        let mut x86 = self.disc.block(self.src, start);
+        for i in x86.by_ref() {
+            let i = &i;
             self.eip = i.ip();
             self.next = i.next_ip();
             let block = self.cur as usize;
@@ -1259,18 +1300,15 @@ impl<'a> Lifter<'a> {
                 }
             }
         }
-        match fall {
+        match x86.fall {
             Some(n) => {
                 let t = self.target_block(n);
                 self.terminate(Term::Jump(t));
             }
-            None => {
-                let last = insts.last().unwrap();
-                self.terminate(Term::Fault {
-                    code: fault::ILLEGAL_INSTRUCTION,
-                    eip: last.next_ip(),
-                });
-            }
+            None => self.terminate(Term::Fault {
+                code: fault::ILLEGAL_INSTRUCTION,
+                eip: self.next,
+            }),
         }
     }
 
