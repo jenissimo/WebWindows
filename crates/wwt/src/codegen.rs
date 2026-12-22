@@ -13,11 +13,12 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, CustomSection, ElementSection, Elements, EntityType,
-    ExportKind, ExportSection, FunctionSection, GlobalType, ImportSection, Instruction as W,
-    MemArg, MemoryType, Module, NameMap, NameSection, RefType, TableType, TypeSection, ValType,
+    BlockType, ConstExpr, ElementSection, Elements, Encode, EntityType, ExportKind, ExportSection,
+    FunctionSection, GlobalType, ImportSection, Instruction as W, MemArg, MemoryType, Module,
+    NameMap, NameSection, RefType, Section, SectionId, TableType, TypeSection, ValType,
 };
 
 use crate::abi::{self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layout, store_map};
@@ -25,7 +26,14 @@ use crate::discover::CodeSource;
 use crate::flags::{self, E};
 use crate::ir::*;
 use crate::opt::{self, Analysis, StateMask, ALL_STATE, FAULT_SYNC};
-use crate::reducible;
+use crate::osr;
+use crate::reducible::{self, Cfg};
+
+mod encode;
+mod registers;
+
+pub(crate) use registers::Registers;
+use registers::{NO_BLOCK, UNASSIGNED};
 
 /// Append-only order for the x86 per-CPU event snapshot. Counts wrap at 2^32.
 #[derive(Clone, Copy)]
@@ -168,87 +176,143 @@ fn memarg(offset: u32, align_log2: u32) -> MemArg {
     }
 }
 
+/// Spreads x86 addresses over a hash table.
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only for addresses");
+    }
+
+    fn write_u64(&mut self, addr: u64) {
+        let h = addr.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ h >> 32;
+    }
+}
+
 /// Builds one module from a set of lifted, optimized functions.
 pub struct ModuleGen<'a> {
     pub cfg: &'a CodegenConfig,
     /// x86 entry address -> index among translated functions.
-    func_index: HashMap<u64, u32>,
+    func_index: HashMap<u64, u32, BuildHasherDefault<AddrHasher>>,
     /// Code addresses are 64-bit (x86-64 code on a 64-bit memory): functions
     /// return an i64, eip lives in [`cpu64::RIP`] and the lookup covers
     /// [`imports::CODE_PAGES`] pages. Otherwise code addresses are 32-bit
     /// (x86-64 images then sit below 4 GB).
     pub code64: bool,
     helpers: Vec<Helper>,
-    helper_types: Vec<(Vec<Ty>, Ty)>,
     lazy_conditions: u8,
     /// Names of the native implementations the functions leave through or
     /// try, with the number of constant arguments they take after the CPU
     /// state.
     natives: Vec<(&'static str, usize)>,
     /// Symbol names by x86 address, for the name section.
-    names: HashMap<u64, String>,
+    names: Option<&'a HashMap<u64, String>>,
     /// The x86 code, to describe trapping accesses' memory operands in
     /// `wwt.traps`.
     code: Option<&'a dyn CodeSource>,
     smc_ranges: Vec<(u32, u32)>,
 }
 
-impl<'a> ModuleGen<'a> {
-    pub fn new(cfg: &'a CodegenConfig, funcs: &[Function]) -> ModuleGen<'a> {
-        let mut func_index = HashMap::new();
-        for (i, f) in funcs.iter().enumerate() {
-            func_index.insert(f.entry, i as u32);
-        }
-        // The flag helpers come first, in every module.
-        let mut helpers = vec![Helper::Eflags, Helper::EvalCond];
-        let mut natives = vec![];
-        let mut lazy_conditions = 0;
-        for f in funcs {
-            for b in &f.blocks {
-                let native = match &b.term {
-                    Term::Native(n) => Some((*n, 0)),
-                    Term::NativeTry { name, args, .. } => Some((*name, args.len())),
-                    _ => None,
-                };
-                if let Some(n) = native {
-                    if !natives.contains(&n) {
-                        natives.push(n);
-                    }
-                }
-                for (i, inst) in b.insts.iter().enumerate() {
-                    if matches!(inst.op, Op::RoundPc { .. })
-                        && !helpers.contains(&Helper::RoundSignificand24)
-                    {
-                        helpers.push(Helper::RoundSignificand24);
-                    }
-                    if let Op::CallHelper(h, args) = &inst.op {
+/// What functions need of their module, each in the order of its first use.
+#[derive(Default)]
+pub struct Needs {
+    helpers: Vec<Helper>,
+    lazy_conditions: u8,
+    natives: Vec<(&'static str, usize)>,
+}
+
+impl Needs {
+    pub fn of(f: &Function) -> Needs {
+        let mut needs = Needs::default();
+        needs.add(f);
+        needs
+    }
+
+    fn add(&mut self, f: &Function) {
+        for b in &f.blocks {
+            match &b.term {
+                Term::Native(n) => self.native((*n, 0)),
+                Term::NativeTry { name, args, .. } => self.native((*name, args.len())),
+                _ => {}
+            }
+            for (i, inst) in b.insts.iter().enumerate() {
+                match &inst.op {
+                    Op::RoundPc { .. } => self.helper(Helper::RoundSignificand24),
+                    Op::CallHelper(h, args) => {
                         if *h == Helper::EvalCond {
                             let cc = b.insts[..i].iter().rfind(|inst| inst.dst == Some(args[0]));
-                            lazy_conditions |= match cc.map(|inst| &inst.op) {
+                            self.lazy_conditions |= match cc.map(|inst| &inst.op) {
                                 Some(Op::Const(c)) => 1 << ((c & 15) >> 1),
                                 _ => u8::MAX,
                             };
                         }
-                        if *h == Helper::EvalCond64 && !helpers.contains(&Helper::Eflags64) {
-                            helpers.push(Helper::Eflags64);
+                        if *h == Helper::EvalCond64 {
+                            self.helper(Helper::Eflags64);
                         }
-                        if !helpers.contains(h) {
-                            helpers.push(*h);
-                        }
+                        self.helper(*h);
                     }
+                    _ => {}
                 }
             }
         }
-        let code64 = cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64);
+    }
+
+    /// Adds the needs of functions that come after those here.
+    pub fn append(&mut self, later: Needs) {
+        self.lazy_conditions |= later.lazy_conditions;
+        later.helpers.into_iter().for_each(|h| self.helper(h));
+        later.natives.into_iter().for_each(|n| self.native(n));
+    }
+
+    fn helper(&mut self, h: Helper) {
+        if !self.helpers.contains(&h) {
+            self.helpers.push(h);
+        }
+    }
+
+    fn native(&mut self, n: (&'static str, usize)) {
+        if !self.natives.contains(&n) {
+            self.natives.push(n);
+        }
+    }
+}
+
+impl<'a> ModuleGen<'a> {
+    pub fn new(cfg: &'a CodegenConfig, funcs: &[Function]) -> ModuleGen<'a> {
+        let mut needs = Needs::default();
+        funcs.iter().for_each(|f| needs.add(f));
+        let entries: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
+        ModuleGen::with_needs(cfg, &entries, needs)
+            .with_code64(cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64))
+    }
+
+    /// For the functions at `entries`, which together need `needs`.
+    pub fn with_needs(cfg: &'a CodegenConfig, entries: &[u64], needs: Needs) -> ModuleGen<'a> {
+        let mut func_index =
+            HashMap::with_capacity_and_hasher(entries.len(), BuildHasherDefault::default());
+        for (i, &entry) in entries.iter().enumerate() {
+            func_index.insert(entry, i as u32);
+        }
+        // The flag helpers come first, in every module.
+        let mut all = Needs {
+            helpers: vec![Helper::Eflags, Helper::EvalCond],
+            ..Needs::default()
+        };
+        all.append(needs);
         ModuleGen {
             cfg,
             func_index,
-            code64,
-            helpers,
-            helper_types: vec![],
-            lazy_conditions,
-            natives,
-            names: HashMap::new(),
+            code64: false,
+            helpers: all.helpers,
+            lazy_conditions: all.lazy_conditions,
+            natives: all.natives,
+            names: None,
             code: None,
             smc_ranges: Vec::new(),
         }
@@ -260,8 +324,8 @@ impl<'a> ModuleGen<'a> {
         self
     }
 
-    /// Sets whether code addresses are 64-bit (by default, whether the
-    /// first function is x86-64 code on a 64-bit memory).
+    /// Sets whether code addresses are 64-bit (`new` sets it when the first
+    /// function is x86-64 code on a 64-bit memory).
     pub fn with_code64(mut self, code64: bool) -> Self {
         self.code64 = code64;
         self
@@ -269,8 +333,8 @@ impl<'a> ModuleGen<'a> {
 
     /// Labels translated functions with these symbols in the name section
     /// (functions without one are named by address).
-    pub fn with_names(mut self, names: &HashMap<u64, String>) -> Self {
-        self.names = names.clone();
+    pub fn with_names(mut self, names: &'a HashMap<u64, String>) -> Self {
+        self.names = Some(names);
         self
     }
 
@@ -321,36 +385,47 @@ impl<'a> ModuleGen<'a> {
         }
     }
 
-    /// Generates the module bytes.
     pub fn with_smc_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
         self.smc_ranges = ranges;
         self
     }
 
+    /// Generates the module bytes.
     pub fn build(self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
         self.build_reporting(funcs, meta_json, None)
     }
 
     pub(crate) fn build_reporting(
-        mut self,
+        self,
         funcs: &[Function],
         meta_json: &str,
         mut progress: Option<&mut dyn FnMut(usize)>,
     ) -> Vec<u8> {
+        let mut code = self.begin(funcs.len());
+        let mut scratch = Scratch::default();
+        let total: usize = funcs.iter().map(size).sum();
+        let mut done = 0;
+        for (index, f) in funcs.iter().enumerate() {
+            let size = size(f);
+            code.make_room(done, size, total - done);
+            self.generate(Cow::Borrowed(f), &mut scratch, &mut code);
+            done += size;
+            if (index + 1) % 64 == 0 || index + 1 == funcs.len() {
+                if let Some(progress) = &mut progress {
+                    progress(index + 1);
+                }
+            }
+        }
+        let entries: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
+        self.finish(&entries, meta_json, code)
+    }
+
+    /// The start of a module with this many functions: everything before
+    /// their code. The part it returns is the first of the module's code.
+    pub fn begin(&self, functions: usize) -> Part {
         let mut module = Module::new();
         let at = self.addr_type();
         let ct = self.code_type();
-        for f in funcs {
-            assert_eq!(
-                f.mem64, self.cfg.mem64,
-                "function and module memory width differ"
-            );
-            assert_eq!(
-                f.mode == Mode::X64 && f.mem64,
-                self.code64,
-                "function and module code width differ"
-            );
-        }
 
         // Types.
         let mut types = TypeSection::new();
@@ -363,18 +438,19 @@ impl<'a> ModuleGen<'a> {
         types.ty().function([ValType::F64], [ValType::F64]);
         // preempt(cpu, eip) -> yield?
         types.ty().function([at, ct], [ValType::I32]);
+        let mut helper_types: Vec<(Vec<Ty>, Ty)> = vec![];
         let mut helper_type_idx = vec![];
         for h in &self.helpers {
             let (params, ret) = h.signature();
             let key = (params.to_vec(), ret);
-            let idx = match self.helper_types.iter().position(|k| *k == key) {
+            let idx = match helper_types.iter().position(|k| *k == key) {
                 Some(i) => i,
                 None => {
-                    self.helper_types.push(key.clone());
+                    helper_types.push(key.clone());
                     types
                         .ty()
                         .function(params.iter().map(|&t| val_type(t)), [val_type(ret)]);
-                    self.helper_types.len() - 1
+                    helper_types.len() - 1
                 }
             };
             helper_type_idx.push(T_FIRST_HELPER + idx as u32);
@@ -387,14 +463,14 @@ impl<'a> ModuleGen<'a> {
                 continue;
             }
             let key = (vec![Ty::I32; 1 + nargs], Ty::I32);
-            let idx = match self.helper_types.iter().position(|k| *k == key) {
+            let idx = match helper_types.iter().position(|k| *k == key) {
                 Some(i) => i,
                 None => {
                     types
                         .ty()
                         .function(vec![ValType::I32; 1 + nargs], [ValType::I32]);
-                    self.helper_types.push(key);
-                    self.helper_types.len() - 1
+                    helper_types.push(key);
+                    helper_types.len() - 1
                 }
             };
             native_type_idx.push(T_FIRST_HELPER + idx as u32);
@@ -483,14 +559,14 @@ impl<'a> ModuleGen<'a> {
         for &t in &helper_type_idx {
             fsec.function(t);
         }
-        for _ in funcs {
+        for _ in 0..functions {
             fsec.function(T_FN);
         }
         module.section(&fsec);
 
         // Element segment placing translated functions at table_base.
         let mut elems = ElementSection::new();
-        let idxs: Vec<u32> = (0..funcs.len() as u32)
+        let idxs: Vec<u32> = (0..functions as u32)
             .map(|i| self.translated_func_index(i))
             .collect();
         if !idxs.is_empty() {
@@ -511,8 +587,15 @@ impl<'a> ModuleGen<'a> {
 
         module.section(&elems);
 
-        // Code.
-        let mut code = CodeSection::new();
+        // Code: room for the section's header, which `finish` writes when it
+        // knows the size, and the helpers.
+        let mut bytes = module.finish();
+        bytes.resize(bytes.len() + self.code_header_len(functions), 0);
+        let mut part = Part {
+            start: bytes.len(),
+            bytes,
+            ..Part::default()
+        };
         let eflags = self.helper_func_index(Helper::Eflags);
         for h in self.helpers.clone() {
             let eflags = match h {
@@ -524,35 +607,46 @@ impl<'a> ModuleGen<'a> {
                 let body = cache
                     .entry((h, eflags, self.lazy_conditions))
                     .or_insert_with(|| gen_helper(h, eflags, self.lazy_conditions).into_raw_body());
-                code.raw(body);
+                encode::index(&mut part.bytes, body.len() as u32);
+                part.bytes.extend_from_slice(body);
             });
         }
-        let mut residue = Vec::with_capacity(funcs.len());
-        // Trapping accesses, at first by their offset in the code section's
-        // entries.
-        let mut traps = Vec::new();
-        for (index, f) in funcs.iter().enumerate() {
-            let (body, r, t) = self.gen_function_full(f);
-            let start = code.byte_len() + leb_len(body.byte_len());
-            traps.extend(t.into_iter().map(|t| TrapSite {
-                at: start as u32 + t.at,
-                ..t
-            }));
-            code.function(&body);
-            residue.push(r);
-            if (index + 1) % 64 == 0 || index + 1 == funcs.len() {
-                if let Some(progress) = &mut progress {
-                    progress(index + 1);
-                }
-            }
+        part
+    }
+
+    /// The length `begin` assumes for the code section's header: its id, a
+    /// four-byte size (from 2 to 256 MB) and the number of functions.
+    fn code_header_len(&self, functions: usize) -> usize {
+        1 + 4 + leb_len(self.helpers.len() + functions)
+    }
+
+    /// Completes the module of the functions at `entries`, whose code is
+    /// `code`: the part from `begin` with theirs added in this order.
+    pub fn finish(&self, entries: &[u64], meta_json: &str, code: Part) -> Vec<u8> {
+        let Part {
+            mut bytes,
+            start,
+            residue,
+            traps,
+        } = code;
+        assert_eq!(residue.len(), entries.len(), "every function has its code");
+
+        // The code section's header, right before the code: another length
+        // than expected moves the code.
+        let count = self.helpers.len() + entries.len();
+        let size = leb_len(count) + bytes.len() - start;
+        let prefix = start - self.code_header_len(entries.len());
+        let mut header = vec![SectionId::Code as u8];
+        size.encode(&mut header);
+        count.encode(&mut header);
+        let code_at = prefix + header.len();
+        let end = bytes.len();
+        if code_at > start {
+            bytes.resize(end + code_at - start, 0);
         }
-        // The entries start after the section's id, size and count.
-        let count = (self.helpers.len() + funcs.len()) as u32;
-        let entries = module.len()
-            + 1
-            + leb_len(leb_len(count as usize) + code.byte_len())
-            + leb_len(count as usize);
-        module.section(&code);
+        bytes.copy_within(start..end, code_at);
+        bytes.truncate(end - start + code_at);
+        bytes[prefix..code_at].copy_from_slice(&header);
 
         // Names, for profilers and debuggers: `symbol@address` or
         // `x86_address`.
@@ -560,131 +654,215 @@ impl<'a> ModuleGen<'a> {
         for (i, h) in self.helpers.iter().enumerate() {
             fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
         }
-        for (i, f) in funcs.iter().enumerate() {
-            let name = match self.names.get(&f.entry) {
-                Some(n) => format!("{n}@{:x}", f.entry),
-                None => format!("x86_{:x}", f.entry),
+        for (i, entry) in entries.iter().enumerate() {
+            let name = match self.names.and_then(|names| names.get(entry)) {
+                Some(n) => format!("{n}@{entry:x}"),
+                None => format!("x86_{entry:x}"),
             };
             fnames.append(self.translated_func_index(i as u32), &name);
         }
         let mut names = NameSection::new();
         names.functions(&fnames);
-        module.section(&names);
+        names.append_to(&mut bytes);
 
         // Function address map and metadata.
-        let mut map = Vec::with_capacity(4 + funcs.len() * 8);
-        map.extend_from_slice(&(funcs.len() as u32).to_le_bytes());
-        for f in funcs {
+        let mut map = Vec::with_capacity(4 + entries.len() * 8);
+        map.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for &entry in entries {
             if self.code64 {
-                map.extend_from_slice(&f.entry.to_le_bytes());
+                map.extend_from_slice(&entry.to_le_bytes());
             } else {
-                map.extend_from_slice(&(f.entry as u32).to_le_bytes());
+                map.extend_from_slice(&(entry as u32).to_le_bytes());
             }
         }
-        module.section(&CustomSection {
-            name: Cow::Borrowed(if self.code64 {
-                abi::FUNCS64_SECTION
-            } else {
-                abi::FUNCS_SECTION
-            }),
-            data: Cow::Owned(map),
-        });
-        module.section(&CustomSection {
-            name: Cow::Borrowed(abi::META_SECTION),
-            data: Cow::Borrowed(meta_json.as_bytes()),
-        });
+        let name = if self.code64 {
+            abi::FUNCS64_SECTION
+        } else {
+            abi::FUNCS_SECTION
+        };
+        custom_section(&mut bytes, name, &map);
+        custom_section(&mut bytes, abi::META_SECTION, meta_json.as_bytes());
         if !self.smc_ranges.is_empty() {
             let mut data = Vec::with_capacity(self.smc_ranges.len() * 8);
             for (start, end) in &self.smc_ranges {
                 data.extend_from_slice(&start.to_le_bytes());
                 data.extend_from_slice(&end.to_le_bytes());
             }
-            module.section(&CustomSection {
-                name: Cow::Borrowed("wwt.smc_ranges"),
-                data: Cow::Owned(data),
-            });
+            custom_section(&mut bytes, "wwt.smc_ranges", &data);
         }
         // Per function, in table order (see `Residue`).
-        module.section(&CustomSection {
-            name: Cow::Borrowed(abi::RESIDUE_SECTION),
-            data: Cow::Owned(serde_json::to_vec(&residue).unwrap()),
-        });
+        let residue = serde_json::to_vec(&residue).unwrap();
+        custom_section(&mut bytes, abi::RESIDUE_SECTION, &residue);
         if !traps.is_empty() {
-            let mut data = Vec::with_capacity(4 + traps.len() * 16);
-            data.extend_from_slice(&(traps.len() as u32).to_le_bytes());
-            for t in &traps {
-                let (operand, disp) = match self.code.and_then(|c| mem_operand(c, t.eip)) {
-                    Some((o, d)) => (abi::trap::OPERAND | o, d),
-                    None => (0, 0),
-                };
-                let flags = operand | if t.write { abi::trap::WRITE } else { 0 };
-                data.extend_from_slice(&(entries as u32 + t.at).to_le_bytes());
-                data.extend_from_slice(&(t.eip as u32).to_le_bytes());
-                data.extend_from_slice(&flags.to_le_bytes());
-                data.extend_from_slice(&disp.to_le_bytes());
-            }
-            module.section(&CustomSection {
-                name: Cow::Borrowed(abi::TRAPS_SECTION),
-                data: Cow::Owned(data),
-            });
+            custom_section_header(&mut bytes, abi::TRAPS_SECTION, 4 + traps.len());
+            bytes.extend_from_slice(&((traps.len() / TRAP_ROW) as u32).to_le_bytes());
+            shift_traps(&mut bytes, &traps, code_at);
         }
-        module.finish()
+        bytes
     }
 
-    pub fn gen_function(&self, f: &Function) -> wasm_encoder::Function {
-        self.gen_function_counted(f).0
-    }
-
-    /// The function and the emulation left in it.
-    pub fn gen_function_counted(&self, f: &Function) -> (wasm_encoder::Function, Residue) {
-        let (body, r, _) = self.gen_function_full(f);
-        (body, r)
-    }
-
-    /// The function, the emulation left in it and its trapping accesses.
-    fn gen_function_full(&self, f: &Function) -> (wasm_encoder::Function, Residue, Vec<TrapSite>) {
-        let fixed;
-        let mut osr_reentry = None;
-        // Blocks from here on are made by the passes below, not lifted.
-        let lifted = f.blocks.len();
+    /// Generates the code of `f`, the function after those already in
+    /// `part`. Threads can share `self`, each with a `scratch` and parts of
+    /// its own (`Part::append` joins them). A function that is not needed
+    /// any more is best passed as its own: most are changed first.
+    pub fn generate(&self, mut f: Cow<Function>, scratch: &mut Scratch, part: &mut Part) {
+        assert_eq!(
+            f.mem64, self.cfg.mem64,
+            "function and module memory width differ"
+        );
+        assert_eq!(
+            f.mode == Mode::X64 && f.mem64,
+            self.code64,
+            "function and module code width differ"
+        );
+        let Scratch {
+            cfg,
+            next_cfg,
+            tables,
+        } = scratch;
+        cfg.compute(&f);
         // Where the optimizer kept the state a preemption check writes back.
-        let preempt = opt::preempt_points(f);
-        let irreducible = !reducible::is_reducible(f);
-        let f = if reducible::is_reducible(f) && !self.cfg.osr {
-            f
-        } else {
-            let mut c = f.clone();
-            if !reducible::is_reducible(&c) {
-                reducible::merge_switches(&mut c);
-            }
-            reducible::make_reducible(&mut c);
-            if self.cfg.osr {
-                osr_reentry = crate::osr::add_reentry(&mut c);
-            }
-            fixed = c;
-            &fixed
+        let lifted = Lifted {
+            blocks: f.blocks.len(),
+            preempt: cfg.preempt_points(),
+            irreducible: !cfg.reducible,
         };
-        let a = opt::analyze(f);
-        let mut g = FnGen::new(self, f, &a);
-        g.lifted = lifted;
-        g.preempt = preempt;
-        g.osr_reentry = osr_reentry;
-        g.irreducible = irreducible;
+        if lifted.irreducible {
+            let f = f.to_mut();
+            reducible::merge_switches(f);
+            reducible::make_reducible(f);
+            cfg.compute(f);
+        }
+        tables.regs.read(&f);
+        let mut analysis = None;
+        let mut reentry = None;
+        // Never trade structured code for re-entry.
+        if self.cfg.osr && cfg.reducible {
+            let (headers, a) = osr::headers(&f, cfg, &tables.regs);
+            if headers.is_empty() {
+                analysis = a;
+            } else {
+                let f = f.to_mut();
+                reentry = Some(osr::add_reentry(f, cfg, &headers));
+                tables.regs.reenter(f);
+                next_cfg.compute(f);
+                std::mem::swap(cfg, next_cfg);
+                debug_assert!(cfg.reducible);
+            }
+        }
+        let a = analysis.unwrap_or_else(|| opt::analyze(&f));
+        let mut g = FnGen::new(self, &f, &a, cfg, tables, lifted, reentry);
         g.run();
-        let r = g.residue;
-        let (body, traps) = g.finish();
-        (body, r, traps)
+        g.finish(part);
     }
 }
 
-/// A guest access that relies on the engine's bounds trap (fast mode):
-/// where its load or store instruction starts (from the start of the
-/// function's body, then of the module) and the x86 instruction it belongs
-/// to.
-pub struct TrapSite {
-    pub at: u32,
-    pub eip: u64,
-    pub write: bool,
+fn custom_section(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    custom_section_header(out, name, data.len());
+    out.extend_from_slice(data);
+}
+
+/// Everything before the data of a custom section, with room for `len`
+/// bytes of that.
+fn custom_section_header(out: &mut Vec<u8>, name: &str, len: usize) {
+    let size = leb_len(name.len()) + name.len() + len;
+    out.reserve_exact(1 + leb_len(size) + size);
+    out.push(SectionId::Custom as u8);
+    size.encode(out);
+    name.encode(out);
+}
+
+/// A function's size in IR instructions and terminators.
+fn size(f: &Function) -> usize {
+    f.blocks.iter().map(|b| b.insts.len() + 1).sum()
+}
+
+/// Code of consecutive functions, with what the module says about it.
+#[derive(Default)]
+pub struct Part {
+    /// The functions' entries in the code section, from `start` on.
+    bytes: Vec<u8>,
+    start: usize,
+    residue: Vec<Residue>,
+    /// Rows of `wwt.traps`, their code offsets counted from `start`.
+    traps: Vec<u8>,
+}
+
+/// Length of a row in `wwt.traps`.
+const TRAP_ROW: usize = 16;
+
+/// Appends trap rows for code that starts `by` bytes further on.
+fn shift_traps(out: &mut Vec<u8>, rows: &[u8], by: usize) {
+    for row in rows.as_chunks::<TRAP_ROW>().0 {
+        let at = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        out.extend_from_slice(&(at + by as u32).to_le_bytes());
+        out.extend_from_slice(&row[4..]);
+    }
+}
+
+impl Part {
+    /// Adds the code of `parts`, the functions after those here, in order.
+    pub fn append(&mut self, parts: Vec<Part>) {
+        let more = |len: fn(&Part) -> usize| parts.iter().map(len).sum::<usize>();
+        self.bytes.reserve_exact(more(|p| p.bytes.len()));
+        self.traps.reserve_exact(more(|p| p.traps.len()));
+        for part in parts {
+            let by = self.bytes.len() - self.start;
+            shift_traps(&mut self.traps, &part.traps, by);
+            self.bytes.extend_from_slice(&part.bytes[part.start..]);
+            self.residue.extend(part.residue);
+        }
+    }
+
+    /// Makes room for the next function when it may be missing. `done`,
+    /// `next` and `left` are sizes in IR instructions: of the functions
+    /// generated, of the next one, and of all to come. The room is for all
+    /// of those, at the rate so far: growing by doubling would copy a large
+    /// module several times and leave up to half of its memory unused.
+    fn make_room(&mut self, done: usize, next: usize, left: usize) {
+        const TYPICAL: u64 = 12;
+        let used = (self.bytes.len() - self.start + self.traps.len()) as u64;
+        let room = |insts: usize| {
+            let insts = insts as u64;
+            (used * insts)
+                .checked_div(done as u64)
+                .unwrap_or(TYPICAL * insts) as usize
+        };
+        if self.bytes.capacity() - self.bytes.len() < 2 * room(next) {
+            // The first functions tell the rate for the others.
+            let ahead = room(left.min(next + 16 * done.max(1 << 16)));
+            self.bytes.reserve_exact(ahead + ahead / 16 + room(next));
+        }
+    }
+}
+
+/// Working memory of [`ModuleGen::generate`], reused from one function to
+/// the next.
+#[derive(Default)]
+pub struct Scratch {
+    cfg: Cfg,
+    next_cfg: Cfg,
+    tables: Tables,
+}
+
+/// What code generation needs to know of the function as it was before its
+/// own passes (`reducible`, `osr`).
+struct Lifted {
+    /// The number of blocks: those numbered from here on were added.
+    blocks: usize,
+    /// `opt::preempt_points`, and whether it was irreducible: where its back
+    /// edges' state survived the optimizer.
+    preempt: Vec<bool>,
+    irreducible: bool,
+}
+
+/// A guest access that relies on the engine's bounds trap (fast mode).
+struct TrapSite {
+    /// Where its load or store instruction starts in the function's body.
+    at: usize,
+    /// The x86 instruction it belongs to.
+    eip: u64,
+    write: bool,
 }
 
 /// The memory operand of the 32-bit instruction at `eip`, for `wwt.traps`
@@ -720,15 +898,6 @@ fn leb_len(n: usize) -> usize {
 }
 
 // ---- Function generation ------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Ctx {
-    If,
-    Loop(BlockId),
-    Block(BlockId),
-    /// The dispatch loop of the irreducible fallback.
-    Dispatch,
-}
 
 /// Emulation left in a translated function, counted as emitted (outside
 /// the shared fault blocks, which run only on a fault): what an optimizer
@@ -767,41 +936,100 @@ enum BodyStep {
     RestoreScope { facts: usize, aliases: usize },
 }
 
+/// The state vregs in `mask` that have a home in the CPU struct.
+fn state_vregs(mask: StateMask) -> impl Iterator<Item = V> {
+    let mut left = mask & ALL_STATE & ((1 << NUM_STATE) - 1);
+    std::iter::from_fn(move || {
+        let v = left.trailing_zeros();
+        (left != 0).then(|| {
+            left &= left - 1;
+            v
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+struct BlockState {
+    loop_header: bool,
+    /// Reached by several forward edges or from a jump table: gets a label
+    /// around the code before it.
+    merge: bool,
+    emitted: bool,
+    /// The number of open labels right inside the block's loop and inside
+    /// the label that ends where it starts.
+    loop_label: u32,
+    merge_label: u32,
+    /// The last of the merge blocks it dominates immediately, in reverse
+    /// postorder, and the one before this block in such a list.
+    last_merge: BlockId,
+    previous_merge: BlockId,
+}
+
+/// A guest-limit check that passed: some address in `root + [lo, hi]`
+/// (lo = hi: that one).
+#[derive(Clone, Copy)]
+struct Fact {
+    root: V,
+    lo: u32,
+    hi: u32,
+    /// The root's fact before this one in `facts_tree`, as index + 1.
+    previous: u32,
+}
+
+/// A temporary that equals `root + off + x` for some x in [0, range]
+/// (range = 0: exactly `root + off`).
+#[derive(Clone, Copy)]
+struct Alias {
+    v: V,
+    root: V,
+    off: u32,
+    range: u32,
+}
+
+/// [`FnGen`]'s tables.
+#[derive(Default)]
+struct Tables {
+    /// The function's body so far.
+    out: Vec<u8>,
+    regs: Registers,
+    blocks: Vec<BlockState>,
+    steps: Vec<BodyStep>,
+    trap_sites: Vec<TrapSite>,
+    /// Shared fault blocks: (state mask, fault code), in creation order.
+    fault_blocks: Vec<(StateMask, u32)>,
+    /// The current block's instructions to emit at their use, which has not
+    /// come yet: (vreg, instruction, dirty mask).
+    pending: Vec<(V, u32, StateMask)>,
+    /// Addresses that passed a check. Loads near them skip theirs (see
+    /// `check_covered`). `facts_local` holds any vreg and lasts until the
+    /// end of the block or the vreg's next definition; `facts_tree` holds
+    /// single-definition temporaries and is scoped to the dominator subtree
+    /// being emitted.
+    facts_local: Vec<Fact>,
+    facts_tree: Vec<Fact>,
+    /// Known sums, in the same two scopes: within the current block, and
+    /// between single-definition temporaries.
+    alias: Vec<Alias>,
+    alias_tree: Vec<Alias>,
+}
+
 struct FnGen<'g, 'a> {
     m: &'g ModuleGen<'a>,
-    residue: Residue,
-    /// Trapping accesses (fast mode): the index in `out` of the load or
-    /// store, its x86 address and whether it writes.
-    trap_sites: Vec<(usize, u64, bool)>,
-    /// Emitting a fault block: not counted in `residue`.
-    in_fault: bool,
     f: &'g Function,
     a: &'g Analysis,
-    out: Vec<W<'static>>,
-    /// vreg -> local index.
-    local_of: Vec<u32>,
-    local_types: Vec<ValType>,
-    ctx: Vec<Ctx>,
-    rpo_num: Vec<u32>,
-    idom: Vec<u32>,
-    children: Vec<Vec<BlockId>>,
-    merge: Vec<bool>,
-    loop_header: Vec<bool>,
+    cfg: &'g Cfg,
+    t: &'g mut Tables,
+    residue: Residue,
+    /// Emitting a fault block: not counted in `residue`.
+    in_fault: bool,
     /// Scratch locals.
     tmp_i32: u32,
     /// The thread's call depth before a call (see `call_depth_enter`).
     depth_local: u32,
     /// Labels open at the current point of the body (blocks, loops, ifs).
     open_labels: u32,
-    /// Shared fault blocks: (state mask, fault code), in creation order.
-    fault_blocks: Vec<(StateMask, u32)>,
     /// The faulting instruction's address, for the shared fault blocks.
     fault_eip: u32,
-    /// Uses of each vreg in the function (for stackifying).
-    use_count: Vec<u32>,
-    /// Stackified values not emitted yet: vreg -> (instruction, dirty mask).
-    /// They are emitted where their one use reads them (see `stackify`).
-    pending: Vec<(V, Inst, StateMask)>,
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
     smc_pending: u32,
@@ -819,103 +1047,69 @@ struct FnGen<'g, 'a> {
     /// Scratch address in the memory's address type.
     tmp_ma: u32,
     label_local: u32,
-    /// Blocks numbered from here on were added by code generation's own
-    /// passes (`reducible`, `osr`), not lifted from x86 code.
-    lifted: usize,
-    /// `opt::preempt_points` of the lifted function, and whether it was
-    /// irreducible: where its back edges' state survived the optimizer.
-    preempt: Vec<bool>,
-    osr_reentry: Option<crate::osr::Reentry>,
-    irreducible: bool,
-    emitted: Vec<bool>,
-    /// Addresses whose guest-limit check passed, as (vreg, lo, hi): some
-    /// address in `vreg + [lo, hi]` passed (lo = hi: that one did). Loads
-    /// near them skip the check (see `check_covered`). `facts_local` holds
-    /// any vreg and lasts until the end of the block or the vreg's next
-    /// definition; `facts_tree` holds single-definition temporaries and is
-    /// scoped to the dominator subtree being emitted.
-    facts_local: Vec<(V, u32, u32)>,
-    facts_tree: Vec<(V, u32, u32)>,
-    /// Vregs with one definition, in a block that dominates their uses.
-    def_block: Vec<u32>,
+    lifted: Lifted,
+    osr_reentry: Option<osr::Reentry>,
+    /// Whether blocks nest as in the dominator tree, instead of inside the
+    /// dispatch loop of the irreducible fallback, whose label this is.
     structured: bool,
+    dispatch_label: u32,
     cur_block: BlockId,
-    /// Within the current block, temporaries known to equal `root + off +
-    /// x` for some x in [0, r] (r = 0: exactly `root + off`), as
-    /// (temporary, root, off, r).
-    alias: Vec<(V, V, u32, u32)>,
-    /// The same, between single-definition temporaries, scoped like
-    /// `facts_tree`.
-    alias_tree: Vec<(V, V, u32, u32)>,
     /// Inside a run emitted by `pc_region`: whether this copy rounds x87 results
     /// to 24 bits.
     pc_mode: Option<bool>,
-    /// Constant value of single-definition temporaries defined by a constant.
-    const_of: Vec<Option<u32>>,
-    /// Upper bound of single-definition temporaries' values, where known
-    /// (masks, shifts, zero-extending loads): u32::MAX otherwise.
-    max_of: Vec<u32>,
 }
 
-const UNASSIGNED: u32 = u32::MAX;
-
 impl<'g, 'a> FnGen<'g, 'a> {
-    fn new(m: &'g ModuleGen<'a>, f: &'g Function, a: &'g Analysis) -> Self {
-        let n = f.blocks.len();
+    fn new(
+        m: &'g ModuleGen<'a>,
+        f: &'g Function,
+        a: &'g Analysis,
+        cfg: &'g Cfg,
+        t: &'g mut Tables,
+        lifted: Lifted,
+        osr_reentry: Option<osr::Reentry>,
+    ) -> Self {
+        t.out.clear();
+        t.trap_sites.clear();
+        t.fault_blocks.clear();
+        t.facts_tree.clear();
+        t.alias_tree.clear();
+        debug_assert!(t.pending.is_empty() && t.steps.is_empty());
         let mut g = FnGen {
             m,
-            residue: Residue::default(),
-            trap_sites: Vec::new(),
-            in_fault: false,
             f,
             a,
-            out: vec![],
-            local_of: vec![UNASSIGNED; f.vtypes.len()],
-            local_types: vec![],
-            ctx: vec![],
-            rpo_num: vec![u32::MAX; n],
-            idom: vec![u32::MAX; n],
-            children: vec![vec![]; n],
-            merge: vec![false; n],
-            loop_header: vec![false; n],
+            cfg,
+            t,
+            residue: Residue::default(),
+            in_fault: false,
             tmp_i32: 0,
             depth_local: 0,
             open_labels: 0,
-            fault_blocks: vec![],
             fault_eip: 0,
-            use_count: vec![],
-            pending: vec![],
             tmp_map: 0,
             smc_pending: UNASSIGNED,
-            smc_record: false,
+            smc_record: m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64,
             record_spans: vec![],
             record_span: None,
             code_writable_local: UNASSIGNED,
             tmp_i32b: 0,
             tmp_i64: 0,
-            tmp_i64b: 0,
-            tmp_ma: 0,
+            tmp_i64b: UNASSIGNED,
+            tmp_ma: UNASSIGNED,
             label_local: 0,
-            lifted: n,
-            preempt: vec![],
-            osr_reentry: None,
-            irreducible: false,
-            emitted: vec![false; n],
-            facts_local: vec![],
-            facts_tree: vec![],
-            def_block: vec![],
+            lifted,
+            osr_reentry,
             structured: true,
+            dispatch_label: 0,
             cur_block: 0,
-            alias: vec![],
-            alias_tree: vec![],
             pc_mode: None,
-            const_of: vec![],
-            max_of: vec![],
         };
-        g.local_of[CPU as usize] = 0;
-        g.assign_locals();
+        g.t.regs.assign(f, &a.global);
+        g.bound_values();
+        let occurs = g.t.regs.occurs;
         g.tmp_i32 = g.new_local(ValType::I32);
-        if f.blocks.iter().any(|b| b.term.clobbers_state()) {
+        if occurs.calls {
             g.depth_local = g.new_local(ValType::I32);
         }
         g.fault_eip = g.new_local(m.code_type());
@@ -923,16 +1117,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
             g.smc_pending = g.new_local(ValType::I32);
         }
-        g.smc_record = m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64;
-        let stores = f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i.op {
-            Op::MemCopy { .. } | Op::MemFill { .. } => true,
-            Op::Store { .. }
-            | Op::StoreIf { .. }
-            | Op::AtomicRmw { .. }
-            | Op::AtomicCmpxchg { .. } => !g.smc_record,
-            _ => false,
-        });
-        if m.cfg.smc_checks && stores {
+        if m.cfg.smc_checks && (occurs.range_stores || occurs.stores && !g.smc_record) {
             g.code_writable_local = g.new_local(ValType::I32);
         }
         g.tmp_i32b = g.new_local(ValType::I32);
@@ -940,120 +1125,64 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // Scratch for 64-bit addresses, only in code that has them (keeps
         // 32-bit output unchanged).
         let wide = f.mode == Mode::X64 || m.cfg.mem64;
-        g.tmp_i64b = if wide {
-            g.new_local(ValType::I64)
-        } else {
-            UNASSIGNED
-        };
+        if wide {
+            g.tmp_i64b = g.new_local(ValType::I64);
+        }
         g.label_local = g.new_local(ValType::I32);
-        g.tmp_ma = if wide {
-            g.new_local(m.addr_type())
-        } else {
-            UNASSIGNED
-        };
+        if wide {
+            g.tmp_ma = g.new_local(m.addr_type());
+        }
         g
     }
 
     fn new_local(&mut self, t: ValType) -> u32 {
-        self.local_types.push(t);
-        self.local_types.len() as u32 // param 0 is cpu
+        self.t.regs.locals.add(t)
     }
 
-    /// Gives every vreg a local. Temporaries that live within one block share
-    /// locals (per type) once their last use has passed.
-    fn assign_locals(&mut self) {
-        let f = self.f;
-        // Global vregs (state and cross-block temps) get dedicated locals.
-        let mut block_of: Vec<u32> = vec![u32::MAX; f.vtypes.len()];
-        let mut multi: Vec<bool> = vec![false; f.vtypes.len()];
-        for (bi, b) in f.blocks.iter().enumerate() {
-            let mut touch = |v: V| {
-                let bo = &mut block_of[v as usize];
-                if *bo == u32::MAX {
-                    *bo = bi as u32;
-                } else if *bo != bi as u32 {
-                    multi[v as usize] = true;
-                }
+    /// Appends the function to `part`: its body wrapped in one block per
+    /// fault block, innermost first, with each fault block's code after its
+    /// block's end.
+    fn finish(mut self, part: &mut Part) {
+        let len = self.t.out.len();
+        for k in 0..self.t.fault_blocks.len() {
+            let (mask, code) = self.t.fault_blocks[k];
+            encode::put(&mut self.t.out, &W::End);
+            self.fault_block(mask, code);
+        }
+        encode::put(&mut self.t.out, &W::End);
+        let Tables {
+            out,
+            regs,
+            fault_blocks,
+            trap_sites,
+            ..
+        } = self.t;
+        debug_assert!(trap_sites.last().is_none_or(|s| s.at < len));
+        let locals = &regs.locals.runs;
+        let mut head = Vec::with_capacity(8 + 6 * locals.len() + 2 * fault_blocks.len());
+        locals.len().encode(&mut head);
+        for (n, ty) in locals {
+            n.encode(&mut head);
+            ty.encode(&mut head);
+        }
+        for _ in &*fault_blocks {
+            encode::put(&mut head, &W::Block(BlockType::Empty));
+        }
+        encode::index(&mut part.bytes, (head.len() + out.len()) as u32);
+        part.bytes.extend_from_slice(&head);
+        let body = part.bytes.len() - part.start;
+        part.bytes.extend_from_slice(out);
+        part.residue.push(self.residue);
+        for s in &*trap_sites {
+            let (operand, disp) = match self.m.code.and_then(|c| mem_operand(c, s.eip)) {
+                Some((o, d)) => (abi::trap::OPERAND | o, d),
+                None => (0, 0),
             };
-            for inst in &b.insts {
-                if let Some(d) = inst.dst {
-                    touch(d);
-                }
-                for u in inst.op.uses() {
-                    touch(u);
-                }
-            }
-            for u in b.term.uses() {
-                touch(u);
+            let flags = operand | if s.write { abi::trap::WRITE } else { 0 };
+            for field in [(body + s.at) as u32, s.eip as u32, flags, disp] {
+                part.traps.extend_from_slice(&field.to_le_bytes());
             }
         }
-        for v in 0..f.vtypes.len() {
-            if v as V == CPU || block_of[v] == u32::MAX {
-                continue;
-            }
-            let global = (v as V) < NUM_STATE || multi[v] || self.a.dense[v] != u32::MAX;
-            if global {
-                let l = self.new_local(val_type(f.vtypes[v]));
-                self.local_of[v] = l;
-            }
-        }
-        // Block-local temporaries.
-        let mut pools: HashMap<ValType, Vec<u32>> = HashMap::new();
-        for b in &f.blocks {
-            let mut last_use: HashMap<V, usize> = HashMap::new();
-            for (k, inst) in b.insts.iter().enumerate() {
-                for u in inst.op.uses() {
-                    last_use.insert(u, k);
-                }
-            }
-            let term_k = b.insts.len();
-            for u in b.term.uses() {
-                last_use.insert(u, term_k);
-            }
-            let mut frees: Vec<Vec<(V, ValType)>> = vec![vec![]; b.insts.len() + 1];
-            for (k, inst) in b.insts.iter().enumerate() {
-                // Release locals whose last use was this instruction before
-                // assigning its destination (operands are read first).
-                for (v, t) in std::mem::take(&mut frees[k]) {
-                    pools.entry(t).or_default().push(self.local_of[v as usize]);
-                }
-                if let Some(d) = inst.dst {
-                    if self.local_of[d as usize] == UNASSIGNED {
-                        let t = val_type(f.vtypes[d as usize]);
-                        let l = match pools.entry(t).or_default().pop() {
-                            Some(l) => l,
-                            None => self.new_local(t),
-                        };
-                        self.local_of[d as usize] = l;
-                        let lu = last_use.get(&d).copied().unwrap_or(k);
-                        if lu > k {
-                            frees[lu].push((d, t));
-                        } else {
-                            pools.entry(t).or_default().push(l);
-                        }
-                    }
-                }
-            }
-            for (v, t) in std::mem::take(&mut frees[term_k]) {
-                pools.entry(t).or_default().push(self.local_of[v as usize]);
-            }
-        }
-    }
-
-    fn finish(self) -> (wasm_encoder::Function, Vec<TrapSite>) {
-        let mut func =
-            wasm_encoder::Function::new_with_locals_types(self.local_types.iter().copied());
-        let mut traps = Vec::with_capacity(self.trap_sites.len());
-        let mut sites = self.trap_sites.iter().peekable();
-        for (k, i) in self.out.iter().enumerate() {
-            while let Some(&(_, eip, write)) = sites.next_if(|s| s.0 == k) {
-                let at = func.byte_len() as u32;
-                traps.push(TrapSite { at, eip, write });
-            }
-            func.instruction(i);
-        }
-        func.instruction(&W::End);
-        (func, traps)
     }
 
     fn count(&mut self, event: Event, amount: i32) {
@@ -1116,28 +1245,42 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::End);
     }
 
+    #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
         match i {
             W::Block(_) | W::Loop(_) | W::If(_) => self.open_labels += 1,
             W::End => self.open_labels -= 1,
             _ => {}
         }
-        self.out.push(i);
+        encode::put(&mut self.t.out, &i);
+    }
+
+    fn local_of(&self, v: V) -> u32 {
+        self.t.regs.vregs[v as usize].local
     }
 
     fn get(&mut self, v: V) {
-        if let Some(i) = self.pending.iter().position(|&(p, _, _)| p == v) {
-            let (_, inst, dirty) = self.pending.remove(i);
-            self.inst_value(&inst, dirty, true);
-            return;
+        if !self.t.pending.is_empty() {
+            if let Some((k, dirty)) = self.take_pending(v) {
+                let block = &self.f.blocks[self.cur_block as usize];
+                self.inst_value(&block.insts[k], dirty, true);
+                return;
+            }
         }
-        let l = self.local_of[v as usize];
+        let l = self.local_of(v);
         debug_assert!(l != UNASSIGNED, "vreg {v} has no local");
         self.emit(W::LocalGet(l));
     }
 
+    /// Removes a stackified value: its instruction and dirty mask.
+    fn take_pending(&mut self, v: V) -> Option<(usize, StateMask)> {
+        let i = self.t.pending.iter().position(|p| p.0 == v)?;
+        let (_, k, dirty) = self.t.pending.remove(i);
+        Some((k as usize, dirty))
+    }
+
     fn set(&mut self, v: V) {
-        let l = self.local_of[v as usize];
+        let l = self.local_of(v);
         self.emit(W::LocalSet(l));
     }
 
@@ -1145,11 +1288,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     fn sync(&mut self, mask: StateMask) {
         let (mut stores, mut flags) = (0, 0);
-        for v in 0..NUM_STATE {
-            if mask >> v & 1 == 0 || v == CPU {
-                continue;
-            }
-            if self.local_of[v as usize] == UNASSIGNED {
+        for v in state_vregs(mask) {
+            if self.local_of(v) == UNASSIGNED {
                 continue;
             }
             stores += 1;
@@ -1177,11 +1317,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     fn reload(&mut self, mask: StateMask) {
         let mut loads = 0;
-        for v in 0..NUM_STATE {
-            if mask >> v & 1 == 0 || v == CPU {
-                continue;
-            }
-            if self.local_of[v as usize] == UNASSIGNED {
+        for v in state_vregs(mask) {
+            if self.local_of(v) == UNASSIGNED {
                 continue;
             }
             if !self.in_fault {
@@ -1284,14 +1421,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// address/info value must already be in `fault_info()`.
     fn raise(&mut self, mask: StateMask, code: u32, eip: u64) {
         let k = match self
+            .t
             .fault_blocks
             .iter()
             .position(|&(m, c)| m == mask && c == code)
         {
             Some(k) => k,
             None => {
-                self.fault_blocks.push((mask, code));
-                self.fault_blocks.len() - 1
+                self.t.fault_blocks.push((mask, code));
+                self.t.fault_blocks.len() - 1
             }
         } as u32;
         self.code_const(eip);
@@ -1412,7 +1550,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// frames unwind to the dispatch loop, which calls it from there (the
     /// state is written back and the return address is on the guest
     /// stack). Deep guest recursion then fits the WebAssembly stack.
-    fn call_depth_enter(&mut self, target: CallTarget) {
+    fn call_depth_enter(&mut self, target: &CallTarget) {
         let d = self.depth_local;
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::CALL_DEPTH, 2)));
@@ -1421,8 +1559,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32GeU);
         self.emit(W::If(BlockType::Empty));
         match target {
-            CallTarget::Direct(addr) => self.code_const(addr),
-            CallTarget::Indirect(v) => self.get_code(v),
+            CallTarget::Direct(addr) => self.code_const(*addr),
+            CallTarget::Indirect(v) => self.get_code(*v),
         }
         self.emit(W::Return);
         self.emit(W::End);
@@ -1468,228 +1606,135 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     fn run(&mut self) {
         let f = self.f;
-        let order = f.rpo();
-        for (i, &b) in order.iter().enumerate() {
-            self.rpo_num[b as usize] = i as u32;
-        }
-        let preds = f.predecessors();
-        self.compute_dominators(&order, &preds);
-        // Loop headers, merge nodes and reducibility.
-        let mut reducible = true;
-        for &b in &order {
-            for &p in &preds[b as usize] {
-                if self.rpo_num[p as usize] == u32::MAX {
-                    continue;
-                }
-                if self.rpo_num[p as usize] >= self.rpo_num[b as usize] {
-                    self.loop_header[b as usize] = true;
-                    if !self.dominates(b, p) {
-                        reducible = false;
-                    }
-                }
-            }
-            let fwd = preds[b as usize]
-                .iter()
-                .filter(|&&p| {
-                    self.rpo_num[p as usize] != u32::MAX
-                        && self.rpo_num[p as usize] < self.rpo_num[b as usize]
-                })
-                .count();
-            if fwd >= 2 {
-                self.merge[b as usize] = true;
-            }
-            if let Term::Switch { targets, .. } = &f.blocks[b as usize].term {
-                for &t in targets {
-                    self.merge[t as usize] = true;
-                }
-            }
-        }
-        for &b in &order {
-            let d = self.idom[b as usize];
-            if b != 0 && d != u32::MAX {
-                self.children[d as usize].push(b);
-            }
-        }
-        // Temporaries with a single definition (state vregs have many).
-        let mut defs = vec![0u32; f.vtypes.len()];
-        self.def_block = vec![u32::MAX; f.vtypes.len()];
-        for (bi, b) in f.blocks.iter().enumerate() {
-            for inst in &b.insts {
-                if let Some(d) = inst.dst {
-                    defs[d as usize] += 1;
-                    self.def_block[d as usize] = bi as u32;
-                }
-            }
-        }
-        for v in 0..f.vtypes.len() {
-            if v < NUM_STATE as usize || defs[v] != 1 {
-                self.def_block[v] = u32::MAX;
-            }
-        }
-        self.use_count = vec![0; f.vtypes.len()];
-        for b in &f.blocks {
-            for inst in &b.insts {
-                for u in inst.op.uses() {
-                    self.use_count[u as usize] += 1;
-                }
-            }
-            for u in b.term.uses() {
-                self.use_count[u as usize] += 1;
-            }
-        }
-        self.const_of = vec![None; f.vtypes.len()];
-        for b in &f.blocks {
-            for inst in &b.insts {
-                if let (Some(d), Op::Const(c)) = (inst.dst, &inst.op) {
-                    if self.def_block[d as usize] != u32::MAX && f.vtypes[d as usize] == Ty::I32 {
-                        self.const_of[d as usize] = Some(*c as u32);
-                    }
-                }
-            }
-        }
-        self.compute_max_of(&order);
+        self.find_labels();
         self.count(Event::Entry, 1);
         self.smc_poll(f.entry);
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
         self.refresh_code_writable();
-        if reducible {
-            self.emit_body(&mut vec![BodyStep::Block(0)]);
+        if self.cfg.reducible {
+            self.t.steps.push(BodyStep::Block(0));
+            self.emit_body();
         } else {
             self.structured = false;
-            self.dispatch_loop(&order);
+            self.dispatch_loop();
         }
         self.emit(W::Unreachable);
-        // Wrap the body in one block per fault block, innermost first, with
-        // each fault block's code after its block's end.
-        let body = std::mem::take(&mut self.out);
-        let n = self.fault_blocks.len();
-        for s in &mut self.trap_sites {
-            s.0 += n;
-        }
-        self.out = Vec::with_capacity(body.len() + n * 32);
-        for _ in 0..n {
-            self.out.push(W::Block(BlockType::Empty));
-        }
-        self.out.extend(body);
-        for (mask, code) in self.fault_blocks.clone() {
-            self.out.push(W::End);
-            self.fault_block(mask, code);
-        }
     }
 
-    fn compute_dominators(&mut self, order: &[BlockId], preds: &[Vec<BlockId>]) {
-        self.idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in order.iter().skip(1) {
-                let mut new: u32 = u32::MAX;
-                for &p in &preds[b as usize] {
-                    if self.idom[p as usize] == u32::MAX {
-                        continue;
-                    }
-                    new = if new == u32::MAX {
-                        p
-                    } else {
-                        self.intersect(p, new)
-                    };
+    /// Finds the loop headers and merge blocks.
+    fn find_labels(&mut self) {
+        let cfg = self.cfg;
+        let blocks = &mut self.t.blocks;
+        blocks.clear();
+        blocks.resize(
+            self.f.blocks.len(),
+            BlockState {
+                loop_header: false,
+                merge: false,
+                emitted: false,
+                loop_label: 0,
+                merge_label: 0,
+                last_merge: NO_BLOCK,
+                previous_merge: NO_BLOCK,
+            },
+        );
+        for (i, &b) in cfg.order.iter().enumerate() {
+            let mut forward = 0;
+            for &p in cfg.predecessors(b) {
+                match cfg.number(p) {
+                    n if (n as usize) < i => forward += 1,
+                    _ => blocks[b as usize].loop_header |= cfg.is_reachable(p),
                 }
-                if new != self.idom[b as usize] {
-                    self.idom[b as usize] = new;
-                    changed = true;
+            }
+            blocks[b as usize].merge |= forward >= 2;
+            if let Term::Switch { targets, .. } = &self.f.blocks[b as usize].term {
+                for &t in targets {
+                    blocks[t as usize].merge = true;
                 }
             }
         }
-    }
-
-    fn intersect(&self, mut a: u32, mut b: u32) -> u32 {
-        while a != b {
-            while self.rpo_num[a as usize] > self.rpo_num[b as usize] {
-                a = self.idom[a as usize];
-            }
-            while self.rpo_num[b as usize] > self.rpo_num[a as usize] {
-                b = self.idom[b as usize];
+        for &b in &cfg.order[1..] {
+            if blocks[b as usize].merge {
+                let d = cfg.idom(b) as usize;
+                blocks[b as usize].previous_merge = blocks[d].last_merge;
+                blocks[d].last_merge = b;
             }
         }
-        a
     }
 
-    fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
-        loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            let d = self.idom[b as usize];
-            if d == u32::MAX || d == b {
-                return false;
-            }
-            b = d;
-        }
-    }
-
-    fn emit_body(&mut self, steps: &mut Vec<BodyStep>) {
+    fn emit_body(&mut self) {
         // Keep pending control flow on the heap: a deep dominator tree can
         // exhaust the browser's Wasm call stack during translation.
-        while let Some(step) = steps.pop() {
+        while let Some(step) = self.t.steps.pop() {
             match step {
-                BodyStep::Block(x) => self.enter_block(x, steps),
-                BodyStep::Branch(src, tgt) => self.do_branch(src, tgt, steps),
+                BodyStep::Block(x) => self.enter_block(x),
+                BodyStep::Branch(src, tgt) => self.do_branch(src, tgt),
                 BodyStep::Else => self.emit(W::Else),
-                BodyStep::End => {
-                    self.ctx.pop();
-                    self.emit(W::End);
-                }
-                BodyStep::RestoreScope { facts, aliases } => {
-                    self.facts_tree.truncate(facts);
-                    self.alias_tree.truncate(aliases);
-                }
+                BodyStep::End => self.emit(W::End),
+                BodyStep::RestoreScope { facts, aliases } => self.restore_scope(facts, aliases),
             }
         }
     }
 
-    fn enter_block(&mut self, x: BlockId, steps: &mut Vec<BodyStep>) {
-        assert!(!self.emitted[x as usize], "block emitted twice");
-        self.emitted[x as usize] = true;
-        // Facts established in x hold through its dominated descendants.
-        steps.push(BodyStep::RestoreScope {
-            facts: self.facts_tree.len(),
-            aliases: self.alias_tree.len(),
-        });
-        if self.loop_header[x as usize] {
-            self.emit(W::Loop(BlockType::Empty));
-            self.ctx.push(Ctx::Loop(x));
-            steps.push(BodyStep::End);
+    /// Forgets the facts and aliases of the tree scope after the first
+    /// `facts` and `aliases`.
+    fn restore_scope(&mut self, facts: usize, aliases: usize) {
+        for fact in self.t.facts_tree.drain(facts..).rev() {
+            self.t.regs.vregs[fact.root as usize].fact = fact.previous;
         }
-        let mut merges: Vec<BlockId> = self.children[x as usize]
-            .iter()
-            .copied()
-            .filter(|&c| self.merge[c as usize])
-            .collect();
-        merges.sort_by_key(|&c| std::cmp::Reverse(self.rpo_num[c as usize]));
-        // Open the merge labels outside-in. Each target is visited after
-        // closing its label, with the innermost target visited first.
-        for y in merges {
-            self.emit(W::Block(BlockType::Empty));
-            self.ctx.push(Ctx::Block(y));
-            steps.push(BodyStep::Block(y));
-            steps.push(BodyStep::End);
+        for alias in self.t.alias_tree.drain(aliases..) {
+            self.t.regs.vregs[alias.v as usize].alias = 0;
         }
-        self.block_body(x);
-        self.terminator(x, steps);
     }
 
-    fn label(&self, c: Ctx) -> u32 {
-        let pos = self
-            .ctx
-            .iter()
-            .rposition(|&x| x == c)
-            .unwrap_or_else(|| panic!("label {c:?} not in context"));
-        (self.ctx.len() - 1 - pos) as u32
+    fn enter_block(&mut self, x: BlockId) {
+        let state = &mut self.t.blocks[x as usize];
+        assert!(!state.emitted, "block emitted twice");
+        state.emitted = true;
+        let (loop_header, mut merge) = (state.loop_header, state.last_merge);
+        // Facts established in x hold through its dominated descendants.
+        self.t.steps.push(BodyStep::RestoreScope {
+            facts: self.t.facts_tree.len(),
+            aliases: self.t.alias_tree.len(),
+        });
+        if loop_header {
+            self.emit(W::Loop(BlockType::Empty));
+            self.t.blocks[x as usize].loop_label = self.open_labels;
+            self.t.steps.push(BodyStep::End);
+        }
+        // Open the merge labels outside-in, last in reverse postorder first.
+        // Each target is visited after closing its label, with the innermost
+        // target visited first.
+        while merge != NO_BLOCK {
+            self.emit(W::Block(BlockType::Empty));
+            let state = &mut self.t.blocks[merge as usize];
+            state.merge_label = self.open_labels;
+            self.t.steps.push(BodyStep::Block(merge));
+            self.t.steps.push(BodyStep::End);
+            merge = state.previous_merge;
+        }
+        self.block_body(x);
+        self.terminator(x);
+    }
+
+    /// Whether an edge from `src` to `tgt` does not go forward.
+    fn retreats(&self, src: BlockId, tgt: BlockId) -> bool {
+        self.cfg.number(tgt) <= self.cfg.number(src)
+    }
+
+    /// The label to branch to for the edge from `src` to `tgt`, which is a
+    /// loop header or a merge block.
+    fn label(&self, src: BlockId, tgt: BlockId) -> u32 {
+        let state = &self.t.blocks[tgt as usize];
+        let opened = if self.retreats(src, tgt) {
+            state.loop_label
+        } else {
+            state.merge_label
+        };
+        assert!(opened != 0, "no label for the edge from {src} to {tgt}");
+        self.open_labels - opened
     }
 
     /// At a loop's back edge: once the thread's slice deadline has passed,
@@ -1711,7 +1756,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
         self.emit(W::I32GeU);
         self.emit(W::If(BlockType::Empty));
-        self.ctx.push(Ctx::If);
         self.sync(dirty);
         self.emit(W::LocalGet(0));
         self.code_const(resume);
@@ -1725,7 +1769,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::Return);
         self.emit(W::End);
         self.refresh_code_writable();
-        self.ctx.pop();
         self.emit(W::End);
     }
 
@@ -1754,15 +1797,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
         } else {
             src as usize
         };
-        if lifted_src < self.lifted {
-            if !self.preempt.get(lifted_src).copied().unwrap_or(false)
-                || (tgt as usize >= self.lifted && Some(tgt) != moved_entry)
+        if lifted_src < self.lifted.blocks {
+            if !self.lifted.preempt[lifted_src]
+                || (tgt as usize >= self.lifted.blocks && Some(tgt) != moved_entry)
             {
                 return None;
             }
             return Some(self.f.blocks[tgt as usize].addr);
         }
-        let setter = self.irreducible
+        let setter = self.lifted.irreducible
             && matches!(s.term, Term::Jump(t) if t == tgt)
             && matches!(
                 s.insts.as_slice(),
@@ -1776,41 +1819,40 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn dispatch_branch(&mut self, src: BlockId, tgt: BlockId) {
-        if self.rpo_num[tgt as usize] <= self.rpo_num[src as usize] {
+        if self.retreats(src, tgt) {
             self.preempt_check(src, tgt);
         }
         self.emit(W::I32Const(tgt as i32));
         self.emit(W::LocalSet(self.label_local));
-        let l = self.label(Ctx::Dispatch);
-        self.emit(W::Br(l));
+        self.emit(W::Br(self.open_labels - self.dispatch_label));
     }
 
-    fn do_branch(&mut self, src: BlockId, tgt: BlockId, steps: &mut Vec<BodyStep>) {
-        if self.ctx.contains(&Ctx::Dispatch) {
+    fn do_branch(&mut self, src: BlockId, tgt: BlockId) {
+        if !self.structured {
             self.dispatch_branch(src, tgt);
-        } else if self.rpo_num[tgt as usize] <= self.rpo_num[src as usize] {
+        } else if self.retreats(src, tgt) {
             self.preempt_check(src, tgt);
-            let l = self.label(Ctx::Loop(tgt));
-            self.emit(W::Br(l));
-        } else if self.merge[tgt as usize] {
-            let l = self.label(Ctx::Block(tgt));
-            self.emit(W::Br(l));
+            self.emit(W::Br(self.label(src, tgt)));
+        } else if self.t.blocks[tgt as usize].merge {
+            self.emit(W::Br(self.label(src, tgt)));
         } else {
-            steps.push(BodyStep::Block(tgt));
+            self.t.steps.push(BodyStep::Block(tgt));
         }
     }
 
     /// A non-merge successor whose code always leaves the function.
     fn is_dead_end(&self, src: BlockId, b: BlockId) -> bool {
-        !self.ctx.contains(&Ctx::Dispatch)
-            && !self.merge[b as usize]
-            && !self.loop_header[b as usize]
-            && self.rpo_num[b as usize] > self.rpo_num[src as usize]
-            && self.f.blocks[b as usize].term.successors().is_empty()
+        let state = &self.t.blocks[b as usize];
+        self.structured
+            && !state.merge
+            && !state.loop_header
+            && !self.retreats(src, b)
+            && self.cfg.successors(b).is_empty()
     }
 
-    fn terminator(&mut self, x: BlockId, steps: &mut Vec<BodyStep>) {
-        let blk = &self.f.blocks[x as usize];
+    fn terminator(&mut self, x: BlockId) {
+        let f = self.f;
+        let blk = &f.blocks[x as usize];
         let dirty = self.a.dirty_end[x as usize] & opt::term_sync(self.f, x);
         if self
             .osr_reentry
@@ -1821,10 +1863,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // point RESUME is still clear and blk.addr is the x86 loop header.
             self.preempt_at(blk.addr, self.a.dirty_end[x as usize]);
         }
-        match blk.term.clone() {
-            Term::Jump(t) => self.do_branch(x, t, steps),
-            Term::Branch { t, f, .. } if t == f => self.do_branch(x, t, steps),
+        match &blk.term {
+            Term::Jump(t) => self.do_branch(x, *t),
+            Term::Branch { t, f, .. } if t == f => self.do_branch(x, *t),
             Term::Branch { cond, t, f } => {
+                let (cond, t, f) = (*cond, *t, *f);
                 let dead_end = if self.is_dead_end(x, t) {
                     Some((t, f))
                 } else if self.is_dead_end(x, f) {
@@ -1837,15 +1880,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(W::I32Eqz);
                 }
                 self.emit(W::If(BlockType::Empty));
-                self.ctx.push(Ctx::If);
                 if let Some((first, next)) = dead_end {
-                    steps.extend([
+                    self.t.steps.extend([
                         BodyStep::Branch(x, next),
                         BodyStep::End,
                         BodyStep::Block(first),
                     ]);
                 } else {
-                    steps.extend([
+                    self.t.steps.extend([
                         BodyStep::End,
                         BodyStep::Branch(x, f),
                         BodyStep::Else,
@@ -1858,51 +1900,39 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 targets,
                 fallback,
             } => {
-                self.get(index);
+                self.get(*index);
                 self.emit(W::I32Const(targets.len() as i32));
                 self.emit(W::I32LtU);
                 self.emit(W::If(BlockType::Empty));
-                self.ctx.push(Ctx::If);
-                if self.ctx.contains(&Ctx::Dispatch) {
+                if self.structured {
+                    let labels: Vec<u32> = targets.iter().map(|&t| self.label(x, t)).collect();
+                    self.get(*index);
+                    let default = labels[0];
+                    self.emit(W::BrTable(Cow::Owned(labels), default));
+                } else {
                     // Irreducible fallback: set the label from a table.
                     for (k, &t) in targets.iter().enumerate() {
-                        self.get(index);
+                        self.get(*index);
                         self.emit(W::I32Const(k as i32));
                         self.emit(W::I32Eq);
                         self.emit(W::If(BlockType::Empty));
-                        self.ctx.push(Ctx::If);
                         self.dispatch_branch(x, t);
-                        self.ctx.pop();
                         self.emit(W::End);
                     }
-                } else {
-                    let labels: Vec<u32> = targets
-                        .iter()
-                        .map(|&t| {
-                            if self.rpo_num[t as usize] <= self.rpo_num[x as usize] {
-                                self.label(Ctx::Loop(t))
-                            } else {
-                                self.label(Ctx::Block(t))
-                            }
-                        })
-                        .collect();
-                    self.get(index);
-                    let default = labels[0];
-                    self.emit(W::BrTable(Cow::Owned(labels), default));
                 }
-                self.ctx.pop();
                 self.emit(W::End);
                 self.sync(dirty);
-                self.get_code(fallback);
+                self.get_code(*fallback);
                 let t = self.tmp_code();
                 self.emit(W::LocalSet(t));
                 self.call_lookup(t, true);
             }
             Term::Call { target, ret, cont } => {
+                let (ret, cont) = (*ret, *cont);
                 self.sync(dirty);
-                self.call_depth_enter(target.clone());
+                self.call_depth_enter(target);
                 match target {
-                    CallTarget::Direct(addr) => match self.m.direct_target(addr) {
+                    CallTarget::Direct(addr) => match self.m.direct_target(*addr) {
                         Some(fi) => {
                             self.count(Event::DirectCall, 1);
                             self.residue.calls += 1;
@@ -1910,7 +1940,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                             self.emit(W::Call(fi));
                         }
                         None => {
-                            self.code_const(addr);
+                            self.code_const(*addr);
                             let t = self.tmp_code();
                             self.emit(W::LocalSet(t));
                             self.count(Event::ExternalCall, 1);
@@ -1918,7 +1948,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         }
                     },
                     CallTarget::Indirect(v) => {
-                        self.get_code(v);
+                        self.get_code(*v);
                         let t = self.tmp_code();
                         self.emit(W::LocalSet(t));
                         self.count(Event::IndirectCall, 1);
@@ -1942,9 +1972,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
                 self.reload(live);
                 self.refresh_code_writable();
-                self.do_branch(x, cont, steps);
+                self.do_branch(x, cont);
             }
             Term::Exit(addr) => {
+                let addr = *addr;
                 // Demand translation can split a loop across modules at a
                 // known code entry. Its backward exit is still a back edge.
                 if addr <= blk.addr {
@@ -1967,12 +1998,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Term::Ret(v) => {
                 self.count(Event::Return, 1);
                 self.sync(dirty);
-                self.get_code(v);
+                self.get_code(*v);
                 self.emit(W::Return);
             }
             Term::JmpInd(v) => {
                 self.sync(dirty);
-                self.get_code(v);
+                self.get_code(*v);
                 let t = self.tmp_code();
                 self.emit(W::LocalSet(t));
                 self.call_lookup(t, true);
@@ -1980,7 +2011,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Term::Fault { code, eip } => {
                 self.emit(W::I32Const(0));
                 self.set_fault_info(Ty::I32);
-                self.raise(dirty, code, eip);
+                self.raise(dirty, *code, *eip);
             }
             Term::Native(n) => {
                 self.sync(dirty);
@@ -1998,7 +2029,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.sync(dirty);
                 self.emit(W::LocalGet(0));
                 for a in args {
-                    self.emit(W::I32Const(a as i32));
+                    self.emit(W::I32Const(*a as i32));
                 }
                 self.emit(W::Call(self.m.native_func_index(name)));
                 self.emit(W::LocalTee(self.tmp_i32));
@@ -2007,7 +2038,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::Return);
                 self.emit(W::End);
                 self.refresh_code_writable();
-                self.do_branch(x, fallback, steps);
+                self.do_branch(x, *fallback);
             }
             Term::None => self.emit(W::Unreachable),
         }
@@ -2015,45 +2046,32 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Fallback for irreducible control flow: a loop around a `br_table` on
     /// a label variable.
-    fn dispatch_loop(&mut self, order: &[BlockId]) {
-        let n = order.len();
+    fn dispatch_loop(&mut self) {
+        let order = &self.cfg.order;
         self.emit(W::I32Const(0));
         self.emit(W::LocalSet(self.label_local));
         self.emit(W::Loop(BlockType::Empty));
-        self.ctx.push(Ctx::Dispatch);
-        // Map block ids to dense case numbers.
-        let mut case_of = vec![u32::MAX; self.f.blocks.len()];
-        for (k, &b) in order.iter().enumerate() {
-            case_of[b as usize] = k as u32;
-        }
-        for _ in 0..n {
+        self.dispatch_label = self.open_labels;
+        for _ in order {
             self.emit(W::Block(BlockType::Empty));
-            self.ctx.push(Ctx::If);
         }
-        // label -> case: br_table indexes by block id.
-        let nb = self.f.blocks.len();
-        let table: Vec<u32> = (0..nb)
-            .map(|b| {
-                let c = case_of[b];
-                if c == u32::MAX {
-                    0
-                } else {
-                    c
-                }
+        // label -> case: br_table indexes by block id, the cases are in
+        // reverse postorder.
+        let table: Vec<u32> = (0..self.f.blocks.len() as BlockId)
+            .map(|b| match self.cfg.number(b) {
+                u32::MAX => 0,
+                case => case,
             })
             .collect();
         self.emit(W::LocalGet(self.label_local));
         self.emit(W::BrTable(Cow::Owned(table), 0));
-        let mut steps = Vec::new();
         for &b in order {
-            self.ctx.pop();
             self.emit(W::End);
-            self.emitted[b as usize] = true;
+            self.t.blocks[b as usize].emitted = true;
             self.block_body(b);
-            self.terminator(b, &mut steps);
-            self.emit_body(&mut steps);
+            self.terminator(b);
+            self.emit_body();
         }
-        self.ctx.pop();
         self.emit(W::End);
     }
 
@@ -2062,30 +2080,30 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn block_body(&mut self, b: BlockId) {
         let f = self.f;
         let blk = &f.blocks[b as usize];
-        let trace = opt::dirty_trace(blk, self.a.dirty_in[b as usize]);
-        self.facts_local.clear();
-        self.alias.clear();
+        // Dirty state before the current instruction, as in
+        // `opt::dirty_trace`.
+        let mut dirty = self.a.dirty_in[b as usize];
+        self.t.facts_local.clear();
+        self.t.alias.clear();
         self.cur_block = b;
-        let deferred = self.stackify(blk);
-        self.record_spans = if self.smc_record {
-            self.record_spans(blk)
+        if self.smc_record {
+            self.record_spans = self.record_spans(blk);
+        }
+        let regions = if self.t.regs.occurs.rounds {
+            self.pc_regions(blk)
         } else {
             vec![]
         };
-        let regions = self.pc_regions(blk);
         let mut next = regions.iter().peekable();
         let mut k = 0;
         while k < blk.insts.len() {
-            if let Some(&&(first, last, single)) = next.peek() {
-                if first == k {
-                    next.next();
-                    self.pc_region(blk, &trace, &deferred, first, last, single);
-                    k = last + 1;
-                    continue;
-                }
+            if let Some(&(first, last, single)) = next.next_if(|r| r.0 == k) {
+                dirty = self.pc_region(blk, dirty, first, last, single);
+                k = last + 1;
+            } else {
+                dirty = self.block_inst(blk, k, dirty);
+                k += 1;
             }
-            self.block_inst(blk, k, &trace, &deferred);
-            k += 1;
         }
     }
 
@@ -2152,16 +2170,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             let Some(d) = inst.dst else { continue };
             let sum = match inst.op {
                 Op::Copy(x) => Some((x, 0)),
-                Op::Bin(BinOp::I32Add, x, y) => {
-                    match (self.const_of[x as usize], self.const_of[y as usize]) {
-                        (_, Some(c)) => Some((x, c)),
-                        (Some(c), _) => Some((y, c)),
-                        _ => None,
-                    }
-                }
-                Op::Bin(BinOp::I32Sub, x, y) => {
-                    self.const_of[y as usize].map(|c| (x, c.wrapping_neg()))
-                }
+                Op::Bin(BinOp::I32Add, x, y) => match (self.const_of(x), self.const_of(y)) {
+                    (_, Some(c)) => Some((x, c)),
+                    (Some(c), _) => Some((y, c)),
+                    _ => None,
+                },
+                Op::Bin(BinOp::I32Sub, x, y) => self.const_of(y).map(|c| (x, c.wrapping_neg())),
                 _ => None,
             };
             let sum = sum.map(|(v, c)| {
@@ -2191,47 +2205,64 @@ impl<'g, 'a> FnGen<'g, 'a> {
         spans
     }
 
-    fn block_inst(&mut self, blk: &Block, k: usize, trace: &[StateMask], deferred: &[bool]) {
+    /// Emits instruction `k` of `blk` or leaves it to its use. Returns the
+    /// dirty state after it.
+    fn block_inst(&mut self, blk: &Block, k: usize, dirty: StateMask) -> StateMask {
         let inst = &blk.insts[k];
         self.record_span = self.record_spans.get(k).copied().flatten();
-        if deferred[k] {
-            self.pending
-                .push((inst.dst.unwrap(), inst.clone(), trace[k]));
+        if self.t.regs.is_deferred(self.cur_block, k) {
+            self.t.pending.push((inst.dst.unwrap(), k as u32, dirty));
         } else {
-            self.inst(inst, trace[k]);
+            self.inst_value(inst, dirty, false);
         }
-        if let Some(d) = inst.dst {
-            // Facts and aliases about the old value of `d` are void.
-            self.facts_local.retain(|&(v, _, _)| v != d);
-            self.alias.retain(|&(t, r, _, _)| t != d && r != d);
-            if let Op::Bin(BinOp::I32Add, x, y) = inst.op {
-                let c = (self.const_of[y as usize], self.const_of[x as usize]);
-                let (mx, my) = (self.max_of[x as usize], self.max_of[y as usize]);
-                let (root, off, r) = match c {
-                    (Some(c), _) => self.resolve(x, c),
-                    (None, Some(c)) => self.resolve(y, c),
-                    // A base plus a small index (an interpreter's
-                    // operand field, a byte table lookup).
-                    _ if my <= MAX_INDEX && mx > MAX_INDEX => {
-                        let (root, off, r) = self.resolve(x, 0);
-                        (root, off, r.saturating_add(my))
-                    }
-                    _ if mx <= MAX_INDEX && my > MAX_INDEX => {
-                        let (root, off, r) = self.resolve(y, 0);
-                        (root, off, r.saturating_add(mx))
-                    }
-                    _ => (d, 0, 0),
+        let Some(d) = inst.dst else { return dirty };
+        // Facts and aliases about the old value of `d` are void. A temporary
+        // of this block with one definition had none.
+        if self.t.regs.vregs[d as usize].global || !self.has_one_def(d) {
+            self.t.facts_local.retain(|f| f.root != d);
+            self.t.alias.retain(|a| a.v != d && a.root != d);
+        }
+        if let Op::Bin(BinOp::I32Add, x, y) = inst.op {
+            let bound = |v: V| self.t.regs.vregs[v as usize].max;
+            let (root, off, range) = match (self.const_of(y), self.const_of(x)) {
+                (Some(c), _) => self.resolve(x, c),
+                (None, Some(c)) => self.resolve(y, c),
+                // A base plus a small index (an interpreter's
+                // operand field, a byte table lookup).
+                _ if bound(y) <= MAX_INDEX && bound(x) > MAX_INDEX => {
+                    let (root, off, range) = self.resolve(x, 0);
+                    (root, off, range.saturating_add(bound(y)))
+                }
+                _ if bound(x) <= MAX_INDEX && bound(y) > MAX_INDEX => {
+                    let (root, off, range) = self.resolve(y, 0);
+                    (root, off, range.saturating_add(bound(x)))
+                }
+                _ => (d, 0, 0),
+            };
+            if root != d && range <= MAX_INDEX {
+                let alias = Alias {
+                    v: d,
+                    root,
+                    off,
+                    range,
                 };
-                if root != d && r <= MAX_INDEX {
-                    let temp = |v: V| self.def_block[v as usize] != u32::MAX;
-                    if self.structured && temp(d) && temp(root) {
-                        self.alias_tree.push((d, root, off, r));
-                    } else {
-                        self.alias.push((d, root, off, r));
-                    }
+                if self.structured && self.has_one_def(d) && self.has_one_def(root) {
+                    self.t.alias_tree.push(alias);
+                    self.t.regs.vregs[d as usize].alias = self.t.alias_tree.len() as u32;
+                } else {
+                    self.t.alias.push(alias);
                 }
             }
         }
+        dirty | opt::state_bit(d) & ALL_STATE
+    }
+
+    fn has_one_def(&self, v: V) -> bool {
+        self.t.regs.vregs[v as usize].def_block != NO_BLOCK
+    }
+
+    fn const_of(&self, v: V) -> Option<u32> {
+        self.t.regs.vregs[v as usize].value
     }
 
     /// Runs of x87 results in `blk` whose precision-control tests all read one
@@ -2249,7 +2280,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             let Op::Bin(BinOp::I32And, x, c) = blk.insts[a].op else {
                 return None;
             };
-            (self.const_of[c as usize] == Some(0x300)).then_some((x, a))
+            (self.const_of(c) == Some(0x300)).then_some((x, a))
         };
         let mut out = vec![];
         // (first, last, first test, control word, count)
@@ -2293,33 +2324,32 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn pc_region(
         &mut self,
         blk: &Block,
-        trace: &[StateMask],
-        deferred: &[bool],
+        dirty: StateMask,
         first: usize,
         last: usize,
         single: V,
-    ) {
+    ) -> StateMask {
         self.get(single);
         self.emit(W::If(BlockType::Empty));
-        let facts = (self.facts_local.clone(), self.facts_tree.clone());
-        let aliases = (self.alias.clone(), self.alias_tree.clone());
-        let pending = self.pending.clone();
+        let (facts, aliases) = (self.t.facts_local.clone(), self.t.alias.clone());
+        let tree = (self.t.facts_tree.len(), self.t.alias_tree.len());
+        let pending = self.t.pending.clone();
         let residue = self.residue;
         self.pc_mode = Some(true);
-        for k in first..=last {
-            self.block_inst(blk, k, trace, deferred);
-        }
-        (self.facts_local, self.facts_tree) = facts;
-        (self.alias, self.alias_tree) = aliases;
-        self.pending = pending;
+        let run = first..=last;
+        run.clone()
+            .fold(dirty, |dirty, k| self.block_inst(blk, k, dirty));
+        self.t.facts_local = facts;
+        self.t.alias = aliases;
+        self.restore_scope(tree.0, tree.1);
+        self.t.pending = pending;
         self.residue = residue;
         self.emit(W::Else);
         self.pc_mode = Some(false);
-        for k in first..=last {
-            self.block_inst(blk, k, trace, deferred);
-        }
+        let after = run.fold(dirty, |dirty, k| self.block_inst(blk, k, dirty));
         self.emit(W::End);
         self.pc_mode = None;
+        after
     }
 
     /// `value` with its significand rounded to 24 bits. Rounding through binary32 is
@@ -2359,55 +2389,49 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Drops a stackified value nothing will read, with the operands it claimed.
     fn discard_pending(&mut self, v: V) {
-        if let Some(i) = self.pending.iter().position(|&(p, _, _)| p == v) {
-            let (_, inst, _) = self.pending.remove(i);
-            for u in inst.op.uses() {
+        if let Some((k, _)) = self.take_pending(v) {
+            let block = &self.f.blocks[self.cur_block as usize];
+            for u in block.insts[k].op.uses() {
                 self.discard_pending(u);
             }
         }
     }
 
-    /// Upper bounds of single-definition temporaries (see `max_of`), in
+    /// Finds upper bounds of single-definition temporaries (`Vreg::max`), in
     /// one pass over the blocks in reverse postorder (definitions come
     /// before their uses).
-    fn compute_max_of(&mut self, order: &[BlockId]) {
+    fn bound_values(&mut self) {
         let f = self.f;
-        let mut m = vec![u32::MAX; f.vtypes.len()];
-        for &b in order {
+        let vregs = &mut self.t.regs.vregs;
+        for &b in &self.cfg.order {
             for inst in &f.blocks[b as usize].insts {
                 let Some(d) = inst.dst else { continue };
-                if self.def_block[d as usize] == u32::MAX || f.vtypes[d as usize] != Ty::I32 {
-                    continue;
-                }
-                let k = |v: V| self.const_of[v as usize];
-                m[d as usize] = match inst.op {
+                let m = |v: V| vregs[v as usize].max;
+                let k = |v: V| vregs[v as usize].value;
+                let max = match inst.op {
                     Op::Const(c) => c as u32,
-                    Op::Copy(a) => m[a as usize],
-                    Op::Bin(BinOp::I32And, a, b) => m[a as usize].min(m[b as usize]),
+                    Op::Copy(a) => m(a),
+                    Op::Bin(BinOp::I32And, a, b) => m(a).min(m(b)),
                     Op::Bin(BinOp::I32ShrU, a, b) => match k(b) {
-                        Some(s) => m[a as usize] >> (s & 31),
+                        Some(s) => m(a) >> (s & 31),
                         None => u32::MAX,
                     },
                     Op::Bin(BinOp::I32Shl, a, b) => match k(b) {
-                        Some(s) if m[a as usize].leading_zeros() >= (s & 31) => {
-                            m[a as usize] << (s & 31)
-                        }
+                        Some(s) if m(a).leading_zeros() >= (s & 31) => m(a) << (s & 31),
                         _ => u32::MAX,
                     },
-                    Op::Bin(BinOp::I32Mul, a, b) => {
-                        m[a as usize].checked_mul(m[b as usize]).unwrap_or(u32::MAX)
-                    }
-                    Op::Bin(BinOp::I32Add, a, b) => {
-                        m[a as usize].checked_add(m[b as usize]).unwrap_or(u32::MAX)
-                    }
+                    Op::Bin(BinOp::I32Mul, a, b) => m(a).saturating_mul(m(b)),
+                    Op::Bin(BinOp::I32Add, a, b) => m(a).saturating_add(m(b)),
                     Op::Load { mem, .. } if !mem.signed && mem.size < 4 => {
                         (1u32 << (8 * mem.size as u32)) - 1
                     }
-                    _ => u32::MAX,
+                    _ => continue,
                 };
+                if f.vtypes[d as usize] == Ty::I32 && vregs[d as usize].def_block != NO_BLOCK {
+                    vregs[d as usize].max = max;
+                }
             }
         }
-        self.max_of = m;
     }
 
     // ---- Check elimination -----------------------------------------------------
@@ -2430,13 +2454,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// `v + off` as `root + off' + x` for some x in [0, r], following this
     /// block's aliases.
     fn resolve(&self, v: V, off: u32) -> (V, u32, u32) {
-        match self
-            .alias
-            .iter()
-            .chain(self.alias_tree.iter())
-            .find(|&&(t, _, _, _)| t == v)
-        {
-            Some(&(_, root, o, r)) => (root, o.wrapping_add(off), r),
+        let known = match self.t.alias.iter().find(|a| a.v == v) {
+            None => match self.t.regs.vregs[v as usize].alias {
+                0 => None,
+                at => Some(&self.t.alias_tree[at as usize - 1]),
+            },
+            local => local,
+        };
+        match known {
+            Some(a) => (a.root, a.off.wrapping_add(off), a.range),
             None => (v, off, 0),
         }
     }
@@ -2445,24 +2471,39 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// load may access is within CHECK_WINDOW of every address the check
     /// may have passed.
     fn check_covered(&self, v: V, off: u32) -> bool {
-        let (v, lo2, r) = self.resolve(v, off);
-        let hi2 = lo2.wrapping_add(r);
+        let (root, lo, range) = self.resolve(v, off);
+        let hi = lo.wrapping_add(range);
         let near = |a: u32, b: u32| (a.wrapping_sub(b) as i32).unsigned_abs() <= CHECK_WINDOW;
-        self.facts_local
-            .iter()
-            .chain(self.facts_tree.iter())
-            .any(|&(fv, lo, hi)| fv == v && near(hi2, lo) && near(hi, lo2))
+        let covers = |f: &Fact| near(hi, f.lo) && near(f.hi, lo);
+        let mut at = self.t.regs.vregs[root as usize].fact;
+        while at != 0 {
+            let fact = &self.t.facts_tree[at as usize - 1];
+            if covers(fact) {
+                return true;
+            }
+            at = fact.previous;
+        }
+        let mut local = self.t.facts_local.iter();
+        local.any(|f| f.root == root && covers(f))
     }
 
     /// Records that the address `v + off` passed a check.
     fn checked(&mut self, v: V, off: u32) {
-        let (v, lo, r) = self.resolve(v, off);
-        let hi = lo.wrapping_add(r);
-        let d = self.def_block.get(v as usize).copied().unwrap_or(u32::MAX);
-        if self.structured && d != u32::MAX && self.dominates(d, self.cur_block) {
-            self.facts_tree.push((v, lo, hi));
+        let (root, lo, range) = self.resolve(v, off);
+        let vreg = &mut self.t.regs.vregs[root as usize];
+        let mut fact = Fact {
+            root,
+            lo,
+            hi: lo.wrapping_add(range),
+            previous: 0,
+        };
+        let d = vreg.def_block;
+        if self.structured && d != NO_BLOCK && self.cfg.dominates(d, self.cur_block) {
+            fact.previous = vreg.fact;
+            self.t.facts_tree.push(fact);
+            vreg.fact = self.t.facts_tree.len() as u32;
         } else {
-            self.facts_local.push((v, lo, hi));
+            self.t.facts_local.push(fact);
         }
     }
 
@@ -2499,7 +2540,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// A local holding the address in vreg `v` in the memory's address type.
     fn addr_local(&mut self, v: V) -> u32 {
         let t = self.f.ty(v);
-        let la = self.local_of[v as usize];
+        let la = self.local_of(v);
         if (t == Ty::I64) == self.mem64() {
             return la;
         }
@@ -2551,7 +2592,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// Emits an address check for the access at vreg `v` + `off`.
     fn check_addr(&mut self, v: V, off: u32, write: bool, dirty: StateMask, eip: u64) {
         self.residue.checks += 1;
-        let addr = self.local_of[v as usize];
+        let addr = self.local_of(v);
         if self.f.ty(v) == Ty::I64 || self.mem64() {
             self.emit(W::LocalGet(addr));
             if self.f.ty(v) == Ty::I64 {
@@ -2874,7 +2915,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn check_store_map(&mut self, v: V, off: u32, size: u8, dirty: StateMask, eip: u64) {
         self.residue.store_maps += 1;
         let mem = self.m.cfg.mem_checks;
-        let addr = self.local_of[v as usize];
+        let addr = self.local_of(v);
         let a = self.tmp_i32b;
         self.emit(W::LocalGet(addr));
         if off != 0 {
@@ -2940,8 +2981,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// would wrap), which then still raises an access violation there.
     fn covered_trap_site(&mut self, v: V, mem: &Mem, eip: u64, write: bool) {
         if self.trap_access(v, mem) {
-            self.trap_sites.push((self.out.len(), eip, write));
+            self.trap_site(eip, write);
         }
+    }
+
+    /// Records that the access emitted next relies on the engine's trap.
+    fn trap_site(&mut self, eip: u64, write: bool) {
+        let at = self.t.out.len();
+        self.t.trap_sites.push(TrapSite { at, eip, write });
     }
 
     /// Pushes the address of a trapping access (see `trap_access`).
@@ -2956,8 +3003,62 @@ impl<'g, 'a> FnGen<'g, 'a> {
         mem.space == Space::Guest && self.m.cfg.mem_checks
     }
 
-    fn inst(&mut self, inst: &Inst, dirty: StateMask) {
-        self.inst_value(inst, dirty, false);
+    /// Emits the load `inst`, with an explicit address check if it `checks`.
+    fn load(&mut self, inst: &Inst, addr: V, mem: &Mem, checks: bool, dirty: StateMask) {
+        if checks {
+            self.check_addr(addr, mem.offset, false, dirty, inst.eip);
+            self.checked(addr, mem.offset);
+        }
+        let la = self.addr_local(addr);
+        let ty = self.f.ty(inst.dst.unwrap());
+        if mem.atomic && mem.size > 1 {
+            // Atomics trap when misaligned; fall back to a plain load.
+            self.misaligned(la, mem.offset, mem.size);
+            self.emit(W::If(BlockType::Result(val_type(ty))));
+            self.emit(W::LocalGet(la));
+            self.emit(load_instr(ty, mem, false));
+            self.emit(W::Else);
+            self.emit(W::LocalGet(la));
+            self.emit(load_instr(ty, mem, true));
+            self.emit(W::End);
+        } else {
+            self.emit(W::LocalGet(la));
+            self.covered_trap_site(addr, mem, inst.eip, false);
+            self.emit(load_instr(ty, mem, mem.atomic));
+        }
+    }
+
+    /// Emits a store with explicit checks, unless one before it `covered` it.
+    fn store(&mut self, eip: u64, addr: V, val: V, mem: &Mem, covered: bool, dirty: StateMask) {
+        if mem.space == Space::Guest {
+            self.check_store(addr, mem.offset, mem.size, covered, dirty, eip);
+            if self.m.cfg.mem_checks {
+                self.checked(addr, mem.offset);
+            }
+        }
+        let la = self.addr_local(addr);
+        self.record_code_write(la, mem.offset);
+        if mem.space == Space::Trusted {
+            self.note_nonstandard_code_store(la, mem.offset, mem.size);
+        }
+        let vty = self.f.ty(val);
+        if mem.atomic && mem.size > 1 {
+            self.misaligned(la, mem.offset, mem.size);
+            self.emit(W::If(BlockType::Empty));
+            self.emit(W::LocalGet(la));
+            self.get(val);
+            self.emit(store_instr(vty, mem, false));
+            self.emit(W::Else);
+            self.emit(W::LocalGet(la));
+            self.get(val);
+            self.emit(store_instr(vty, mem, true));
+            self.emit(W::End);
+        } else {
+            self.emit(W::LocalGet(la));
+            self.get(val);
+            self.covered_trap_site(addr, mem, eip, true);
+            self.emit(store_instr(vty, mem, mem.atomic));
+        }
     }
 
     /// Emits `inst`; with `keep`, its value stays on the stack instead of
@@ -2991,80 +3092,31 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get(*cond);
                 self.emit(W::Select);
             }
-            Op::Load { addr, mem }
-                if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
-            {
-                let la = self.addr_local(*addr);
-                self.trap_addr(la, mem.offset);
-                self.trap_sites.push((self.out.len(), inst.eip, false));
-                self.emit(load_instr(ty.unwrap(), &trap_mem(mem), false));
-                self.checked(*addr, mem.offset);
-            }
             Op::Load { addr, mem } => {
-                if self.needs_check(mem) && !self.check_covered(*addr, mem.offset) {
-                    self.check_addr(*addr, mem.offset, false, dirty, inst.eip);
+                let checks = self.needs_check(mem) && !self.check_covered(*addr, mem.offset);
+                if checks && self.trap_access(*addr, mem) {
+                    let la = self.addr_local(*addr);
+                    self.trap_addr(la, mem.offset);
+                    self.trap_site(inst.eip, false);
+                    self.emit(load_instr(ty.unwrap(), &trap_mem(mem), false));
                     self.checked(*addr, mem.offset);
-                }
-                let la = self.addr_local(*addr);
-                let ty = ty.unwrap();
-                if mem.atomic && mem.size > 1 {
-                    // Atomics trap when misaligned; fall back to a plain load.
-                    self.misaligned(la, mem.offset, mem.size);
-                    self.emit(W::If(BlockType::Result(val_type(ty))));
-                    self.emit(W::LocalGet(la));
-                    self.emit(load_instr(ty, mem, false));
-                    self.emit(W::Else);
-                    self.emit(W::LocalGet(la));
-                    self.emit(load_instr(ty, mem, true));
-                    self.emit(W::End);
                 } else {
-                    self.emit(W::LocalGet(la));
-                    self.covered_trap_site(*addr, mem, inst.eip, false);
-                    self.emit(load_instr(ty, mem, mem.atomic));
+                    self.load(inst, *addr, mem, checks, dirty);
                 }
-            }
-            Op::Store { addr, val, mem }
-                if self.trap_access(*addr, mem) && !self.check_covered(*addr, mem.offset) =>
-            {
-                self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
-                let la = self.addr_local(*addr);
-                self.record_code_write(la, mem.offset);
-                self.trap_addr(la, mem.offset);
-                self.get(*val);
-                self.trap_sites.push((self.out.len(), inst.eip, true));
-                self.emit(store_instr(self.f.ty(*val), &trap_mem(mem), false));
-                self.checked(*addr, mem.offset);
             }
             Op::Store { addr, val, mem } => {
-                if mem.space == Space::Guest {
-                    let covered = self.check_covered(*addr, mem.offset);
-                    self.check_store(*addr, mem.offset, mem.size, covered, dirty, inst.eip);
-                    if self.m.cfg.mem_checks {
-                        self.checked(*addr, mem.offset);
-                    }
-                }
-                let la = self.addr_local(*addr);
-                self.record_code_write(la, mem.offset);
-                if mem.space == Space::Trusted {
-                    self.note_nonstandard_code_store(la, mem.offset, mem.size);
-                }
-                let vty = self.f.ty(*val);
-                if mem.atomic && mem.size > 1 {
-                    self.misaligned(la, mem.offset, mem.size);
-                    self.emit(W::If(BlockType::Empty));
-                    self.emit(W::LocalGet(la));
+                let covered = mem.space == Space::Guest && self.check_covered(*addr, mem.offset);
+                if !covered && self.trap_access(*addr, mem) {
+                    self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
+                    let la = self.addr_local(*addr);
+                    self.record_code_write(la, mem.offset);
+                    self.trap_addr(la, mem.offset);
                     self.get(*val);
-                    self.emit(store_instr(vty, mem, false));
-                    self.emit(W::Else);
-                    self.emit(W::LocalGet(la));
-                    self.get(*val);
-                    self.emit(store_instr(vty, mem, true));
-                    self.emit(W::End);
+                    self.trap_site(inst.eip, true);
+                    self.emit(store_instr(self.f.ty(*val), &trap_mem(mem), false));
+                    self.checked(*addr, mem.offset);
                 } else {
-                    self.emit(W::LocalGet(la));
-                    self.get(*val);
-                    self.covered_trap_site(*addr, mem, inst.eip, true);
-                    self.emit(store_instr(vty, mem, mem.atomic));
+                    self.store(inst.eip, *addr, *val, mem, covered, dirty);
                 }
             }
             Op::AtomicRmw { op, addr, val, mem } => {
@@ -3083,7 +3135,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 if mem.space == Space::Guest
                     && self.m.cfg.smc_checks
                     && self.tmp_ma != UNASSIGNED
-                    && inst.dst.is_some_and(|d| self.local_of[d as usize] == la)
+                    && inst.dst.is_some_and(|d| self.local_of(d) == la)
                 {
                     self.emit(W::LocalGet(la));
                     self.emit(W::LocalSet(self.tmp_ma));
@@ -3316,8 +3368,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 val,
                 mem,
             } => {
-                let local_facts = self.facts_local.len();
-                let tree_facts = self.facts_tree.len();
+                let facts = self.t.facts_local.len();
+                let tree = (self.t.facts_tree.len(), self.t.alias_tree.len());
                 self.get(*cond);
                 self.emit(W::If(BlockType::Empty));
                 self.inst_value(
@@ -3334,8 +3386,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     false,
                 );
                 self.emit(W::End);
-                self.facts_local.truncate(local_facts);
-                self.facts_tree.truncate(tree_facts);
+                self.t.facts_local.truncate(facts);
+                self.restore_scope(tree.0, tree.1);
             }
             Op::FaultIf { cond, code, info } => {
                 self.get(*cond);
@@ -3357,91 +3409,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
         }
-    }
-
-    // ---- Stackifying -----------------------------------------------------------
-    //
-    // A temporary used once, in the same block, by an instruction that reads
-    // its operands straight from locals in order, can stay on the
-    // WebAssembly stack: its instruction is emitted where the use reads it
-    // instead of before, saving a local.set/local.get pair. Over half of a
-    // module's instructions were local.get/set; fewer instructions compile
-    // faster and run faster before the engine optimizes them. The producers
-    // of a use's operands must be the instructions right before it, in
-    // operand order (so nothing is reordered), and a producer with effects
-    // (a load, which may fault) only when the use emits nothing before
-    // reading it.
-
-    /// Operands of `op` that its emission reads once each, in order, with
-    /// nothing emitted before them; and whether producers with effects may
-    /// supply them.
-    fn stack_operands(op: &Op) -> (Vec<V>, bool) {
-        match op {
-            Op::Copy(a) | Op::Un(_, a) => (vec![*a], true),
-            Op::Bin(_, a, b) => (vec![*a, *b], true),
-            Op::Select { cond, t, f } => (vec![*t, *f, *cond], true),
-            // The value is read after the address checks.
-            Op::Store { val, mem, .. } if !mem.atomic || mem.size == 1 => (vec![*val], false),
-            _ => (vec![], false),
-        }
-    }
-
-    /// Whether `inst` can be emitted at its use: pure, or (with `effects`) a
-    /// plain load.
-    fn stackable(inst: &Inst, effects: bool) -> bool {
-        match &inst.op {
-            Op::Const(_) | Op::Copy(_) | Op::Un(..) | Op::Select { .. } => true,
-            Op::Bin(op, ..) => effects || !op.can_trap(),
-            Op::Load { mem, .. } => effects && !mem.atomic,
-            _ => false,
-        }
-    }
-
-    /// Marks the instructions of a block that are emitted at their use.
-    fn stackify(&self, blk: &Block) -> Vec<bool> {
-        let n = blk.insts.len();
-        let mut deferred = vec![false; n];
-        let one_use = |v: V| {
-            v >= NUM_STATE
-                && self.use_count[v as usize] == 1
-                && self.a.dense[v as usize] == u32::MAX
-        };
-        // Claims producers for `operands`, last operand first, from the
-        // instructions just before `cursor`; returns where they start.
-        fn claim(
-            blk: &Block,
-            deferred: &mut [bool],
-            one_use: &dyn Fn(V) -> bool,
-            operands: &[V],
-            effects: bool,
-            mut cursor: usize,
-        ) -> usize {
-            for &o in operands.iter().rev() {
-                if cursor == 0 {
-                    break;
-                }
-                let j = cursor - 1;
-                let p = &blk.insts[j];
-                if p.dst != Some(o) || !one_use(o) || deferred[j] || !FnGen::stackable(p, effects) {
-                    break;
-                }
-                deferred[j] = true;
-                let (sub, sub_effects) = FnGen::stack_operands(&p.op);
-                cursor = claim(blk, deferred, one_use, &sub, sub_effects, j);
-            }
-            cursor
-        }
-        if let Term::Branch { cond, .. } = blk.term {
-            claim(blk, &mut deferred, &one_use, &[cond], true, n);
-        }
-        for c in (0..n).rev() {
-            if deferred[c] {
-                continue;
-            }
-            let (ops, effects) = FnGen::stack_operands(&blk.insts[c].op);
-            claim(blk, &mut deferred, &one_use, &ops, effects, c);
-        }
-        deferred
     }
 
     /// Checks that [addr, addr+len) lies in the guest region.
