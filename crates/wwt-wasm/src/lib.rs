@@ -15,6 +15,9 @@
 //!   `wwt_kernel_code64()` for x86-64 code on one (64-bit code addresses).
 //! * `wwt_abi() -> ptr` — the ABI JSON, same format.
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod heap;
+
 use wwt::discover::FlatCode;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
