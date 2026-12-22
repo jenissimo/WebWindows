@@ -96,10 +96,12 @@ fn main() {
                         PeFile::parse(std::fs::read(format!("{dir}/{name}.pe")).unwrap()).unwrap();
                     let mut cfg =
                         config(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap());
+                    cfg.keep_ir = true;
                     let t = translate::translate_pe(&pe, &cfg, &[]).unwrap();
                     got.lock().unwrap().insert(name.clone(), hash(&t.wasm));
                     cfg.inline_profile = edges(&t.ir);
                     drop(t);
+                    cfg.keep_ir = false;
                     let t = translate::translate_pe(&pe, &cfg, &[]).unwrap();
                     got.lock()
                         .unwrap()

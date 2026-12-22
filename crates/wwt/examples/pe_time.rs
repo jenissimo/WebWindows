@@ -49,6 +49,7 @@ fn main() {
     drop(t);
 
     cfg.inline = false;
+    cfg.keep_ir = true;
     let mut funcs = translate::translate_pe_with_progress(&pe, &cfg, &[], None)
         .unwrap()
         .ir;

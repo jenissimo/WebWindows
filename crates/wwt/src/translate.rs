@@ -5,13 +5,14 @@
 //! program runs. Both produce one WebAssembly module whose functions are
 //! registered under their x86 addresses at load time.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::abi;
-use crate::codegen::{CodegenConfig, ModuleGen};
+use crate::codegen::{CodegenConfig, ModuleGen, Scratch};
 use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
 use crate::ir::{
     BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
@@ -51,6 +52,9 @@ pub struct Config {
     /// Try the host's native string and locale functions before the
     /// translated ones (`builtin::NATIVE_TRY`); applies to Wine's own DLLs.
     pub native_strings: bool,
+    /// Return the optimized IR (`Translation::ir`). Without it, a function's
+    /// IR is freed as soon as its code is generated.
+    pub keep_ir: bool,
 }
 
 impl Default for Config {
@@ -67,6 +71,7 @@ impl Default for Config {
             prove_flags_abi: false,
             native_heap: false,
             native_strings: false,
+            keep_ir: false,
         }
     }
 }
@@ -125,7 +130,8 @@ pub struct Translation {
     /// Translated function entry points, in table order.
     pub entries: Vec<u64>,
     pub report: Report,
-    /// The IR of each function after optimization (for inspection).
+    /// The IR of each function after optimization (for inspection), with
+    /// `Config::keep_ir`.
     pub ir: Vec<Function>,
 }
 
@@ -705,22 +711,33 @@ fn translate_discovered_reporting(
     } else {
         gen
     };
-    let wasm = if let Some(progress) = progress {
+    let mut scratch = Scratch::default();
+    let mut bodies = Vec::with_capacity(total);
+    let mut ir = vec![];
+    if let Some(progress) = &mut progress {
         progress(PePhase::Emit, 0, total);
-        gen.build_reporting(
-            &funcs,
-            &meta_json,
-            Some(&mut |n| progress(PePhase::Emit, n, total)),
-        )
-    } else {
-        gen.build(&funcs, &meta_json)
-    };
+    }
+    for f in funcs {
+        let f = if cfg.keep_ir {
+            ir.push(f);
+            Cow::Borrowed(&ir[ir.len() - 1])
+        } else {
+            Cow::Owned(f)
+        };
+        bodies.push(gen.function_code(f, &mut scratch));
+        if bodies.len() % 64 == 0 || bodies.len() == total {
+            if let Some(progress) = &mut progress {
+                progress(PePhase::Emit, bodies.len(), total);
+            }
+        }
+    }
+    let wasm = gen.assemble(&entries, bodies, &meta_json);
     report.wasm_bytes = wasm.len();
     Ok(Translation {
         wasm,
         entries,
         report,
-        ir: funcs,
+        ir,
     })
 }
 

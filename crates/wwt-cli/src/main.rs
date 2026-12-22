@@ -301,7 +301,9 @@ fn main() -> Result<()> {
         }
         Cmd::Ir { file, func, opts } => {
             let pe = opts.load(&file)?;
-            let t = wwt::translate_pe(&pe, &opts.config(), &opts.seeds()?)?;
+            let mut cfg = opts.config();
+            cfg.keep_ir = true;
+            let t = wwt::translate_pe(&pe, &cfg, &opts.seeds()?)?;
             let want = func.map(|f| parse_hex(&f)).transpose()?;
             for f in &t.ir {
                 if want.is_none_or(|w| w == f.entry) {
