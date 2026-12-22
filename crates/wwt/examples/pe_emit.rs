@@ -3,14 +3,17 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::time::Instant;
-use wwt::codegen::{ModuleGen, Part, Scratch};
+use wwt::codegen::{ModuleGen, Scratch};
 use wwt::{pe::PeFile, translate, Config};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rounds: usize = args.get(2).map_or(5, |s| s.parse().unwrap());
     let mb: u32 = args.get(3).map_or(1536, |s| s.parse().unwrap());
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        keep_ir: true,
+        ..Config::default()
+    };
     cfg.codegen.mem_traps = true;
     cfg.lift.smc_checks = false;
     cfg.codegen.smc_checks = false;
@@ -38,14 +41,11 @@ fn main() {
         let gen = ModuleGen::new(&cfg.codegen, &funcs)
             .with_names(&names)
             .with_code(&image);
-        let mut code = gen.begin(entries.len());
-        let parts = funcs.into_iter().map(|f| {
-            let mut part = Part::default();
-            gen.generate(Cow::Owned(f), &mut scratch, &mut part);
-            part
-        });
-        code.append(parts.collect());
-        let wasm = gen.finish(&entries, "{}", code);
+        let bodies = funcs
+            .into_iter()
+            .map(|f| gen.function_code(Cow::Owned(f), &mut scratch))
+            .collect();
+        let wasm = gen.assemble(&entries, bodies, "{}");
         ms.push(start.elapsed().as_secs_f64() * 1e3);
         let mut hash = DefaultHasher::new();
         hash.write(&wasm);

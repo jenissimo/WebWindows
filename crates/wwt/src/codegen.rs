@@ -390,39 +390,21 @@ impl<'a> ModuleGen<'a> {
         self
     }
 
-    /// Generates the module bytes.
+    /// Generates the module of `funcs`.
     pub fn build(self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
-        self.build_reporting(funcs, meta_json, None)
-    }
-
-    pub(crate) fn build_reporting(
-        self,
-        funcs: &[Function],
-        meta_json: &str,
-        mut progress: Option<&mut dyn FnMut(usize)>,
-    ) -> Vec<u8> {
-        let mut code = self.begin(funcs.len());
         let mut scratch = Scratch::default();
-        let total: usize = funcs.iter().map(size).sum();
-        let mut done = 0;
-        for (index, f) in funcs.iter().enumerate() {
-            let size = size(f);
-            code.make_room(done, size, total - done);
-            self.generate(Cow::Borrowed(f), &mut scratch, &mut code);
-            done += size;
-            if (index + 1) % 64 == 0 || index + 1 == funcs.len() {
-                if let Some(progress) = &mut progress {
-                    progress(index + 1);
-                }
-            }
-        }
+        let bodies = funcs
+            .iter()
+            .map(|f| self.function_code(Cow::Borrowed(f), &mut scratch))
+            .collect();
         let entries: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
-        self.finish(&entries, meta_json, code)
+        self.assemble(&entries, bodies, meta_json)
     }
 
-    /// The start of a module with this many functions: everything before
-    /// their code. The part it returns is the first of the module's code.
-    pub fn begin(&self, functions: usize) -> Part {
+    /// The module of the functions at `entries`, whose code is `bodies`, in
+    /// the same order.
+    pub fn assemble(&self, entries: &[u64], bodies: Vec<FunctionCode>, meta_json: &str) -> Vec<u8> {
+        assert_eq!(bodies.len(), entries.len(), "every function has its code");
         let mut module = Module::new();
         let at = self.addr_type();
         let ct = self.code_type();
@@ -559,14 +541,14 @@ impl<'a> ModuleGen<'a> {
         for &t in &helper_type_idx {
             fsec.function(t);
         }
-        for _ in 0..functions {
+        for _ in entries {
             fsec.function(T_FN);
         }
         module.section(&fsec);
 
         // Element segment placing translated functions at table_base.
         let mut elems = ElementSection::new();
-        let idxs: Vec<u32> = (0..functions as u32)
+        let idxs: Vec<u32> = (0..entries.len() as u32)
             .map(|i| self.translated_func_index(i))
             .collect();
         if !idxs.is_empty() {
@@ -587,15 +569,9 @@ impl<'a> ModuleGen<'a> {
 
         module.section(&elems);
 
-        // Code: room for the section's header, which `finish` writes when it
-        // knows the size, and the helpers.
-        let mut bytes = module.finish();
-        bytes.resize(bytes.len() + self.code_header_len(functions), 0);
-        let mut part = Part {
-            start: bytes.len(),
-            bytes,
-            ..Part::default()
-        };
+        let start = module.finish();
+
+        let mut helpers = vec![];
         let eflags = self.helper_func_index(Helper::Eflags);
         for h in self.helpers.clone() {
             let eflags = match h {
@@ -607,46 +583,10 @@ impl<'a> ModuleGen<'a> {
                 let body = cache
                     .entry((h, eflags, self.lazy_conditions))
                     .or_insert_with(|| gen_helper(h, eflags, self.lazy_conditions).into_raw_body());
-                encode::index(&mut part.bytes, body.len() as u32);
-                part.bytes.extend_from_slice(body);
+                encode::index(&mut helpers, body.len() as u32);
+                helpers.extend_from_slice(body);
             });
         }
-        part
-    }
-
-    /// The length `begin` assumes for the code section's header: its id, a
-    /// four-byte size (from 2 to 256 MB) and the number of functions.
-    fn code_header_len(&self, functions: usize) -> usize {
-        1 + 4 + leb_len(self.helpers.len() + functions)
-    }
-
-    /// Completes the module of the functions at `entries`, whose code is
-    /// `code`: the part from `begin` with theirs added in this order.
-    pub fn finish(&self, entries: &[u64], meta_json: &str, code: Part) -> Vec<u8> {
-        let Part {
-            mut bytes,
-            start,
-            residue,
-            traps,
-        } = code;
-        assert_eq!(residue.len(), entries.len(), "every function has its code");
-
-        // The code section's header, right before the code: another length
-        // than expected moves the code.
-        let count = self.helpers.len() + entries.len();
-        let size = leb_len(count) + bytes.len() - start;
-        let prefix = start - self.code_header_len(entries.len());
-        let mut header = vec![SectionId::Code as u8];
-        size.encode(&mut header);
-        count.encode(&mut header);
-        let code_at = prefix + header.len();
-        let end = bytes.len();
-        if code_at > start {
-            bytes.resize(end + code_at - start, 0);
-        }
-        bytes.copy_within(start..end, code_at);
-        bytes.truncate(end - start + code_at);
-        bytes[prefix..code_at].copy_from_slice(&header);
 
         // Names, for profilers and debuggers: `symbol@address` or
         // `x86_address`.
@@ -663,7 +603,8 @@ impl<'a> ModuleGen<'a> {
         }
         let mut names = NameSection::new();
         names.functions(&fnames);
-        names.append_to(&mut bytes);
+        let mut end = vec![];
+        names.append_to(&mut end);
 
         // Function address map and metadata.
         let mut map = Vec::with_capacity(4 + entries.len() * 8);
@@ -680,32 +621,60 @@ impl<'a> ModuleGen<'a> {
         } else {
             abi::FUNCS_SECTION
         };
-        custom_section(&mut bytes, name, &map);
-        custom_section(&mut bytes, abi::META_SECTION, meta_json.as_bytes());
+        custom_section(&mut end, name, &map);
+        custom_section(&mut end, abi::META_SECTION, meta_json.as_bytes());
         if !self.smc_ranges.is_empty() {
             let mut data = Vec::with_capacity(self.smc_ranges.len() * 8);
             for (start, end) in &self.smc_ranges {
                 data.extend_from_slice(&start.to_le_bytes());
                 data.extend_from_slice(&end.to_le_bytes());
             }
-            custom_section(&mut bytes, "wwt.smc_ranges", &data);
+            custom_section(&mut end, "wwt.smc_ranges", &data);
         }
         // Per function, in table order (see `Residue`).
+        let residue: Vec<Residue> = bodies.iter().map(|b| b.residue).collect();
         let residue = serde_json::to_vec(&residue).unwrap();
-        custom_section(&mut bytes, abi::RESIDUE_SECTION, &residue);
-        if !traps.is_empty() {
-            custom_section_header(&mut bytes, abi::TRAPS_SECTION, 4 + traps.len());
-            bytes.extend_from_slice(&((traps.len() / TRAP_ROW) as u32).to_le_bytes());
-            shift_traps(&mut bytes, &traps, code_at);
+        custom_section(&mut end, abi::RESIDUE_SECTION, &residue);
+        let traps: usize = bodies.iter().map(|b| b.traps().len()).sum();
+        if traps != 0 {
+            custom_section_header(&mut end, abi::TRAPS_SECTION, 4 + traps);
+            end.extend_from_slice(&((traps / TRAP_ROW) as u32).to_le_bytes());
         }
-        bytes
+
+        // The module may be large: it is allocated once, with four bytes to
+        // spare, so that a host can put the length in front without a copy.
+        let count = self.helpers.len() + entries.len();
+        let entry_bytes: usize = bodies.iter().map(|b| b.entry().len()).sum();
+        let code = leb_len(count) + helpers.len() + entry_bytes;
+        let size = start.len() + 1 + leb_len(code) + code + end.len() + traps;
+        let mut out = Vec::with_capacity(size + 4);
+        out.extend_from_slice(&start);
+        out.push(SectionId::Code as u8);
+        code.encode(&mut out);
+        count.encode(&mut out);
+        out.extend_from_slice(&helpers);
+        let mut at = out.len();
+        for body in &bodies {
+            out.extend_from_slice(body.entry());
+        }
+        out.extend_from_slice(&end);
+        for body in &bodies {
+            for row in body.traps().as_chunks::<TRAP_ROW>().0 {
+                let offset = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+                out.extend_from_slice(&(offset + at as u32).to_le_bytes());
+                out.extend_from_slice(&row[4..]);
+            }
+            at += body.entry().len();
+        }
+        debug_assert_eq!(out.len(), size);
+        out
     }
 
-    /// Generates the code of `f`, the function after those already in
-    /// `part`. Threads can share `self`, each with a `scratch` and parts of
-    /// its own (`Part::append` joins them). A function that is not needed
-    /// any more is best passed as its own: most are changed first.
-    pub fn generate(&self, mut f: Cow<Function>, scratch: &mut Scratch, part: &mut Part) {
+    /// Generates the code of one of the module's functions. Any number of
+    /// threads can do this at a time, each with its own `scratch`. A caller
+    /// that is done with the function had better pass it owned: it is freed
+    /// here, and most are changed first, which copies one that is not.
+    pub fn function_code(&self, mut f: Cow<Function>, scratch: &mut Scratch) -> FunctionCode {
         assert_eq!(
             f.mem64, self.cfg.mem64,
             "function and module memory width differ"
@@ -753,7 +722,7 @@ impl<'a> ModuleGen<'a> {
         let a = analysis.unwrap_or_else(|| opt::analyze(&f));
         let mut g = FnGen::new(self, &f, &a, cfg, tables, lifted, reentry);
         g.run();
-        g.finish(part);
+        g.finish()
     }
 }
 
@@ -762,81 +731,36 @@ fn custom_section(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// Everything before the data of a custom section, with room for `len`
-/// bytes of that.
+/// Everything before the `len` bytes of data of a custom section.
 fn custom_section_header(out: &mut Vec<u8>, name: &str, len: usize) {
-    let size = leb_len(name.len()) + name.len() + len;
-    out.reserve_exact(1 + leb_len(size) + size);
     out.push(SectionId::Custom as u8);
-    size.encode(out);
+    (leb_len(name.len()) + name.len() + len).encode(out);
     name.encode(out);
 }
 
-/// A function's size in IR instructions and terminators.
-fn size(f: &Function) -> usize {
-    f.blocks.iter().map(|b| b.insts.len() + 1).sum()
-}
-
-/// Code of consecutive functions, with what the module says about it.
-#[derive(Default)]
-pub struct Part {
-    /// The functions' entries in the code section, from `start` on.
+/// A function's code, with what the module says about it.
+pub struct FunctionCode {
+    /// Its entry in the code section, then its rows of `wwt.traps`, with
+    /// code offsets that count from the start of the entry.
     bytes: Vec<u8>,
-    start: usize,
-    residue: Vec<Residue>,
-    /// Rows of `wwt.traps`, their code offsets counted from `start`.
-    traps: Vec<u8>,
+    entry_len: usize,
+    residue: Residue,
 }
 
 /// Length of a row in `wwt.traps`.
 const TRAP_ROW: usize = 16;
 
-/// Appends trap rows for code that starts `by` bytes further on.
-fn shift_traps(out: &mut Vec<u8>, rows: &[u8], by: usize) {
-    for row in rows.as_chunks::<TRAP_ROW>().0 {
-        let at = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-        out.extend_from_slice(&(at + by as u32).to_le_bytes());
-        out.extend_from_slice(&row[4..]);
+impl FunctionCode {
+    fn entry(&self) -> &[u8] {
+        &self.bytes[..self.entry_len]
+    }
+
+    fn traps(&self) -> &[u8] {
+        &self.bytes[self.entry_len..]
     }
 }
 
-impl Part {
-    /// Adds the code of `parts`, the functions after those here, in order.
-    pub fn append(&mut self, parts: Vec<Part>) {
-        let more = |len: fn(&Part) -> usize| parts.iter().map(len).sum::<usize>();
-        self.bytes.reserve_exact(more(|p| p.bytes.len()));
-        self.traps.reserve_exact(more(|p| p.traps.len()));
-        for part in parts {
-            let by = self.bytes.len() - self.start;
-            shift_traps(&mut self.traps, &part.traps, by);
-            self.bytes.extend_from_slice(&part.bytes[part.start..]);
-            self.residue.extend(part.residue);
-        }
-    }
-
-    /// Makes room for the next function when it may be missing. `done`,
-    /// `next` and `left` are sizes in IR instructions: of the functions
-    /// generated, of the next one, and of all to come. The room is for all
-    /// of those, at the rate so far: growing by doubling would copy a large
-    /// module several times and leave up to half of its memory unused.
-    fn make_room(&mut self, done: usize, next: usize, left: usize) {
-        const TYPICAL: u64 = 12;
-        let used = (self.bytes.len() - self.start + self.traps.len()) as u64;
-        let room = |insts: usize| {
-            let insts = insts as u64;
-            (used * insts)
-                .checked_div(done as u64)
-                .unwrap_or(TYPICAL * insts) as usize
-        };
-        if self.bytes.capacity() - self.bytes.len() < 2 * room(next) {
-            // The first functions tell the rate for the others.
-            let ahead = room(left.min(next + 16 * done.max(1 << 16)));
-            self.bytes.reserve_exact(ahead + ahead / 16 + room(next));
-        }
-    }
-}
-
-/// Working memory of [`ModuleGen::generate`], reused from one function to
+/// Working memory of [`ModuleGen::function_code`], reused from one function to
 /// the next.
 #[derive(Default)]
 pub struct Scratch {
@@ -989,8 +913,9 @@ struct Alias {
 /// [`FnGen`]'s tables.
 #[derive(Default)]
 struct Tables {
-    /// The function's body so far.
+    /// The function's body so far, and what comes before it.
     out: Vec<u8>,
+    head: Vec<u8>,
     regs: Registers,
     blocks: Vec<BlockState>,
     steps: Vec<BodyStep>,
@@ -1139,10 +1064,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.t.regs.locals.add(t)
     }
 
-    /// Appends the function to `part`: its body wrapped in one block per
-    /// fault block, innermost first, with each fault block's code after its
-    /// block's end.
-    fn finish(mut self, part: &mut Part) {
+    /// The function's code: its body wrapped in one block per fault block,
+    /// innermost first, with each fault block's code after its block's end.
+    fn finish(mut self) -> FunctionCode {
         let len = self.t.out.len();
         for k in 0..self.t.fault_blocks.len() {
             let (mask, code) = self.t.fault_blocks[k];
@@ -1152,6 +1076,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         encode::put(&mut self.t.out, &W::End);
         let Tables {
             out,
+            head,
             regs,
             fault_blocks,
             trap_sites,
@@ -1159,20 +1084,22 @@ impl<'g, 'a> FnGen<'g, 'a> {
         } = self.t;
         debug_assert!(trap_sites.last().is_none_or(|s| s.at < len));
         let locals = &regs.locals.runs;
-        let mut head = Vec::with_capacity(8 + 6 * locals.len() + 2 * fault_blocks.len());
-        locals.len().encode(&mut head);
+        head.clear();
+        locals.len().encode(head);
         for (n, ty) in locals {
-            n.encode(&mut head);
-            ty.encode(&mut head);
+            n.encode(head);
+            ty.encode(head);
         }
         for _ in &*fault_blocks {
-            encode::put(&mut head, &W::Block(BlockType::Empty));
+            encode::put(head, &W::Block(BlockType::Empty));
         }
-        encode::index(&mut part.bytes, (head.len() + out.len()) as u32);
-        part.bytes.extend_from_slice(&head);
-        let body = part.bytes.len() - part.start;
-        part.bytes.extend_from_slice(out);
-        part.residue.push(self.residue);
+        let size = head.len() + out.len();
+        let entry_len = leb_len(size) + size;
+        let mut bytes = Vec::with_capacity(entry_len + trap_sites.len() * TRAP_ROW);
+        encode::index(&mut bytes, size as u32);
+        bytes.extend_from_slice(head);
+        let body = bytes.len();
+        bytes.extend_from_slice(out);
         for s in &*trap_sites {
             let (operand, disp) = match self.m.code.and_then(|c| mem_operand(c, s.eip)) {
                 Some((o, d)) => (abi::trap::OPERAND | o, d),
@@ -1180,8 +1107,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             };
             let flags = operand | if s.write { abi::trap::WRITE } else { 0 };
             for field in [(body + s.at) as u32, s.eip as u32, flags, disp] {
-                part.traps.extend_from_slice(&field.to_le_bytes());
+                bytes.extend_from_slice(&field.to_le_bytes());
             }
+        }
+        FunctionCode {
+            bytes,
+            entry_len,
+            residue: self.residue,
         }
     }
 
@@ -1245,6 +1177,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::End);
     }
 
+    /// Emits `i`, which owns no memory (see `branch_table`).
     #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
         match i {
@@ -1253,6 +1186,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             _ => {}
         }
         encode::put(&mut self.t.out, &i);
+        // Dropping it would first find out that there is nothing to free.
+        std::mem::forget(i);
+    }
+
+    fn branch_table(&mut self, labels: &[u32], default: u32) {
+        let table = W::BrTable(Cow::Borrowed(labels), default);
+        encode::put(&mut self.t.out, &table);
     }
 
     fn local_of(&self, v: V) -> u32 {
@@ -1908,7 +1848,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     let labels: Vec<u32> = targets.iter().map(|&t| self.label(x, t)).collect();
                     self.get(*index);
                     let default = labels[0];
-                    self.emit(W::BrTable(Cow::Owned(labels), default));
+                    self.branch_table(&labels, default);
                 } else {
                     // Irreducible fallback: set the label from a table.
                     for (k, &t) in targets.iter().enumerate() {
@@ -2064,7 +2004,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             })
             .collect();
         self.emit(W::LocalGet(self.label_local));
-        self.emit(W::BrTable(Cow::Owned(table), 0));
+        self.branch_table(&table, 0);
         for &b in order {
             self.emit(W::End);
             self.t.blocks[b as usize].emitted = true;
@@ -3830,6 +3770,7 @@ fn vun_instr(op: VUn) -> W<'static> {
     }
 }
 
+#[inline(always)]
 fn bin_instr(op: BinOp) -> W<'static> {
     use BinOp::*;
     match op {
@@ -3908,6 +3849,7 @@ fn bin_instr(op: BinOp) -> W<'static> {
     }
 }
 
+#[inline(always)]
 fn un_instr(op: UnOp) -> W<'static> {
     use UnOp::*;
     match op {
