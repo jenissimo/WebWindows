@@ -266,6 +266,11 @@ impl Cfg {
         }
     }
 
+    /// The number of blocks, with those that are unreachable.
+    pub fn blocks(&self) -> usize {
+        self.num.len()
+    }
+
     pub fn successors(&self, b: BlockId) -> &[BlockId] {
         let b = b as usize;
         &self.succs[self.succ_at[b] as usize..self.succ_at[b + 1] as usize]

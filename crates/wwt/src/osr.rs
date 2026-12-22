@@ -15,6 +15,7 @@
 //! back to the header. A new first block reads `cpu.RESUME` on every entry.
 
 use crate::abi::cpu;
+use crate::codegen::Registers;
 use crate::ir::*;
 use crate::opt::{self, Analysis};
 use crate::reducible::Cfg;
@@ -33,8 +34,8 @@ pub struct Reentry {
 }
 
 /// The headers of `f` that get a re-entry point, and `f`'s analysis if it
-/// took one to tell. `cfg` describes `f`, which must be reducible.
-pub fn headers(f: &Function, cfg: &Cfg) -> (Vec<BlockId>, Option<Analysis>) {
+/// took one to tell. `cfg` and `regs` describe `f`, which must be reducible.
+pub fn headers(f: &Function, cfg: &Cfg, regs: &Registers) -> (Vec<BlockId>, Option<Analysis>) {
     // Only outermost loops: making an inner loop's header reachable from
     // the entry would give its enclosing loop a second entry (irreducible).
     let mut headers: Vec<BlockId> = vec![];
@@ -60,7 +61,7 @@ pub fn headers(f: &Function, cfg: &Cfg) -> (Vec<BlockId>, Option<Analysis>) {
         }
     }
     headers.retain(|&h| h != 0);
-    if headers.is_empty() || only_state_live(f, cfg, &headers) {
+    if headers.is_empty() || only_state_live(cfg, regs, &headers) {
         return (headers, None);
     }
     let a = opt::analyze(f);
@@ -76,46 +77,17 @@ pub fn headers(f: &Function, cfg: &Cfg) -> (Vec<BlockId>, Option<Analysis>) {
 /// Whether it is certain that no temporary is live at `headers`. It counts
 /// every use, also by code whose own result is dead, so `opt::analyze` may
 /// find fewer live temporaries, but never more.
-fn only_state_live(f: &Function, cfg: &Cfg, headers: &[BlockId]) -> bool {
-    const NOT_DEFINED: BlockId = BlockId::MAX;
-    const MANY: BlockId = BlockId::MAX - 1;
-    let mut def = vec![NOT_DEFINED; f.vtypes.len()];
-    // Uses with no definition before them in their block.
-    let mut exposed: Vec<(V, BlockId)> = vec![];
-    for &b in &cfg.order {
-        let block = &f.blocks[b as usize];
-        let mut used = |v: V, def: &[BlockId]| {
-            if v >= NUM_STATE && def[v as usize] != b && exposed.last() != Some(&(v, b)) {
-                exposed.push((v, b));
-            }
-        };
-        for inst in &block.insts {
-            for v in inst.op.uses() {
-                used(v, &def);
-            }
-            if let Some(d) = inst.dst {
-                let def = &mut def[d as usize];
-                *def = if *def == NOT_DEFINED || *def == b {
-                    b
-                } else {
-                    MANY
-                };
-            }
-        }
-        for v in block.term.uses() {
-            used(v, &def);
-        }
-    }
+fn only_state_live(cfg: &Cfg, regs: &Registers, headers: &[BlockId]) -> bool {
+    let blocks = cfg.blocks();
     // Follow each use back to the definition. Long live ranges are left to
     // the analysis.
-    let mut steps = 16 * f.blocks.len();
-    let mut live_at = vec![CPU; f.blocks.len()];
+    let mut steps = 16 * blocks;
+    let mut live_at = vec![CPU; blocks];
     let mut work = vec![];
-    for (v, b) in exposed {
-        let from = def[v as usize];
-        if from == MANY {
+    for &(v, b) in regs.exposed() {
+        let Some(from) = regs.defined_in(v) else {
             return false;
-        }
+        };
         work.push(b);
         while let Some(b) = work.pop() {
             if std::mem::replace(&mut live_at[b as usize], v) == v {
@@ -140,12 +112,12 @@ fn only_state_live(f: &Function, cfg: &Cfg, headers: &[BlockId]) -> bool {
 /// an outermost loop's header enters no loop but at its header.
 pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry {
     // Block 0 must stay the entry: move its code to a new block.
-    let old_entry = f.blocks.len() as BlockId;
-    let b0 = f.blocks[0].clone();
-    let entry_addr = b0.addr;
-    f.blocks.push(b0);
-    for b in f.blocks.iter_mut() {
-        for s in b.term.successors_mut() {
+    let entry_addr = f.blocks[0].addr;
+    let old_entry = f.new_block(entry_addr);
+    f.blocks.swap(0, old_entry as usize);
+    for &p in cfg.predecessors(0) {
+        let p = if p == 0 { old_entry } else { p };
+        for s in f.blocks[p as usize].term.successors_mut() {
             if *s == 0 {
                 *s = old_entry;
             }

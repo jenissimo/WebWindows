@@ -1,8 +1,10 @@
 //! Times code generation alone: `pe_emit <fixture.pe> [rounds] [guest MB]`.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::time::Instant;
-use wwt::{codegen::ModuleGen, pe::PeFile, translate, Config};
+use wwt::codegen::{ModuleGen, Part, Scratch};
+use wwt::{pe::PeFile, translate, Config};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -28,12 +30,22 @@ fn main() {
             .sum::<usize>()
     );
     let mut ms: Vec<f64> = vec![];
+    let entries: Vec<u64> = t.ir.iter().map(|f| f.entry).collect();
+    let mut scratch = Scratch::default();
     for _ in 0..rounds {
+        let funcs = t.ir.clone();
         let start = Instant::now();
-        let wasm = ModuleGen::new(&cfg.codegen, &t.ir)
+        let gen = ModuleGen::new(&cfg.codegen, &funcs)
             .with_names(&names)
-            .with_code(&image)
-            .build(&t.ir, "{}");
+            .with_code(&image);
+        let mut code = gen.begin(entries.len());
+        let parts = funcs.into_iter().map(|f| {
+            let mut part = Part::default();
+            gen.generate(Cow::Owned(f), &mut scratch, &mut part);
+            part
+        });
+        code.append(parts.collect());
+        let wasm = gen.finish(&entries, "{}", code);
         ms.push(start.elapsed().as_secs_f64() * 1e3);
         let mut hash = DefaultHasher::new();
         hash.write(&wasm);
