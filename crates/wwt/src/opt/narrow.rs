@@ -22,7 +22,7 @@ pub(super) struct Defs {
 }
 
 impl Defs {
-    /// alues: to find the offsets with; none are wanted without it.
+    /// `values`: to find the offsets with; none are wanted without it.
     fn collect(&mut self, f: &Function, values: Option<&Values>) {
         reset(&mut self.offset, f.vtypes.len(), (NONE, 0));
         reset(&mut self.at, f.vtypes.len(), (NONE, 0));
