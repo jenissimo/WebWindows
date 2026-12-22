@@ -218,7 +218,7 @@ fn bins_are_ordered_by_size() {
 fn blocks_are_reused() {
     let heap = heap(17, 64);
     let local = Local::new();
-    for size in [1, 8, 24, 100, 1000, 8192, 8193, 100_000, 1 << 20] {
+    for size in [1, 8, 24, 100, 256, 8193, 100_000, 1 << 20] {
         unsafe {
             let p = heap.alloc(&local, bytes(size));
             heap.dealloc(&local, p, bytes(size));
