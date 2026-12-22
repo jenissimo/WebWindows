@@ -57,6 +57,28 @@ fn is_inlinable(f: &Function) -> bool {
 /// (from the bodies before inlining). Returns the indexes of the functions
 /// that changed (they need optimizing again).
 pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
+    let plan = InlinePlan::new(funcs);
+    (0..funcs.len())
+        .filter(|&i| plan.apply(&mut funcs[i]))
+        .collect()
+}
+
+/// The bodies `inline_calls` copies into their callers, as they are before
+/// inlining: with these, every caller can be handled on its own.
+pub(crate) struct InlinePlan(HashMap<u64, Function>);
+
+impl InlinePlan {
+    pub(crate) fn new(funcs: &[Function]) -> InlinePlan {
+        InlinePlan(inlinable(funcs))
+    }
+
+    /// Inlines callees into `f`. Returns whether it changed.
+    pub(crate) fn apply(&self, f: &mut Function) -> bool {
+        inline_into(f, &self.0)
+    }
+}
+
+fn inlinable(funcs: &[Function]) -> HashMap<u64, Function> {
     let mut sites: HashMap<u64, usize> = HashMap::new();
     for f in funcs.iter() {
         for b in &f.blocks {
@@ -69,7 +91,7 @@ pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
             }
         }
     }
-    let inlinable: HashMap<u64, Function> = funcs
+    funcs
         .iter()
         .filter(|g| {
             let n = size(g);
@@ -78,36 +100,33 @@ pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
                     || (n <= MEDIUM && sites.get(&g.entry).copied().unwrap_or(0) <= FEW_SITES))
         })
         .map(|g| (g.entry, g.clone()))
+        .collect()
+}
+
+fn inline_into(f: &mut Function, inlinable: &HashMap<u64, Function>) -> bool {
+    let mut any = false;
+    // Call sites present before inlining.
+    let calls: Vec<BlockId> = (0..f.blocks.len() as BlockId)
+        .filter(|&b| matches!(f.blocks[b as usize].term, Term::Call { target: CallTarget::Direct(t), .. } if inlinable.contains_key(&t) && t != f.entry))
         .collect();
-    let mut changed = vec![];
-    for (i, f) in funcs.iter_mut().enumerate() {
-        let mut any = false;
-        // Call sites present before inlining.
-        let calls: Vec<BlockId> = (0..f.blocks.len() as BlockId)
-            .filter(|&b| matches!(f.blocks[b as usize].term, Term::Call { target: CallTarget::Direct(t), .. } if inlinable.contains_key(&t) && t != f.entry))
-            .collect();
-        for b in calls {
-            let Term::Call {
-                target: CallTarget::Direct(t),
-                ret,
-                cont,
-            } = f.blocks[b as usize].term.clone()
-            else {
-                unreachable!()
-            };
-            let g = &inlinable[&t];
-            if size(f) + size(g) > MAX_CALLER {
-                continue;
-            }
-            let entry = splice(f, g, ret, cont);
-            f.blocks[b as usize].term = Term::Jump(entry);
-            any = true;
+    for b in calls {
+        let Term::Call {
+            target: CallTarget::Direct(t),
+            ret,
+            cont,
+        } = f.blocks[b as usize].term.clone()
+        else {
+            unreachable!()
+        };
+        let g = &inlinable[&t];
+        if size(f) + size(g) > MAX_CALLER {
+            continue;
         }
-        if any {
-            changed.push(i);
-        }
+        let entry = splice(f, g, ret, cont);
+        f.blocks[b as usize].term = Term::Jump(entry);
+        any = true;
     }
-    changed
+    any
 }
 
 /// Consider only direct calls still present after ordinary inlining. The profile

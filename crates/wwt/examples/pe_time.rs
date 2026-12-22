@@ -1,5 +1,7 @@
-//! Times the phases of a whole-PE translation: `pe_time <fixture.pe> [guest MB]`.
+//! Times the phases of a whole-PE translation: `pe_time <fixture.pe> [guest MB] [threads]`.
+//! With a number of threads, times only the phases, on that many.
 use std::time::Instant;
+use wwt::parallel::NativeThreads;
 use wwt::{ir::Function, opt, pe::PeFile, translate, Config};
 
 fn size(f: &Function) -> usize {
@@ -20,34 +22,41 @@ fn main() {
     let t0 = Instant::now();
     let mut last = u32::MAX;
     let mut marks: Vec<(u32, f64)> = vec![];
-    let mut done = 0.0;
-    let mut cb = |p: translate::PePhase, n: usize, total: usize| {
+    let mut cb = |p: translate::PePhase, _: usize, _: usize| {
         let p = p as u32;
-        let now = t0.elapsed().as_secs_f64();
         if p != last {
-            marks.push((p, now));
+            marks.push((p, t0.elapsed().as_secs_f64()));
             last = p;
         }
-        if p == 2 && total > 0 && n == total {
-            done = now;
-        }
     };
-    let t = translate::translate_pe_with_progress(&pe, &cfg, &[], Some(&mut cb)).unwrap();
+    let threads = args.get(3).map(|s| s.parse().unwrap());
+    cfg.keep_ir = false;
+    let t = translate::translate_pe_on(
+        &NativeThreads(threads.unwrap_or(1)),
+        &pe,
+        &cfg,
+        &[],
+        Some(&mut cb),
+    )
+    .unwrap();
     let end = t0.elapsed().as_secs_f64();
     for (p, at) in &marks {
         println!(
             "{:<9} starts {at:.2}s",
-            ["discover", "lift", "optimize", "emit"][*p as usize]
+            ["discover", "lift", "optimize", "emit", "inline"][*p as usize]
         );
     }
-    println!("inlining  starts {done:.2}s");
     println!(
         "total {end:.2}s, {} functions, {} wasm bytes",
         t.entries.len(),
         t.wasm.len()
     );
     drop(t);
+    if threads.is_some() {
+        return;
+    }
 
+    cfg.keep_ir = true;
     cfg.inline = false;
     let mut funcs = translate::translate_pe_with_progress(&pe, &cfg, &[], None)
         .unwrap()

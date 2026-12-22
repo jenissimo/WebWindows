@@ -1,0 +1,143 @@
+//! Work shared between threads.
+//!
+//! What a thread is depends on the host: natively one of the operating
+//! system's, in a browser a worker that the page started and lent to the
+//! translator. A host provides [`Threads`]; the translator uses the loops
+//! below. Their results never depend on which thread did what, so every
+//! thread count produces the same module.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Threads that can work on something together.
+pub trait Threads: Sync {
+    /// Calls `own` on the calling thread and `others` on each other thread
+    /// that is free to help, which may be none. Returns when all these calls
+    /// have returned.
+    fn run(&self, others: &(dyn Fn() + Sync), own: &mut dyn FnMut());
+
+    /// Whether the thread asking, one of the others, may take more work.
+    fn goes_on(&self) -> bool {
+        true
+    }
+}
+
+/// Only the calling thread.
+pub struct OneThread;
+
+impl Threads for OneThread {
+    fn run(&self, _others: &(dyn Fn() + Sync), own: &mut dyn FnMut()) {
+        own();
+    }
+}
+
+/// This many threads of the operating system, the calling one included.
+#[cfg(not(target_family = "wasm"))]
+pub struct NativeThreads(pub usize);
+
+#[cfg(not(target_family = "wasm"))]
+impl Threads for NativeThreads {
+    fn run(&self, others: &(dyn Fn() + Sync), own: &mut dyn FnMut()) {
+        std::thread::scope(|s| {
+            for _ in 1..self.0 {
+                std::thread::Builder::new()
+                    .stack_size(64 << 20)
+                    .spawn_scoped(s, others)
+                    .expect("cannot start a thread");
+            }
+            own();
+        });
+    }
+}
+
+/// Items a thread takes at a time: few enough that no thread is left with
+/// much to do when the others run out of work.
+const CHUNK: usize = 8;
+
+/// Calls `work` on every item with its index. `progress` runs on the calling
+/// thread, now and then, with the number of items done.
+pub fn for_each<T: Send>(
+    threads: &dyn Threads,
+    items: &mut [T],
+    work: impl Fn(usize, &mut T) + Sync,
+    mut progress: impl FnMut(usize),
+) {
+    let total = items.len();
+    let chunks: Vec<Mutex<&mut [T]>> = items.chunks_mut(CHUNK).map(Mutex::new).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let step = || {
+        let at = next.fetch_add(1, Ordering::Relaxed);
+        let Some(chunk) = chunks.get(at) else {
+            return false;
+        };
+        // No other thread asks for this chunk: the lock only proves it.
+        let mut chunk = chunk.lock().unwrap();
+        for (i, item) in chunk.iter_mut().enumerate() {
+            work(at * CHUNK + i, item);
+        }
+        done.fetch_add(chunk.len(), Ordering::Relaxed);
+        true
+    };
+    threads.run(&|| while threads.goes_on() && step() {}, &mut || {
+        while step() {
+            progress(done.load(Ordering::Relaxed));
+        }
+    });
+    progress(total);
+}
+
+/// The results of `work` on every item, in the items' order.
+pub fn map<T: Sync, R: Send>(
+    threads: &dyn Threads,
+    items: &[T],
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    for_each(
+        threads,
+        &mut results,
+        |i, r| *r = Some(work(&items[i])),
+        |_| {},
+    );
+    results.into_iter().map(Option::unwrap).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visits_every_item_once_on_any_number_of_threads() {
+        for threads in [1, 2, 3, 7, 16] {
+            for n in [0, 1, CHUNK - 1, CHUNK, 1000] {
+                let threads = NativeThreads(threads);
+                let mut items = vec![0; n];
+                let mut reports = vec![];
+                for_each(
+                    &threads,
+                    &mut items,
+                    |i, item| *item += i + 1,
+                    |done| reports.push(done),
+                );
+                assert!(items.iter().enumerate().all(|(i, &item)| item == i + 1));
+                assert!(reports.is_sorted());
+                assert_eq!(reports.last(), Some(&n));
+                let squares = map(&threads, &items, |i| i * i);
+                assert!(squares.iter().zip(&items).all(|(s, i)| *s == i * i));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_panic_on_any_thread_reaches_the_caller() {
+        let mut items = vec![(); 100];
+        for_each(
+            &NativeThreads(4),
+            &mut items,
+            |i, _| assert_ne!(i, 60),
+            |_| {},
+        );
+    }
+}

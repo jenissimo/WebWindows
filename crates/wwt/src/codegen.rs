@@ -328,29 +328,42 @@ impl<'a> ModuleGen<'a> {
     }
 
     pub fn build(self, funcs: &[Function], meta_json: &str) -> Vec<u8> {
-        self.build_reporting(funcs, meta_json, None)
+        let bodies = funcs.iter().map(|f| self.function_code(f)).collect();
+        let entries: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
+        self.assemble(&entries, bodies, meta_json)
     }
 
-    pub(crate) fn build_reporting(
+    /// The code of one of the module's functions. Independent of the other
+    /// functions' code, so any thread can make it.
+    pub(crate) fn function_code(&self, f: &Function) -> FunctionCode {
+        assert_eq!(
+            f.mem64, self.cfg.mem64,
+            "function and module memory width differ"
+        );
+        assert_eq!(
+            f.mode == Mode::X64 && f.mem64,
+            self.code64,
+            "function and module code width differ"
+        );
+        let (body, residue, traps) = self.gen_function_full(f);
+        FunctionCode {
+            body: body.into_raw_body(),
+            residue,
+            traps,
+        }
+    }
+
+    /// The module, from the code of the functions at `entries`, in that
+    /// order.
+    pub(crate) fn assemble(
         mut self,
-        funcs: &[Function],
+        entries: &[u64],
+        bodies: Vec<FunctionCode>,
         meta_json: &str,
-        mut progress: Option<&mut dyn FnMut(usize)>,
     ) -> Vec<u8> {
         let mut module = Module::new();
         let at = self.addr_type();
         let ct = self.code_type();
-        for f in funcs {
-            assert_eq!(
-                f.mem64, self.cfg.mem64,
-                "function and module memory width differ"
-            );
-            assert_eq!(
-                f.mode == Mode::X64 && f.mem64,
-                self.code64,
-                "function and module code width differ"
-            );
-        }
 
         // Types.
         let mut types = TypeSection::new();
@@ -483,14 +496,14 @@ impl<'a> ModuleGen<'a> {
         for &t in &helper_type_idx {
             fsec.function(t);
         }
-        for _ in funcs {
+        for _ in entries {
             fsec.function(T_FN);
         }
         module.section(&fsec);
 
         // Element segment placing translated functions at table_base.
         let mut elems = ElementSection::new();
-        let idxs: Vec<u32> = (0..funcs.len() as u32)
+        let idxs: Vec<u32> = (0..entries.len() as u32)
             .map(|i| self.translated_func_index(i))
             .collect();
         if !idxs.is_empty() {
@@ -527,28 +540,22 @@ impl<'a> ModuleGen<'a> {
                 code.raw(body);
             });
         }
-        let mut residue = Vec::with_capacity(funcs.len());
+        let mut residue = Vec::with_capacity(entries.len());
         // Trapping accesses, at first by their offset in the code section's
         // entries.
         let mut traps = Vec::new();
-        for (index, f) in funcs.iter().enumerate() {
-            let (body, r, t) = self.gen_function_full(f);
-            let start = code.byte_len() + leb_len(body.byte_len());
-            traps.extend(t.into_iter().map(|t| TrapSite {
+        for f in bodies {
+            let start = code.byte_len() + leb_len(f.body.len());
+            traps.extend(f.traps.into_iter().map(|t| TrapSite {
                 at: start as u32 + t.at,
                 ..t
             }));
-            code.function(&body);
-            residue.push(r);
-            if (index + 1) % 64 == 0 || index + 1 == funcs.len() {
-                if let Some(progress) = &mut progress {
-                    progress(index + 1);
-                }
-            }
+            code.raw(&f.body);
+            residue.push(f.residue);
         }
         // The entries start after the section's id, size and count.
-        let count = (self.helpers.len() + funcs.len()) as u32;
-        let entries = module.len()
+        let count = (self.helpers.len() + entries.len()) as u32;
+        let code_start = module.len()
             + 1
             + leb_len(leb_len(count as usize) + code.byte_len())
             + leb_len(count as usize);
@@ -560,10 +567,10 @@ impl<'a> ModuleGen<'a> {
         for (i, h) in self.helpers.iter().enumerate() {
             fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
         }
-        for (i, f) in funcs.iter().enumerate() {
-            let name = match self.names.get(&f.entry) {
-                Some(n) => format!("{n}@{:x}", f.entry),
-                None => format!("x86_{:x}", f.entry),
+        for (i, &entry) in entries.iter().enumerate() {
+            let name = match self.names.get(&entry) {
+                Some(n) => format!("{n}@{entry:x}"),
+                None => format!("x86_{entry:x}"),
             };
             fnames.append(self.translated_func_index(i as u32), &name);
         }
@@ -572,13 +579,13 @@ impl<'a> ModuleGen<'a> {
         module.section(&names);
 
         // Function address map and metadata.
-        let mut map = Vec::with_capacity(4 + funcs.len() * 8);
-        map.extend_from_slice(&(funcs.len() as u32).to_le_bytes());
-        for f in funcs {
+        let mut map = Vec::with_capacity(4 + entries.len() * 8);
+        map.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for &entry in entries {
             if self.code64 {
-                map.extend_from_slice(&f.entry.to_le_bytes());
+                map.extend_from_slice(&entry.to_le_bytes());
             } else {
-                map.extend_from_slice(&(f.entry as u32).to_le_bytes());
+                map.extend_from_slice(&(entry as u32).to_le_bytes());
             }
         }
         module.section(&CustomSection {
@@ -618,7 +625,7 @@ impl<'a> ModuleGen<'a> {
                     None => (0, 0),
                 };
                 let flags = operand | if t.write { abi::trap::WRITE } else { 0 };
-                data.extend_from_slice(&(entries as u32 + t.at).to_le_bytes());
+                data.extend_from_slice(&(code_start as u32 + t.at).to_le_bytes());
                 data.extend_from_slice(&(t.eip as u32).to_le_bytes());
                 data.extend_from_slice(&flags.to_le_bytes());
                 data.extend_from_slice(&disp.to_le_bytes());
@@ -675,6 +682,14 @@ impl<'a> ModuleGen<'a> {
         let (body, traps) = g.finish();
         (body, r, traps)
     }
+}
+
+/// A translated function's body, the emulation left in it and its trapping
+/// accesses.
+pub(crate) struct FunctionCode {
+    body: Vec<u8>,
+    residue: Residue,
+    traps: Vec<TrapSite>,
 }
 
 /// A guest access that relies on the engine's bounds trap (fast mode):
