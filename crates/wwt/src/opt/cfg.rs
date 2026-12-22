@@ -1,11 +1,11 @@
-//! Control-flow facts of a function that several passes read. They hold as
-//! long as no terminator changes its kind or its targets.
+//! Control-flow facts of a function that several passes and code generation
+//! read. They hold as long as no terminator changes its kind or its targets.
 
 use super::{reset, term_sync, StateMask};
 use crate::ir::*;
 
 /// The position of a block the entry does not reach.
-pub(super) const UNREACHED: u32 = u32::MAX;
+pub const UNREACHED: u32 = u32::MAX;
 
 /// One list of blocks per block, stored back to back.
 #[derive(Default)]
@@ -21,8 +21,9 @@ impl Lists {
     }
 }
 
+/// Its buffers are reused by the next `build`.
 #[derive(Default)]
-pub(super) struct Cfg {
+pub struct Cfg {
     succs: Lists,
     preds: Lists,
     /// `Function::rpo`.
@@ -33,11 +34,27 @@ pub(super) struct Cfg {
     /// contain every retreating edge: from a block outside them control never
     /// comes back to it, and a block after one never leads into it.
     pub loops: Vec<(u32, u32)>,
-    /// `preempt_points`.
+    /// Every retreating edge goes to a block that dominates its source.
+    pub reducible: bool,
+    /// Blocks whose edges may get a preemption check in code generation
+    /// (`codegen::preempt_check`): a thread that has used up its time slice
+    /// writes its state back there and later resumes at the edge's target,
+    /// so all dirty state must still be in its vregs at the block's end.
+    /// These are blocks with a retreating edge in reverse postorder (loop
+    /// back edges), and in an irreducible function also blocks with an edge
+    /// into a block with several predecessors, since making it reducible
+    /// turns edges into loop entries into back edges.
     pub preempt: Vec<bool>,
     sync: Vec<StateMask>,
     stack: Vec<(BlockId, u32)>,
+    /// By position in `order`: the immediate dominator's position. Empty
+    /// until something needs it.
     idom: Vec<u32>,
+    /// By position in `order`: where the block's subtree starts in a
+    /// preorder of the dominator tree, and its size.
+    subtree: Vec<(u32, u32)>,
+    /// Where the next child of a block starts in that preorder.
+    next: Vec<u32>,
 }
 
 impl Cfg {
@@ -47,18 +64,43 @@ impl Cfg {
         self.complete(f);
     }
 
+    /// `build` with the dominator tree, for `idom` and `dominates`.
+    pub fn build_with_dominators(&mut self, f: &Function) {
+        self.build(f);
+        if self.idom.is_empty() {
+            self.find_dominators();
+        }
+        let n = self.order.len();
+        reset(&mut self.subtree, n, (0, 1));
+        for i in (1..n).rev() {
+            let size = self.subtree[i].1;
+            self.subtree[self.idom[i] as usize].1 += size;
+        }
+        reset(&mut self.next, 1, 1);
+        for i in 1..n {
+            let next = &mut self.next[self.idom[i] as usize];
+            let start = *next;
+            *next += self.subtree[i].1;
+            self.subtree[i].0 = start;
+            self.next.push(start + 1);
+        }
+    }
+
     /// Computes the rest after `build_order`.
     pub fn complete(&mut self, f: &Function) {
         self.build_preds();
         self.build_loops();
-        let irreducible = !self.is_reducible();
+        self.idom.clear();
+        self.reducible = self.loops.is_empty() || {
+            self.find_dominators();
+            self.loops_have_one_entry()
+        };
         self.preempt.clear();
         for b in 0..f.blocks.len() as BlockId {
             let at = self.pos[b as usize];
-            let preempt = self
-                .succs(b)
-                .iter()
-                .any(|&s| self.pos[s as usize] <= at || irreducible && self.preds.of(s).len() > 1);
+            let preempt = self.succs(b).iter().any(|&s| {
+                self.pos[s as usize] <= at || !self.reducible && self.preds.of(s).len() > 1
+            });
             self.preempt.push(preempt);
         }
         self.sync.clear();
@@ -161,13 +203,8 @@ impl Cfg {
         }
     }
 
-    /// `reducible::is_reducible`: every retreating edge goes to a block that
-    /// dominates its source.
-    fn is_reducible(&mut self) -> bool {
-        if self.loops.is_empty() {
-            return true;
-        }
-        // Immediate dominators, by position in `order`.
+    /// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm".
+    fn find_dominators(&mut self) {
         let mut idom = std::mem::take(&mut self.idom);
         reset(&mut idom, self.order.len(), UNREACHED);
         idom[0] = 0;
@@ -195,22 +232,54 @@ impl Cfg {
                 }
                 if new != idom[i] {
                     idom[i] = new;
-                    changed = true;
+                    // Without loops, the pass has seen every predecessor.
+                    changed = !self.loops.is_empty();
                 }
             }
         }
-        let reducible = (0..self.order.len() as u32).all(|i| {
+        self.idom = idom;
+    }
+
+    fn loops_have_one_entry(&self) -> bool {
+        (0..self.order.len() as u32).all(|i| {
             self.succs(self.order[i as usize]).iter().all(|&s| {
                 let head = self.pos[s as usize];
                 let mut a = i;
                 while a > head {
-                    a = idom[a as usize];
+                    a = self.idom[a as usize];
                 }
                 head > i || a == head
             })
-        });
-        self.idom = idom;
-        reducible
+        })
+    }
+
+    /// The immediate dominator of a reachable block (the entry's is itself).
+    pub fn idom(&self, b: BlockId) -> BlockId {
+        self.order[self.idom[self.pos[b as usize] as usize] as usize]
+    }
+
+    /// Whether every path from the entry to `b`, which must be reachable,
+    /// goes through `a`.
+    pub fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        let a = self.pos[a as usize];
+        a != UNREACHED && {
+            let (start, size) = self.subtree[a as usize];
+            let b = self.subtree[self.pos[b as usize] as usize].0;
+            b.wrapping_sub(start) < size
+        }
+    }
+
+    pub fn is_reachable(&self, b: BlockId) -> bool {
+        self.pos[b as usize] != UNREACHED
+    }
+
+    /// The reachable predecessors of `b` that do not come before it.
+    pub fn retreating_into(&self, b: BlockId) -> impl Iterator<Item = BlockId> + '_ {
+        let to = self.pos[b as usize];
+        self.preds(b).iter().copied().filter(move |&p| {
+            let from = self.pos[p as usize];
+            from != UNREACHED && from >= to
+        })
     }
 
     /// `Term::successors` of block `b`.

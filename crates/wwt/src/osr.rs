@@ -17,8 +17,8 @@
 use crate::abi::cpu;
 use crate::codegen::Registers;
 use crate::ir::*;
-use crate::opt::{self, Analysis};
-use crate::reducible::Cfg;
+use crate::opt::cfg::Cfg;
+use crate::opt::Liveness;
 
 /// Back edges between re-entries.
 pub const PERIOD: u32 = 1 << 16;
@@ -33,9 +33,15 @@ pub struct Reentry {
     pub latches: Vec<BlockId>,
 }
 
-/// The headers of `f` that get a re-entry point, and `f`'s analysis if it
-/// took one to tell. `cfg` and `regs` describe `f`, which must be reducible.
-pub fn headers(f: &Function, cfg: &Cfg, regs: &Registers) -> (Vec<BlockId>, Option<Analysis>) {
+/// The headers of `f` that get a re-entry point, and whether it took an
+/// analysis to tell, which is now in `live`. `cfg` and `regs` describe `f`,
+/// which must be reducible.
+pub fn headers(
+    f: &Function,
+    cfg: &Cfg,
+    regs: &Registers,
+    live: &mut Liveness,
+) -> (Vec<BlockId>, bool) {
     // Only outermost loops: making an inner loop's header reachable from
     // the entry would give its enclosing loop a second entry (irreducible).
     let mut headers: Vec<BlockId> = vec![];
@@ -56,29 +62,24 @@ pub fn headers(f: &Function, cfg: &Cfg, regs: &Registers) -> (Vec<BlockId>, Opti
         in_loop[h as usize] = true;
         while let Some(b) = work.pop() {
             if cfg.is_reachable(b) && !std::mem::replace(&mut in_loop[b as usize], true) {
-                work.extend(cfg.predecessors(b));
+                work.extend(cfg.preds(b));
             }
         }
     }
     headers.retain(|&h| h != 0);
     if headers.is_empty() || only_state_live(cfg, regs, &headers) {
-        return (headers, None);
+        return (headers, false);
     }
-    let a = opt::analyze(f);
-    headers.retain(|&h| {
-        a.global
-            .iter()
-            .enumerate()
-            .all(|(d, &v)| v < NUM_STATE || !a.live_in[h as usize].contains(d))
-    });
-    (headers, Some(a))
+    live.analyze(f, cfg);
+    headers.retain(|&h| live.only_state_live_in(h));
+    (headers, true)
 }
 
 /// Whether it is certain that no temporary is live at `headers`. It counts
-/// every use, also by code whose own result is dead, so `opt::analyze` may
+/// every use, also by code whose own result is dead, so [`Liveness`] may
 /// find fewer live temporaries, but never more.
 fn only_state_live(cfg: &Cfg, regs: &Registers, headers: &[BlockId]) -> bool {
-    let blocks = cfg.blocks();
+    let blocks = cfg.pos.len();
     // Follow each use back to the definition. Long live ranges are left to
     // the analysis.
     let mut steps = 16 * blocks;
@@ -98,7 +99,7 @@ fn only_state_live(cfg: &Cfg, regs: &Registers, headers: &[BlockId]) -> bool {
             }
             steps -= 1;
             work.extend(
-                cfg.predecessors(b)
+                cfg.preds(b)
                     .iter()
                     .filter(|&&p| p != from && cfg.is_reachable(p)),
             );
@@ -115,7 +116,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     let entry_addr = f.blocks[0].addr;
     let old_entry = f.new_block(entry_addr);
     f.blocks.swap(0, old_entry as usize);
-    for &p in cfg.predecessors(0) {
+    for &p in cfg.preds(0) {
         let p = if p == 0 { old_entry } else { p };
         for s in f.blocks[p as usize].term.successors_mut() {
             if *s == 0 {

@@ -1,4 +1,4 @@
-//! Liveness, for code generation ([`Analysis`]) and dead-code elimination.
+//! Liveness, for code generation and dead-code elimination.
 //!
 //! The function is first reduced to one [`Step`] per instruction: the bits of
 //! the registers it writes and reads, and whether it must stay or can fault.
@@ -11,10 +11,7 @@
 
 use super::cfg::{Cfg, UNREACHED};
 use super::operands::reads;
-use super::{
-    call_preserved, reset, state_bit, Analysis, BitSet, StateMask, ALL_STATE, FAULT_SYNC,
-    STATE_BITS,
-};
+use super::{call_preserved, reset, state_bit, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
 use crate::ir::*;
 
 const NONE: u32 = u32::MAX;
@@ -63,8 +60,10 @@ struct BlockInfo {
     term: [u32; 2],
 }
 
+/// What is live and which state is dirty in a function. Its buffers are
+/// reused for the next one.
 #[derive(Default)]
-pub(super) struct Liveness {
+pub struct Liveness {
     steps: Vec<Step>,
     reads: Vec<u32>,
     /// For each faulting step, the state its block writes before it.
@@ -107,6 +106,51 @@ fn remove(set: &mut [u64], bit: u32) {
 }
 
 impl Liveness {
+    /// Finds the facts of `f`, which `cfg` describes.
+    pub(crate) fn analyze(&mut self, f: &Function, cfg: &Cfg) {
+        self.build(f, cfg);
+        self.solve(cfg, |l, b, known| {
+            if !known {
+                l.flow(cfg, b);
+            }
+        });
+    }
+
+    /// Dirty state vregs on entry to `b`.
+    pub fn dirty_in(&self, b: BlockId) -> StateMask {
+        self.dirty_in[b as usize]
+    }
+
+    /// Dirty state vregs at the end of `b` (before the terminator).
+    pub fn dirty_end(&self, b: BlockId) -> StateMask {
+        self.dirty_end[b as usize]
+    }
+
+    /// The state vregs, and the temporaries that are live across blocks.
+    pub fn global(&self) -> &[V] {
+        &self.global
+    }
+
+    fn live_into(&self, b: BlockId) -> &[u64] {
+        &self.live_in[b as usize * self.words..][..self.words]
+    }
+
+    pub fn is_live_in(&self, b: BlockId, v: V) -> bool {
+        let bit = self.bit[v as usize];
+        bit != NONE && has(self.live_into(b), bit)
+    }
+
+    /// State vregs live on entry to `b`.
+    pub fn state_live_in(&self, b: BlockId) -> StateMask {
+        self.live_into(b)[0] & STATE_BITS
+    }
+
+    /// Whether no temporary is live on entry to `b`.
+    pub fn only_state_live_in(&self, b: BlockId) -> bool {
+        let live = self.live_into(b);
+        live[0] & !STATE_BITS == 0 && live[1..].iter().all(|&w| w == 0)
+    }
+
     fn build(&mut self, f: &Function, cfg: &Cfg) {
         self.number(f);
         self.dirty(f, cfg);
@@ -512,23 +556,6 @@ fn written_back(dirty: StateMask, flags: u32) -> StateMask {
         } else {
             FAULT_SYNC
         }
-}
-
-pub(super) fn analyze(f: &Function, cfg: &Cfg, l: &mut Liveness) -> Analysis {
-    l.build(f, cfg);
-    l.solve(cfg, |l, b, known| {
-        if !known {
-            l.flow(cfg, b);
-        }
-    });
-    Analysis {
-        dirty_in: l.dirty_in.clone(),
-        dirty_end: l.dirty_end.clone(),
-        dense: l.bit.clone(),
-        global: l.global.clone(),
-        live_in: l.live_in.chunks_exact(l.words).map(BitSet::of).collect(),
-        preempt: cfg.preempt.clone(),
-    }
 }
 
 /// Removes instructions whose results are never used, in rounds, each on the

@@ -22,7 +22,6 @@ pub fn put(out: &mut Vec<u8>, i: &W) {
         W::Br(n) => op_index(out, 0x0c, *n),
         W::BrIf(n) => op_index(out, 0x0d, *n),
         W::Call(n) => op_index(out, 0x10, *n),
-        W::ReturnCall(n) => op_index(out, 0x12, *n),
         _ => match plain(i) {
             0 => match access(i) {
                 Some((op, m)) if m.memory_index == 0 && m.offset <= u32::MAX as u64 => {
@@ -34,6 +33,11 @@ pub fn put(out: &mut Vec<u8>, i: &W) {
             op => out.push(op),
         },
     }
+}
+
+/// Appends a call or tail call up to the number of the function it calls.
+pub fn unnumbered_call(out: &mut Vec<u8>, tail: bool) {
+    out.push(if tail { 0x12 } else { 0x10 });
 }
 
 /// Appends an unsigned LEB128.

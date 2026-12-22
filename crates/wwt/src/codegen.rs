@@ -25,16 +25,17 @@ use crate::abi::{self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layo
 use crate::discover::CodeSource;
 use crate::flags::{self, E};
 use crate::ir::*;
-use crate::opt::{self, Analysis, StateMask, ALL_STATE, FAULT_SYNC};
+use crate::opt::cfg::{Cfg, UNREACHED};
+use crate::opt::{self, Liveness, StateMask, ALL_STATE, FAULT_SYNC};
 use crate::osr;
-use crate::reducible::{self, Cfg};
+use crate::reducible;
 
 mod encode;
 mod registers;
 mod store_spans;
 
 pub(crate) use registers::Registers;
-use registers::{NO_BLOCK, UNASSIGNED};
+use registers::{in_order, NOT_DEFERRED, NO_BLOCK, UNASSIGNED};
 use store_spans::StoreSpans;
 
 /// Append-only order for the x86 per-CPU event snapshot. Counts wrap at 2^32.
@@ -204,12 +205,6 @@ pub struct ModuleGen<'a> {
     /// [`imports::CODE_PAGES`] pages. Otherwise code addresses are 32-bit
     /// (x86-64 images then sit below 4 GB).
     pub code64: bool,
-    helpers: Vec<Helper>,
-    lazy_conditions: u8,
-    /// Names of the native implementations the functions leave through or
-    /// try, with the number of constant arguments they take after the CPU
-    /// state.
-    natives: Vec<(&'static str, usize)>,
     /// Symbol names by x86 address, for the name section.
     names: Option<&'a HashMap<u64, String>>,
     /// The x86 code, to describe trapping accesses' memory operands in
@@ -220,53 +215,60 @@ pub struct ModuleGen<'a> {
 
 /// What functions need of their module, each in the order of its first use.
 #[derive(Default)]
-pub struct Needs {
+struct Needs {
     helpers: Vec<Helper>,
     lazy_conditions: u8,
+    /// Names of the native implementations the functions leave through or
+    /// try, with the number of constant arguments they take after the CPU
+    /// state.
     natives: Vec<(&'static str, usize)>,
 }
 
 impl Needs {
-    pub fn of(f: &Function) -> Needs {
+    fn of(f: &Function) -> Needs {
         let mut needs = Needs::default();
-        needs.add(f);
-        needs
-    }
-
-    fn add(&mut self, f: &Function) {
         for b in &f.blocks {
             match &b.term {
-                Term::Native(n) => self.native((*n, 0)),
-                Term::NativeTry { name, args, .. } => self.native((*name, args.len())),
+                Term::Native(n) => needs.native((*n, 0)),
+                Term::NativeTry { name, args, .. } => needs.native((*name, args.len())),
                 _ => {}
             }
             for (i, inst) in b.insts.iter().enumerate() {
                 match &inst.op {
-                    Op::RoundPc { .. } => self.helper(Helper::RoundSignificand24),
+                    Op::RoundPc { .. } => needs.helper(Helper::RoundSignificand24),
                     Op::CallHelper(h, args) => {
                         if *h == Helper::EvalCond {
                             let cc = b.insts[..i].iter().rfind(|inst| inst.dst == Some(args[0]));
-                            self.lazy_conditions |= match cc.map(|inst| &inst.op) {
+                            needs.lazy_conditions |= match cc.map(|inst| &inst.op) {
                                 Some(Op::Const(c)) => 1 << ((c & 15) >> 1),
                                 _ => u8::MAX,
                             };
                         }
                         if *h == Helper::EvalCond64 {
-                            self.helper(Helper::Eflags64);
+                            needs.helper(Helper::Eflags64);
                         }
-                        self.helper(*h);
+                        needs.helper(*h);
                     }
                     _ => {}
                 }
             }
         }
+        needs
     }
 
-    /// Adds the needs of functions that come after those here.
-    pub fn append(&mut self, later: Needs) {
-        self.lazy_conditions |= later.lazy_conditions;
-        later.helpers.into_iter().for_each(|h| self.helper(h));
-        later.natives.into_iter().for_each(|n| self.native(n));
+    /// Those of a module, from those of its functions in table order.
+    fn of_module<'n>(functions: impl Iterator<Item = &'n Needs>) -> Needs {
+        // The flag helpers come first, in every module.
+        let mut all = Needs {
+            helpers: vec![Helper::Eflags, Helper::EvalCond],
+            ..Needs::default()
+        };
+        for needs in functions {
+            all.lazy_conditions |= needs.lazy_conditions;
+            needs.helpers.iter().for_each(|&h| all.helper(h));
+            needs.natives.iter().for_each(|&n| all.native(n));
+        }
+        all
     }
 
     fn helper(&mut self, h: Helper) {
@@ -280,37 +282,73 @@ impl Needs {
             self.natives.push(n);
         }
     }
+
+    fn helper_position(&self, h: Helper) -> u32 {
+        self.helpers.iter().position(|x| *x == h).unwrap() as u32
+    }
+
+    fn native_position(&self, name: &str) -> u32 {
+        self.natives.iter().position(|n| n.0 == name).unwrap() as u32
+    }
+
+    // The numbers functions have in a module that needs this: natives, which
+    // are its last imports, then helpers, then the translated functions.
+
+    fn native_index(&self, name: &str) -> u32 {
+        F_FIRST_NATIVE + self.native_position(name)
+    }
+
+    fn first_helper(&self) -> u32 {
+        F_FIRST_NATIVE + self.natives.len() as u32
+    }
+
+    fn helper_index(&self, h: Helper) -> u32 {
+        self.first_helper() + self.helper_position(h)
+    }
+
+    /// Of the translated function at position `i` of the table.
+    fn function_index(&self, i: u32) -> u32 {
+        self.first_helper() + self.helpers.len() as u32 + i
+    }
+}
+
+/// A function whose number in the module depends on what all of the module's
+/// functions need.
+#[derive(Clone, Copy)]
+enum Callee {
+    /// By position in the `Needs` of the function that calls it.
+    Helper(u32),
+    Native(u32),
+    /// By position in the table.
+    Function(u32),
+}
+
+/// A call without the number of its callee, which belongs at `at` in the
+/// code: [`ModuleGen::assemble`] puts it there.
+#[derive(Clone, Copy)]
+struct Call {
+    at: u32,
+    callee: Callee,
 }
 
 impl<'a> ModuleGen<'a> {
     pub fn new(cfg: &'a CodegenConfig, funcs: &[Function]) -> ModuleGen<'a> {
-        let mut needs = Needs::default();
-        funcs.iter().for_each(|f| needs.add(f));
         let entries: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
-        ModuleGen::with_needs(cfg, &entries, needs)
+        ModuleGen::for_entries(cfg, &entries)
             .with_code64(cfg.mem64 && funcs.first().is_some_and(|f| f.mode == Mode::X64))
     }
 
-    /// For the functions at `entries`, which together need `needs`.
-    pub fn with_needs(cfg: &'a CodegenConfig, entries: &[u64], needs: Needs) -> ModuleGen<'a> {
+    /// For the functions at `entries`, in table order.
+    pub fn for_entries(cfg: &'a CodegenConfig, entries: &[u64]) -> ModuleGen<'a> {
         let mut func_index =
             HashMap::with_capacity_and_hasher(entries.len(), BuildHasherDefault::default());
         for (i, &entry) in entries.iter().enumerate() {
             func_index.insert(entry, i as u32);
         }
-        // The flag helpers come first, in every module.
-        let mut all = Needs {
-            helpers: vec![Helper::Eflags, Helper::EvalCond],
-            ..Needs::default()
-        };
-        all.append(needs);
         ModuleGen {
             cfg,
             func_index,
             code64: false,
-            helpers: all.helpers,
-            lazy_conditions: all.lazy_conditions,
-            natives: all.natives,
             names: None,
             code: None,
             smc_ranges: Vec::new(),
@@ -344,26 +382,8 @@ impl<'a> ModuleGen<'a> {
         self
     }
 
-    fn num_func_imports(&self) -> u32 {
-        F_FIRST_NATIVE + self.natives.len() as u32
-    }
-
-    fn native_func_index(&self, name: &str) -> u32 {
-        F_FIRST_NATIVE + self.natives.iter().position(|n| n.0 == name).unwrap() as u32
-    }
-
-    fn helper_func_index(&self, h: Helper) -> u32 {
-        self.num_func_imports() + self.helpers.iter().position(|x| *x == h).unwrap() as u32
-    }
-
-    fn translated_func_index(&self, i: u32) -> u32 {
-        self.num_func_imports() + self.helpers.len() as u32 + i
-    }
-
-    pub fn direct_target(&self, addr: u64) -> Option<u32> {
-        self.func_index
-            .get(&addr)
-            .map(|&i| self.translated_func_index(i))
+    fn direct_target(&self, addr: u64) -> Option<Callee> {
+        self.func_index.get(&addr).map(|&i| Callee::Function(i))
     }
 
     /// Type of the CPU pointer and of addresses into the memory.
@@ -404,6 +424,7 @@ impl<'a> ModuleGen<'a> {
     /// the same order.
     pub fn assemble(&self, entries: &[u64], bodies: Vec<FunctionCode>, meta_json: &str) -> Vec<u8> {
         assert_eq!(bodies.len(), entries.len(), "every function has its code");
+        let needs = Needs::of_module(bodies.iter().map(|b| &b.needs));
         let mut module = Module::new();
         let at = self.addr_type();
         let ct = self.code_type();
@@ -421,7 +442,7 @@ impl<'a> ModuleGen<'a> {
         types.ty().function([at, ct], [ValType::I32]);
         let mut helper_types: Vec<(Vec<Ty>, Ty)> = vec![];
         let mut helper_type_idx = vec![];
-        for h in &self.helpers {
+        for h in &needs.helpers {
             let (params, ret) = h.signature();
             let key = (params.to_vec(), ret);
             let idx = match helper_types.iter().position(|k| *k == key) {
@@ -438,7 +459,7 @@ impl<'a> ModuleGen<'a> {
         }
         // Natives with constant arguments: (cpu, args...) -> next eip.
         let mut native_type_idx = vec![];
-        for &(_, nargs) in &self.natives {
+        for &(_, nargs) in &needs.natives {
             if nargs == 0 {
                 native_type_idx.push(T_FN);
                 continue;
@@ -482,7 +503,7 @@ impl<'a> ModuleGen<'a> {
             EntityType::Function(T_PREEMPT),
         );
         // Native implementations follow (F_FIRST_NATIVE on).
-        for (&(n, _), &t) in self.natives.iter().zip(&native_type_idx) {
+        for (&(n, _), &t) in needs.natives.iter().zip(&native_type_idx) {
             imp.import(imports::MODULE, n, EntityType::Function(t));
         }
         imp.import(
@@ -548,7 +569,7 @@ impl<'a> ModuleGen<'a> {
         // Element segment placing translated functions at table_base.
         let mut elems = ElementSection::new();
         let idxs: Vec<u32> = (0..entries.len() as u32)
-            .map(|i| self.translated_func_index(i))
+            .map(|i| needs.function_index(i))
             .collect();
         if !idxs.is_empty() {
             elems.active(
@@ -562,7 +583,7 @@ impl<'a> ModuleGen<'a> {
         exports.export(
             abi::EFLAGS_EXPORT,
             ExportKind::Func,
-            self.helper_func_index(Helper::Eflags),
+            needs.helper_index(Helper::Eflags),
         );
         module.section(&exports);
 
@@ -571,17 +592,19 @@ impl<'a> ModuleGen<'a> {
         let start = module.finish();
 
         let mut helpers = vec![];
-        let eflags = self.helper_func_index(Helper::Eflags);
-        for h in self.helpers.clone() {
+        let eflags = needs.helper_index(Helper::Eflags);
+        for &h in &needs.helpers {
             let eflags = match h {
-                Helper::EvalCond64 => self.helper_func_index(Helper::Eflags64),
+                Helper::EvalCond64 => needs.helper_index(Helper::Eflags64),
                 _ => eflags,
             };
             HELPER_BODIES.with(|cache| {
                 let mut cache = cache.borrow_mut();
                 let body = cache
-                    .entry((h, eflags, self.lazy_conditions))
-                    .or_insert_with(|| gen_helper(h, eflags, self.lazy_conditions).into_raw_body());
+                    .entry((h, eflags, needs.lazy_conditions))
+                    .or_insert_with(|| {
+                        gen_helper(h, eflags, needs.lazy_conditions).into_raw_body()
+                    });
                 encode::index(&mut helpers, body.len() as u32);
                 helpers.extend_from_slice(body);
             });
@@ -590,15 +613,15 @@ impl<'a> ModuleGen<'a> {
         // Names, for profilers and debuggers: `symbol@address` or
         // `x86_address`.
         let mut fnames = NameMap::new();
-        for (i, h) in self.helpers.iter().enumerate() {
-            fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
+        for (i, h) in needs.helpers.iter().enumerate() {
+            fnames.append(needs.first_helper() + i as u32, &format!("helper_{h:?}"));
         }
         for (i, entry) in entries.iter().enumerate() {
             let name = match self.names.and_then(|names| names.get(entry)) {
                 Some(n) => format!("{n}@{entry:x}"),
                 None => format!("x86_{entry:x}"),
             };
-            fnames.append(self.translated_func_index(i as u32), &name);
+            fnames.append(needs.function_index(i as u32), &name);
         }
         let mut names = NameSection::new();
         names.functions(&fnames);
@@ -642,8 +665,9 @@ impl<'a> ModuleGen<'a> {
 
         // The module may be large: it is allocated once, with four bytes to
         // spare, so that a host can put the length in front without a copy.
-        let count = self.helpers.len() + entries.len();
-        let entry_bytes: usize = bodies.iter().map(|b| b.entry().len()).sum();
+        let count = needs.helpers.len() + entries.len();
+        let sizes: Vec<usize> = bodies.iter().map(|b| b.size(&needs)).collect();
+        let entry_bytes: usize = sizes.iter().map(|&size| leb_len(size) + size).sum();
         let code = leb_len(count) + helpers.len() + entry_bytes;
         let size = start.len() + 1 + leb_len(code) + code + end.len() + traps;
         let mut out = Vec::with_capacity(size + 4);
@@ -653,24 +677,40 @@ impl<'a> ModuleGen<'a> {
         count.encode(&mut out);
         out.extend_from_slice(&helpers);
         let mut at = out.len();
-        for body in &bodies {
-            out.extend_from_slice(body.entry());
+        for (body, &size) in bodies.iter().zip(&sizes) {
+            encode::index(&mut out, size as u32);
+            let mut copied = 0;
+            for (place, number) in body.numbers(&needs) {
+                out.extend_from_slice(&body.code()[copied..place]);
+                encode::index(&mut out, number);
+                copied = place;
+            }
+            out.extend_from_slice(&body.code()[copied..]);
         }
         out.extend_from_slice(&end);
-        for body in &bodies {
+        for (body, &size) in bodies.iter().zip(&sizes) {
+            at += leb_len(size);
+            // The numbers put in before an access moved it.
+            let mut numbers = body.numbers(&needs).peekable();
+            let mut moved = 0;
             for row in body.traps().as_chunks::<TRAP_ROW>().0 {
                 let offset = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-                out.extend_from_slice(&(offset + at as u32).to_le_bytes());
+                while let Some((_, n)) = numbers.next_if(|&(place, _)| place <= offset as usize) {
+                    moved += leb_len(n as usize);
+                }
+                let offset = at + offset as usize + moved;
+                out.extend_from_slice(&(offset as u32).to_le_bytes());
                 out.extend_from_slice(&row[4..]);
             }
-            at += body.entry().len();
+            at += size;
         }
         debug_assert_eq!(out.len(), size);
         out
     }
 
-    /// Generates the code of one of the module's functions. Any number of
-    /// threads can do this at a time, each with its own `scratch`. A caller
+    /// Generates the code of one of the module's functions, which depends on
+    /// the others only in which entries the module has. Any number of threads
+    /// can do this at a time, each with its own `scratch`. A caller
     /// that is done with the function had better pass it owned: it is freed
     /// here, and most are changed first, which copies one that is not.
     pub fn function_code(&self, mut f: Cow<Function>, scratch: &mut Scratch) -> FunctionCode {
@@ -686,40 +726,44 @@ impl<'a> ModuleGen<'a> {
         let Scratch {
             cfg,
             next_cfg,
+            live,
             tables,
         } = scratch;
-        cfg.compute(&f);
+        cfg.build_with_dominators(&f);
         // Where the optimizer kept the state a preemption check writes back.
         let lifted = Lifted {
             blocks: f.blocks.len(),
-            preempt: cfg.preempt_points(),
+            preempt: cfg.preempt.clone(),
             irreducible: !cfg.reducible,
+            needs: Needs::of(&f),
         };
         if lifted.irreducible {
             let f = f.to_mut();
             reducible::merge_switches(f);
             reducible::make_reducible(f);
-            cfg.compute(f);
+            cfg.build_with_dominators(f);
         }
         tables.regs.read(&f);
-        let mut analysis = None;
+        let mut analyzed = false;
         let mut reentry = None;
         // Never trade structured code for re-entry.
         if self.cfg.osr && cfg.reducible {
-            let (headers, a) = osr::headers(&f, cfg, &tables.regs);
-            if headers.is_empty() {
-                analysis = a;
-            } else {
+            let headers;
+            (headers, analyzed) = osr::headers(&f, cfg, &tables.regs, live);
+            if !headers.is_empty() {
+                analyzed = false;
                 let f = f.to_mut();
                 reentry = Some(osr::add_reentry(f, cfg, &headers));
                 tables.regs.reenter(f);
-                next_cfg.compute(f);
+                next_cfg.build_with_dominators(f);
                 std::mem::swap(cfg, next_cfg);
                 debug_assert!(cfg.reducible);
             }
         }
-        let a = analysis.unwrap_or_else(|| opt::analyze(&f));
-        let mut g = FnGen::new(self, &f, &a, cfg, tables, lifted, reentry);
+        if !analyzed {
+            live.analyze(&f, cfg);
+        }
+        let mut g = FnGen::new(self, &f, live, cfg, tables, lifted, reentry);
         g.run();
         g.finish()
     }
@@ -739,10 +783,13 @@ fn custom_section_header(out: &mut Vec<u8>, name: &str, len: usize) {
 
 /// A function's code, with what the module says about it.
 pub struct FunctionCode {
-    /// Its entry in the code section, then its rows of `wwt.traps`, with
-    /// code offsets that count from the start of the entry.
+    /// Its code but for the numbers of `calls`, then its rows of
+    /// `wwt.traps`, with offsets into that code.
     bytes: Vec<u8>,
-    entry_len: usize,
+    code_len: usize,
+    /// In the order of their places.
+    calls: Box<[Call]>,
+    needs: Needs,
     residue: Residue,
 }
 
@@ -750,12 +797,31 @@ pub struct FunctionCode {
 const TRAP_ROW: usize = 16;
 
 impl FunctionCode {
-    fn entry(&self) -> &[u8] {
-        &self.bytes[..self.entry_len]
+    fn code(&self) -> &[u8] {
+        &self.bytes[..self.code_len]
     }
 
     fn traps(&self) -> &[u8] {
-        &self.bytes[self.entry_len..]
+        &self.bytes[self.code_len..]
+    }
+
+    /// The numbers its code lacks in a module that needs `module`, with
+    /// their places.
+    fn numbers<'a>(&'a self, module: &'a Needs) -> impl Iterator<Item = (usize, u32)> + 'a {
+        self.calls.iter().map(|call| {
+            let number = match call.callee {
+                Callee::Helper(i) => module.helper_index(self.needs.helpers[i as usize]),
+                Callee::Native(i) => module.native_index(self.needs.natives[i as usize].0),
+                Callee::Function(i) => module.function_index(i),
+            };
+            (call.at as usize, number)
+        })
+    }
+
+    /// The length of its code in a module that needs `module`.
+    fn size(&self, module: &Needs) -> usize {
+        let numbers = self.numbers(module).map(|(_, n)| leb_len(n as usize));
+        self.code_len + numbers.sum::<usize>()
     }
 }
 
@@ -765,6 +831,7 @@ impl FunctionCode {
 pub struct Scratch {
     cfg: Cfg,
     next_cfg: Cfg,
+    live: Liveness,
     tables: Tables,
 }
 
@@ -773,10 +840,11 @@ pub struct Scratch {
 struct Lifted {
     /// The number of blocks: those numbered from here on were added.
     blocks: usize,
-    /// `opt::preempt_points`, and whether it was irreducible: where its back
+    /// `Cfg::preempt`, and whether it was irreducible: where its back
     /// edges' state survived the optimizer.
     preempt: Vec<bool>,
     irreducible: bool,
+    needs: Needs,
 }
 
 /// A guest access that relies on the engine's bounds trap (fast mode).
@@ -917,6 +985,14 @@ struct Alias {
 /// definition, and holds in all blocks the current one dominates.
 const ALWAYS: u32 = u32::MAX;
 
+/// A part of an expression that instructions emitted at their use make up.
+enum Part {
+    /// What gives this register its value.
+    Value(V),
+    /// What instruction `k` of the block does with the operands before it.
+    Operation(u32),
+}
+
 /// [`FnGen`]'s tables.
 #[derive(Default)]
 struct Tables {
@@ -926,12 +1002,12 @@ struct Tables {
     regs: Registers,
     blocks: Vec<BlockState>,
     steps: Vec<BodyStep>,
+    calls: Vec<Call>,
     trap_sites: Vec<TrapSite>,
     /// Shared fault blocks: (state mask, fault code), in creation order.
     fault_blocks: Vec<(StateMask, u32)>,
-    /// The current block's instructions to emit at their use, which has not
-    /// come yet: (vreg, instruction, dirty mask).
-    pending: Vec<(V, u32, StateMask)>,
+    /// What is left of the expression being emitted, last part first.
+    expression: Vec<Part>,
     /// Addresses that passed a check. Loads near them skip theirs (see
     /// `check_covered`). Those of single-definition temporaries hold in the
     /// dominator subtree being emitted, others until the end of the block or
@@ -960,7 +1036,7 @@ impl Tables {
 struct FnGen<'g, 'a> {
     m: &'g ModuleGen<'a>,
     f: &'g Function,
-    a: &'g Analysis,
+    a: &'g Liveness,
     cfg: &'g Cfg,
     t: &'g mut Tables,
     residue: Residue,
@@ -997,6 +1073,9 @@ struct FnGen<'g, 'a> {
     structured: bool,
     dispatch_label: u32,
     cur_block: BlockId,
+    /// The dirty state at the instructions left to the next use. They write
+    /// temporaries: it is the same for all of them.
+    deferred_dirty: StateMask,
     /// Counts blocks and definitions as they are emitted, and its value at the
     /// start of the current block: what tells whether a fact or alias found
     /// earlier still holds.
@@ -1011,18 +1090,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn new(
         m: &'g ModuleGen<'a>,
         f: &'g Function,
-        a: &'g Analysis,
+        a: &'g Liveness,
         cfg: &'g Cfg,
         t: &'g mut Tables,
         lifted: Lifted,
         osr_reentry: Option<osr::Reentry>,
     ) -> Self {
         t.out.clear();
+        t.calls.clear();
         t.trap_sites.clear();
         t.fault_blocks.clear();
         t.facts.clear();
         t.alias.clear();
-        debug_assert!(t.pending.is_empty() && t.steps.is_empty());
+        debug_assert!(t.expression.is_empty() && t.steps.is_empty());
         let mut g = FnGen {
             m,
             f,
@@ -1050,11 +1130,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             structured: true,
             dispatch_label: 0,
             cur_block: 0,
+            deferred_dirty: 0,
             now: 0,
             block_start: 0,
             pc_mode: None,
         };
-        g.t.regs.assign(f, &a.global);
+        g.t.regs.assign(f, a.global());
         g.bound_values();
         let occurs = g.t.regs.occurs;
         g.tmp_i32 = g.new_local(ValType::I32);
@@ -1103,6 +1184,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             head,
             regs,
             fault_blocks,
+            calls,
             trap_sites,
             ..
         } = self.t;
@@ -1117,13 +1199,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
         for _ in &*fault_blocks {
             encode::put(head, &W::Block(BlockType::Empty));
         }
-        let size = head.len() + out.len();
-        let entry_len = leb_len(size) + size;
-        let mut bytes = Vec::with_capacity(entry_len + trap_sites.len() * TRAP_ROW);
-        encode::index(&mut bytes, size as u32);
+        let body = head.len();
+        let code_len = body + out.len();
+        let mut bytes = Vec::with_capacity(code_len + trap_sites.len() * TRAP_ROW);
         bytes.extend_from_slice(head);
-        let body = bytes.len();
         bytes.extend_from_slice(out);
+        for call in &mut *calls {
+            call.at += body as u32;
+        }
         for s in &*trap_sites {
             let (operand, disp) = match self.m.code.and_then(|c| mem_operand(c, s.eip)) {
                 Some((o, d)) => (abi::trap::OPERAND | o, d),
@@ -1136,7 +1219,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         FunctionCode {
             bytes,
-            entry_len,
+            code_len,
+            calls: calls.as_slice().into(),
+            needs: self.lifted.needs,
             residue: self.residue,
         }
     }
@@ -1214,6 +1299,23 @@ impl<'g, 'a> FnGen<'g, 'a> {
         std::mem::forget(i);
     }
 
+    /// Emits a call or, with `tail`, a tail call.
+    fn call(&mut self, callee: Callee, tail: bool) {
+        encode::unnumbered_call(&mut self.t.out, tail);
+        let at = self.t.out.len() as u32;
+        self.t.calls.push(Call { at, callee });
+    }
+
+    fn call_helper(&mut self, h: Helper) {
+        let position = self.lifted.needs.helper_position(h);
+        self.call(Callee::Helper(position), false);
+    }
+
+    fn call_native(&mut self, name: &str, tail: bool) {
+        let position = self.lifted.needs.native_position(name);
+        self.call(Callee::Native(position), tail);
+    }
+
     fn branch_table(&mut self, labels: &[u32], default: u32) {
         let table = W::BrTable(Cow::Borrowed(labels), default);
         encode::put(&mut self.t.out, &table);
@@ -1224,23 +1326,55 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn get(&mut self, v: V) {
-        if !self.t.pending.is_empty() {
-            if let Some((k, dirty)) = self.take_pending(v) {
-                let block = &self.f.blocks[self.cur_block as usize];
-                self.inst_value(&block.insts[k], dirty, true);
-                return;
-            }
+        let vreg = &self.t.regs.vregs[v as usize];
+        if vreg.deferred != NOT_DEFERRED {
+            return self.expression(v);
         }
-        let l = self.local_of(v);
-        debug_assert!(l != UNASSIGNED, "vreg {v} has no local");
+        debug_assert!(vreg.local != UNASSIGNED, "vreg {v} has no local");
+        let l = vreg.local;
         self.emit(W::LocalGet(l));
     }
 
-    /// Removes a stackified value: its instruction and dirty mask.
-    fn take_pending(&mut self, v: V) -> Option<(usize, StateMask)> {
-        let i = self.t.pending.iter().position(|p| p.0 == v)?;
-        let (_, k, dirty) = self.t.pending.remove(i);
-        Some((k as usize, dirty))
+    /// Emits the deferred value `v` and those it is made of. They can be all
+    /// of a long block, so what is left of them is kept on the heap.
+    fn expression(&mut self, v: V) {
+        let block = &self.f.blocks[self.cur_block as usize];
+        debug_assert!(self.t.expression.is_empty());
+        self.t.expression.push(Part::Value(v));
+        while let Some(part) = self.t.expression.pop() {
+            let v = match part {
+                Part::Value(v) => v,
+                Part::Operation(k) => {
+                    self.operation(&block.insts[k as usize].op);
+                    continue;
+                }
+            };
+            let k = self.t.regs.vregs[v as usize].deferred;
+            if k == NOT_DEFERRED {
+                self.get(v);
+                continue;
+            }
+            let inst = &block.insts[k as usize];
+            let mut buf = [0; 3];
+            match in_order(&inst.op, &mut buf) {
+                Some(operands) => {
+                    self.t.expression.push(Part::Operation(k));
+                    let operands = operands.iter().rev().map(|&v| Part::Value(v));
+                    self.t.expression.extend(operands);
+                }
+                None => self.inst_value(inst, self.deferred_dirty, true),
+            }
+        }
+    }
+
+    /// Emits what `op` does with its operands, if it reads them in order.
+    fn operation(&mut self, op: &Op) {
+        match op {
+            Op::Bin(op, ..) => self.emit(bin_instr(*op)),
+            Op::Un(op, _) => self.emit(un_instr(*op)),
+            Op::Select { .. } => self.emit(W::Select),
+            _ => {}
+        }
     }
 
     fn set(&mut self, v: V) {
@@ -1606,10 +1740,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         );
         for (i, &b) in cfg.order.iter().enumerate() {
             let mut forward = 0;
-            for &p in cfg.predecessors(b) {
-                match cfg.number(p) {
-                    n if (n as usize) < i => forward += 1,
-                    _ => blocks[b as usize].loop_header |= cfg.is_reachable(p),
+            for &p in cfg.preds(b) {
+                match cfg.pos[p as usize] {
+                    at if (at as usize) < i => forward += 1,
+                    at => blocks[b as usize].loop_header |= at != UNREACHED,
                 }
             }
             blocks[b as usize].merge |= forward >= 2;
@@ -1684,7 +1818,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Whether an edge from `src` to `tgt` does not go forward.
     fn retreats(&self, src: BlockId, tgt: BlockId) -> bool {
-        self.cfg.number(tgt) <= self.cfg.number(src)
+        self.cfg.pos[tgt as usize] <= self.cfg.pos[src as usize]
     }
 
     /// The label to branch to for the edge from `src` to `tgt`, which is a
@@ -1708,7 +1842,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let Some(resume) = self.resume_addr(src, tgt) else {
             return;
         };
-        self.preempt_at(resume, self.a.dirty_end[src as usize]);
+        self.preempt_at(resume, self.a.dirty_end(src));
     }
 
     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
@@ -1745,7 +1879,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// check.
     ///
     /// The edge must also leave a block whose dirty state the optimizer kept
-    /// for it (`opt::preempt_points`): a lifted block it marked, or a label
+    /// for it (`Cfg::preempt`): a lifted block it marked, or a label
     /// setter, whose predecessors' edges into the loop entry it marked.
     fn resume_addr(&self, src: BlockId, tgt: BlockId) -> Option<u64> {
         let s = &self.f.blocks[src as usize];
@@ -1810,13 +1944,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             && !state.merge
             && !state.loop_header
             && !self.retreats(src, b)
-            && self.cfg.successors(b).is_empty()
+            && self.cfg.succs(b).is_empty()
     }
 
     fn terminator(&mut self, x: BlockId) {
         let f = self.f;
         let blk = &f.blocks[x as usize];
-        let dirty = self.a.dirty_end[x as usize] & opt::term_sync(self.f, x);
+        let dirty = self.a.dirty_end(x) & self.cfg.sync(self.f, x);
         if self
             .osr_reentry
             .as_ref()
@@ -1824,7 +1958,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         {
             // The synthetic latch replaced a checked x86 back edge. At this
             // point RESUME is still clear and blk.addr is the x86 loop header.
-            self.preempt_at(blk.addr, self.a.dirty_end[x as usize]);
+            self.preempt_at(blk.addr, self.a.dirty_end(x));
         }
         match &blk.term {
             Term::Jump(t) => self.do_branch(x, *t),
@@ -1896,11 +2030,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.call_depth_enter(target);
                 match target {
                     CallTarget::Direct(addr) => match self.m.direct_target(*addr) {
-                        Some(fi) => {
+                        Some(callee) => {
                             self.count(Event::DirectCall, 1);
                             self.residue.calls += 1;
                             self.emit(W::LocalGet(0));
-                            self.emit(W::Call(fi));
+                            self.call(callee, false);
                         }
                         None => {
                             self.code_const(*addr);
@@ -1946,10 +2080,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
                 self.sync(dirty);
                 match self.m.direct_target(addr) {
-                    Some(fi) => {
+                    Some(callee) => {
                         self.count(Event::DirectExit, 1);
                         self.emit(W::LocalGet(0));
-                        self.emit(W::ReturnCall(fi));
+                        self.call(callee, true);
                     }
                     None => {
                         self.count(Event::ExternalExit, 1);
@@ -1979,7 +2113,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Term::Native(n) => {
                 self.sync(dirty);
                 self.emit(W::LocalGet(0));
-                self.emit(W::ReturnCall(self.m.native_func_index(n)));
+                self.call_native(n, true);
             }
             Term::NativeTry {
                 name,
@@ -1994,7 +2128,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 for a in args {
                     self.emit(W::I32Const(*a as i32));
                 }
-                self.emit(W::Call(self.m.native_func_index(name)));
+                self.call_native(name, false);
                 self.emit(W::LocalTee(self.tmp_i32));
                 self.emit(W::If(BlockType::Empty));
                 self.emit(W::LocalGet(self.tmp_i32));
@@ -2021,8 +2155,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // label -> case: br_table indexes by block id, the cases are in
         // reverse postorder.
         let table: Vec<u32> = (0..self.f.blocks.len() as BlockId)
-            .map(|b| match self.cfg.number(b) {
-                u32::MAX => 0,
+            .map(|b| match self.cfg.pos[b as usize] {
+                UNREACHED => 0,
                 case => case,
             })
             .collect();
@@ -2043,9 +2177,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn block_body(&mut self, b: BlockId) {
         let f = self.f;
         let blk = &f.blocks[b as usize];
-        // Dirty state before the current instruction, as in
-        // `opt::dirty_trace`.
-        let mut dirty = self.a.dirty_in[b as usize];
+        // Dirty state before the current instruction.
+        let mut dirty = self.a.dirty_in(b);
         self.now += 1;
         self.block_start = self.now;
         self.cur_block = b;
@@ -2078,7 +2211,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.record_span = self.t.store_spans.of(k);
         }
         if self.t.regs.is_deferred(self.cur_block, k) {
-            self.t.pending.push((inst.dst.unwrap(), k as u32, dirty));
+            self.deferred_dirty = dirty;
         } else {
             self.inst_value(inst, dirty, false);
         }
@@ -2204,7 +2337,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let since: Vec<(V, u32)> = defined
             .map(|d| (d, self.t.regs.vregs[d as usize].since))
             .collect();
-        let pending = self.t.pending.clone();
         let residue = self.residue;
         self.pc_mode = Some(true);
         run.clone()
@@ -2213,7 +2345,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         for (d, since) in since {
             self.t.regs.vregs[d as usize].since = since;
         }
-        self.t.pending = pending;
         self.residue = residue;
         self.emit(W::Else);
         self.pc_mode = Some(false);
@@ -2249,23 +2380,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32And);
         self.emit(W::If(BlockType::Result(ValType::F64)));
         self.get(value);
-        let fi = self.m.helper_func_index(Helper::RoundSignificand24);
-        self.emit(W::Call(fi));
+        self.call_helper(Helper::RoundSignificand24);
         self.emit(W::Else);
         self.get(value);
         self.emit(W::F32DemoteF64);
         self.emit(W::F64PromoteF32);
         self.emit(W::End);
-    }
-
-    /// Drops a stackified value nothing will read, with the operands it claimed.
-    fn discard_pending(&mut self, v: V) {
-        if let Some((k, _)) = self.take_pending(v) {
-            let block = &self.f.blocks[self.cur_block as usize];
-            for u in block.insts[k].op.uses() {
-                self.discard_pending(u);
-            }
-        }
     }
 
     /// Finds upper bounds of single-definition temporaries (`Vreg::max`), in
@@ -2954,21 +3074,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     Ty::V128 => self.emit(W::V128Const(c as i128)),
                 }
             }
-            Op::Copy(a) => self.get(*a),
-            Op::Bin(op, a, b) => {
+            Op::Copy(a) | Op::Un(_, a) => {
+                self.get(*a);
+                self.operation(&inst.op);
+            }
+            Op::Bin(_, a, b) => {
                 self.get(*a);
                 self.get(*b);
-                self.emit(bin_instr(*op));
-            }
-            Op::Un(op, a) => {
-                self.get(*a);
-                self.emit(un_instr(*op));
+                self.operation(&inst.op);
             }
             Op::Select { cond, t, f } => {
                 self.get(*t);
                 self.get(*f);
                 self.get(*cond);
-                self.emit(W::Select);
+                self.operation(&inst.op);
             }
             Op::Load { addr, mem } => {
                 let checks = self.needs_check(mem) && !self.check_covered(*addr, mem.offset);
@@ -3169,7 +3288,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // dependency chain. Inside a `pc_region` the run was tested once.
             Op::RoundPc { single, value } => match self.pc_mode {
                 Some(round) => {
-                    self.discard_pending(*single);
                     if round {
                         self.round_significand24(*value);
                     } else {
@@ -3189,8 +3307,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 for &a in args {
                     self.get(a);
                 }
-                let fi = self.m.helper_func_index(*h);
-                self.emit(W::Call(fi));
+                self.call_helper(*h);
             }
             Op::Math {
                 op: MathOp::Sin, a, ..
@@ -4154,12 +4271,67 @@ fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Func
 mod tests {
     #[test]
     fn eflags_helper_first() {
-        let cfg = super::CodegenConfig::default();
-        let g = super::ModuleGen::new(&cfg, &[]);
+        let needs = super::Needs::of_module(std::iter::empty());
         assert_eq!(
-            g.helper_func_index(crate::ir::Helper::Eflags),
+            needs.helper_index(crate::ir::Helper::Eflags),
             super::F_FIRST_NATIVE
         );
+    }
+
+    /// Sums that nest on the left and on the right, deeper than the stack is.
+    #[test]
+    fn an_expression_can_be_as_long_as_its_block() {
+        use crate::ir::*;
+        const SUMS: usize = 100_000;
+        let code = |left: bool| {
+            let mut f = Function::new(0x1000);
+            f.new_block(0x1000);
+            let mut sum = f.new_vreg(Ty::I32);
+            let mut ops = vec![(sum, Op::Copy(EBX))];
+            for _ in 0..SUMS {
+                let last = std::mem::replace(&mut sum, f.new_vreg(Ty::I32));
+                let (a, b) = if left {
+                    let three = f.new_vreg(Ty::I32);
+                    ops.push((three, Op::Const(3)));
+                    (last, three)
+                } else {
+                    (ECX, last)
+                };
+                ops.push((sum, Op::Bin(BinOp::I32Add, a, b)));
+            }
+            let eip = f.entry;
+            let insts = ops.into_iter().map(|(dst, op)| Inst {
+                dst: Some(dst),
+                op,
+                eip,
+            });
+            f.blocks[0].insts.extend(insts);
+            let state = Inst {
+                dst: Some(EAX),
+                op: Op::Copy(sum),
+                eip,
+            };
+            f.blocks[0].insts.push(state);
+            f.blocks[0].term = Term::Ret(EAX);
+            let cfg = super::CodegenConfig::default();
+            let gen = super::ModuleGen::new(&cfg, std::slice::from_ref(&f));
+            let f = std::borrow::Cow::Owned(f);
+            let code = gen.function_code(f, &mut super::Scratch::default());
+            code.code().to_vec()
+        };
+        let both = move || [code(true), code(false)];
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        let both = small.spawn(both).unwrap().join().unwrap();
+        const GET: u8 = 0x20;
+        const ADD: u8 = 0x6a;
+        let mut windows = both[1].windows(5);
+        let innermost = windows.find(|w| [w[0], w[2], w[4]] == [GET, GET, ADD]);
+        let (ecx, ebx) = innermost.map(|w| (w[1], w[3])).unwrap();
+        let left = [0x41, 3, ADD].repeat(SUMS);
+        let right = [[GET, ecx].repeat(SUMS), vec![GET, ebx], vec![ADD; SUMS]].concat();
+        let find = |code: &[u8], part: &[u8]| code.windows(part.len()).any(|w| w == part);
+        assert!(find(&both[0], &left));
+        assert!(find(&both[1], &right));
     }
 
     /// `add [eax], al` over and over, which zeros in a code section decode to.
