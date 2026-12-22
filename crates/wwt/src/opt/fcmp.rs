@@ -13,6 +13,7 @@
 //! instead. The status word and AX are still written as before (dead code
 //! elimination removes what nothing reads).
 
+use super::reset;
 use crate::ir::*;
 
 /// i32 bits, some unknown: `k` has a bit set for each known bit, `v` holds
@@ -121,48 +122,62 @@ const MAX_DEPTH: u32 = 40;
 /// Below this many operations a condition is left alone.
 const MIN_OPS: u32 = 4;
 
+/// What the block being looked at defines, and what is known of it.
+#[derive(Default)]
+pub(super) struct Tables {
+    /// For each state vreg, the indexes of its definitions in the block.
+    state: Vec<Vec<u32>>,
+    /// For each temporary, the block that defines it (as counted by `block`)
+    /// and its index.
+    temp: Vec<(u32, u32)>,
+    block: u32,
+    /// The instructions `compares` has been to.
+    seen: Vec<bool>,
+    /// The value of each instruction's result, with the outcome it is for
+    /// (as counted by `outcome`).
+    memo: Vec<(u32, Kb)>,
+    outcome: u32,
+}
+
 struct Scope<'a> {
     f: &'a Function,
     insts: &'a [Inst],
-    /// Values already evaluated, by defining instruction, for the current outcome.
-    memo: std::cell::RefCell<std::collections::HashMap<usize, Kb>>,
-    /// For each state vreg, the indexes of its definitions in the block.
-    state_defs: Vec<Vec<usize>>,
-    /// For each temporary defined in the block, its index.
-    temp_def: std::collections::HashMap<V, usize>,
+    t: &'a mut Tables,
 }
 
 impl<'a> Scope<'a> {
-    fn new(f: &'a Function, insts: &'a [Inst]) -> Scope<'a> {
-        let mut state_defs = vec![vec![]; NUM_STATE as usize];
-        let mut temp_def = std::collections::HashMap::new();
+    fn new(f: &'a Function, insts: &'a [Inst], t: &'a mut Tables) -> Scope<'a> {
+        t.state.resize(NUM_STATE as usize, vec![]);
+        t.state.iter_mut().for_each(Vec::clear);
+        if t.temp.len() < f.vtypes.len() {
+            t.temp.resize(f.vtypes.len(), (0, 0));
+        }
+        if t.memo.len() < insts.len() {
+            t.memo.resize(insts.len(), (0, Kb::UNKNOWN));
+        }
+        reset(&mut t.seen, insts.len(), false);
+        t.block += 1;
         for (i, inst) in insts.iter().enumerate() {
-            if let Some(d) = inst.dst {
-                if d < NUM_STATE {
-                    state_defs[d as usize].push(i);
-                } else {
-                    temp_def.insert(d, i);
-                }
+            match inst.dst {
+                Some(d) if d < NUM_STATE => t.state[d as usize].push(i as u32),
+                Some(d) => t.temp[d as usize] = (t.block, i as u32),
+                None => {}
             }
         }
-        Scope {
-            f,
-            insts,
-            memo: Default::default(),
-            state_defs,
-            temp_def,
-        }
+        Scope { f, insts, t }
     }
 
     /// The instruction of the block that gave `v` its value at `pos`.
     fn def(&self, v: V, pos: usize) -> Option<usize> {
-        if v < NUM_STATE {
-            let defs = &self.state_defs[v as usize];
-            let n = defs.partition_point(|&i| i < pos);
-            n.checked_sub(1).map(|k| defs[k])
+        let i = if v < NUM_STATE {
+            let defs = &self.t.state[v as usize];
+            let n = defs.partition_point(|&i| (i as usize) < pos);
+            defs[n.checked_sub(1)?]
         } else {
-            self.temp_def.get(&v).copied().filter(|&i| i < pos)
-        }
+            let (block, i) = self.t.temp[v as usize];
+            (block == self.t.block && (i as usize) < pos).then_some(i)?
+        };
+        Some(i as usize)
     }
 
     fn i32(&self, v: V) -> bool {
@@ -173,13 +188,12 @@ impl<'a> Scope<'a> {
     /// compares the same two temporaries (recorded in `found`), counting the
     /// operations on the way in `ops`.
     fn compares(
-        &self,
+        &mut self,
         v: V,
         pos: usize,
         depth: u32,
         found: &mut Option<(V, V)>,
         ops: &mut u32,
-        seen: &mut Vec<bool>,
     ) -> bool {
         if depth > MAX_DEPTH {
             return true;
@@ -187,10 +201,11 @@ impl<'a> Scope<'a> {
         let Some(i) = self.def(v, pos) else {
             return true;
         };
-        if std::mem::replace(&mut seen[i], true) {
+        if std::mem::replace(&mut self.t.seen[i], true) {
             return true;
         }
-        let op = &self.insts[i].op;
+        let insts = self.insts;
+        let op = &insts[i].op;
         if let Op::Bin(b, x, y) = op {
             if holds(*b).is_some() {
                 if *x < NUM_STATE || *y < NUM_STATE {
@@ -211,15 +226,15 @@ impl<'a> Scope<'a> {
         *ops += 1;
         let mut ok = true;
         match op {
-            Op::Copy(a) | Op::Un(_, a) => ok &= self.compares(*a, i, depth + 1, found, ops, seen),
+            Op::Copy(a) | Op::Un(_, a) => ok &= self.compares(*a, i, depth + 1, found, ops),
             Op::Bin(_, a, b) => {
-                ok &= self.compares(*a, i, depth + 1, found, ops, seen);
-                ok &= self.compares(*b, i, depth + 1, found, ops, seen);
+                ok &= self.compares(*a, i, depth + 1, found, ops);
+                ok &= self.compares(*b, i, depth + 1, found, ops);
             }
             Op::Select { cond, t, f } => {
-                ok &= self.compares(*cond, i, depth + 1, found, ops, seen);
-                ok &= self.compares(*t, i, depth + 1, found, ops, seen);
-                ok &= self.compares(*f, i, depth + 1, found, ops, seen);
+                ok &= self.compares(*cond, i, depth + 1, found, ops);
+                ok &= self.compares(*t, i, depth + 1, found, ops);
+                ok &= self.compares(*f, i, depth + 1, found, ops);
             }
             _ => {}
         }
@@ -227,24 +242,26 @@ impl<'a> Scope<'a> {
     }
 
     /// The value of `v` at `pos` when comparing `pair` had `outcome`.
-    fn eval(&self, v: V, pos: usize, pair: (V, V), outcome: u8, depth: u32) -> Kb {
+    fn eval(&mut self, v: V, pos: usize, pair: (V, V), outcome: u8, depth: u32) -> Kb {
         if depth > MAX_DEPTH || !self.i32(v) {
             return Kb::UNKNOWN;
         }
         let Some(i) = self.def(v, pos) else {
             return Kb::UNKNOWN;
         };
-        if let Some(&r) = self.memo.borrow().get(&i) {
-            return r;
+        let (of, known) = self.t.memo[i];
+        if of == self.t.outcome {
+            return known;
         }
         let r = self.eval_inst(i, pair, outcome, depth);
-        self.memo.borrow_mut().insert(i, r);
+        self.t.memo[i] = (self.t.outcome, r);
         r
     }
 
-    fn eval_inst(&self, i: usize, pair: (V, V), outcome: u8, depth: u32) -> Kb {
-        let e = |x: V| self.eval(x, i, pair, outcome, depth + 1);
-        match &self.insts[i].op {
+    fn eval_inst(&mut self, i: usize, pair: (V, V), outcome: u8, depth: u32) -> Kb {
+        let insts = self.insts;
+        let mut e = |x: V| self.eval(x, i, pair, outcome, depth + 1);
+        match &insts[i].op {
             Op::Const(c) => Kb::known(*c as u32),
             Op::Copy(a) => e(*a),
             Op::Bin(b, x, y) if holds(*b).is_some() => {
@@ -320,18 +337,17 @@ impl<'a> Scope<'a> {
     /// The outcomes for which the branch on `cond` (read at the end of the
     /// block) is taken, and the compared pair; `None` unless every outcome
     /// decides it.
-    fn truth(&self, cond: V) -> Option<(u8, (V, V))> {
+    fn truth(&mut self, cond: V) -> Option<(u8, (V, V))> {
         let end = self.insts.len();
         let mut found = None;
         let mut ops = 0;
-        let mut seen = vec![false; end];
-        if !self.compares(cond, end, 0, &mut found, &mut ops, &mut seen) || ops < MIN_OPS {
+        if !self.compares(cond, end, 0, &mut found, &mut ops) || ops < MIN_OPS {
             return None;
         }
         let pair = found?;
         let mut set = 0;
         for o in OUTCOMES {
-            self.memo.borrow_mut().clear();
+            self.t.outcome += 1;
             match self.eval(cond, end, pair, o, 0).value() {
                 Some(0) => {}
                 Some(_) => set |= o,
@@ -343,7 +359,7 @@ impl<'a> Scope<'a> {
 }
 
 /// Rewrites block branches whose condition is decided by one comparison.
-pub fn fuse_fcmp(f: &mut Function) -> usize {
+pub(super) fn fuse_fcmp(f: &mut Function, tables: &mut Tables) -> usize {
     let mut fused = 0;
     for b in 0..f.blocks.len() {
         let Term::Branch { cond, .. } = f.blocks[b].term else {
@@ -353,10 +369,7 @@ pub fn fuse_fcmp(f: &mut Function) -> usize {
         if !f.blocks[b].insts.iter().any(compares) {
             continue;
         }
-        let decided = {
-            let blk = Scope::new(f, &f.blocks[b].insts);
-            blk.truth(cond)
-        };
+        let decided = Scope::new(f, &f.blocks[b].insts, tables).truth(cond);
         let Some((set, (x, y))) = decided else {
             continue;
         };
