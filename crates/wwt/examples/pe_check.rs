@@ -101,6 +101,7 @@ fn main() {
                         PeFile::parse(std::fs::read(format!("{dir}/{name}.pe")).unwrap()).unwrap();
                     let mut cfg =
                         config(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap());
+                    cfg.keep_ir = true;
                     let threads = NativeThreads(threads);
                     let t = translate::translate_pe_on(&threads, &pe, &cfg, &[], None).unwrap();
                     got.lock().unwrap().insert(name.clone(), hash(&t.wasm));

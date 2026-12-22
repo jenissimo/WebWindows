@@ -5,13 +5,14 @@
 //! program runs. Both produce one WebAssembly module whose functions are
 //! registered under their x86 addresses at load time.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::abi;
-use crate::codegen::{CodegenConfig, ModuleGen};
+use crate::codegen::{CodegenConfig, ModuleGen, Scratch};
 use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
 use crate::inline::{Caller, Plan};
 use crate::ir::{
@@ -72,7 +73,7 @@ impl Default for Config {
             prove_flags_abi: false,
             native_heap: false,
             native_strings: false,
-            keep_ir: true,
+            keep_ir: false,
         }
     }
 }
@@ -747,18 +748,21 @@ fn translate_discovered_on(
     };
     progress(PePhase::Emit, 0, total);
     let mut code: Vec<_> = funcs.into_iter().map(|f| (Some(f), None)).collect();
-    parallel::for_each(
+    parallel::for_each_with(
         threads,
         &mut code,
-        |_, (f, body)| {
-            *body = f.as_ref().map(|f| gen.function_code(f));
-            if !cfg.keep_ir {
-                *f = None;
-            }
+        Scratch::default,
+        |scratch, _, (f, code)| {
+            let f = if cfg.keep_ir {
+                f.as_ref().map(Cow::Borrowed)
+            } else {
+                f.take().map(Cow::Owned)
+            };
+            *code = f.map(|f| gen.function_code(f, scratch));
         },
         |n| progress(PePhase::Emit, n, total),
     );
-    let (funcs, bodies): (Vec<_>, Vec<_>) = code.into_iter().unzip();
+    let (ir, bodies): (Vec<_>, Vec<_>) = code.into_iter().unzip();
     let bodies = bodies.into_iter().flatten().collect();
     let wasm = gen.assemble(&entries, bodies, &meta_json);
     report.wasm_bytes = wasm.len();
@@ -766,7 +770,7 @@ fn translate_discovered_on(
         wasm,
         entries,
         report,
-        ir: funcs.into_iter().flatten().collect(),
+        ir: ir.into_iter().flatten().collect(),
     })
 }
 

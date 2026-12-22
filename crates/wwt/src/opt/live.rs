@@ -89,6 +89,8 @@ pub(super) struct Liveness {
     live_in: Vec<u64>,
     /// The set at the point being visited, with the block-local bits.
     live: Vec<u64>,
+    /// What the dataflow has live there beyond `live` (see `sweep`).
+    extra: Vec<u64>,
     pending: Vec<bool>,
 }
 
@@ -239,6 +241,7 @@ impl Liveness {
             self.words + f.vtypes.len().div_ceil(64) + 1,
             0,
         );
+        reset(&mut self.extra, self.words, 0);
         reset(&mut self.demoted, global.len(), false);
         self.lost.clear();
     }
@@ -287,21 +290,43 @@ impl Liveness {
         }
     }
 
-    /// The least fixpoint of the blocks' live-in sets.
-    fn solve(&mut self, cfg: &Cfg) {
+    /// Computes the least fixpoint of the blocks' live-in sets. `last` is
+    /// called for each block, successors first, once the sets of all of its
+    /// successors are final: it computes the block's own, given whether that
+    /// is known already.
+    fn solve(&mut self, cfg: &Cfg, mut last: impl FnMut(&mut Self, BlockId, bool)) {
         reset(&mut self.live_in, cfg.pos.len() * self.words, 0);
-        reset(&mut self.pending, cfg.order.len(), true);
+        reset(&mut self.pending, cfg.order.len(), false);
+        let mut loops = cfg.loops.iter().peekable();
+        let mut end = cfg.order.len();
+        while end > 0 {
+            let is_loop = loops.next_if(|l| l.1 as usize + 1 == end);
+            let first = is_loop.map_or(end - 1, |l| l.0 as usize);
+            if is_loop.is_some() {
+                self.solve_loop(cfg, first, end);
+            }
+            for at in (first..end).rev() {
+                last(self, cfg.order[at], is_loop.is_some());
+            }
+            end = first;
+        }
+    }
+
+    /// The same for the blocks at `first..end` of the order, given the sets
+    /// of those after them.
+    fn solve_loop(&mut self, cfg: &Cfg, first: usize, end: usize) {
+        self.pending[first..end].fill(true);
         // Successors first, and again as long as a loop's end needs more.
         let mut again = true;
         while again {
             again = false;
-            for at in (0..cfg.order.len()).rev() {
+            for at in (first..end).rev() {
                 if !std::mem::take(&mut self.pending[at]) || !self.flow(cfg, cfg.order[at]) {
                     continue;
                 }
                 for &p in cfg.preds(cfg.order[at]) {
                     let p = cfg.pos[p as usize];
-                    if p != UNREACHED {
+                    if p != UNREACHED && p as usize >= first {
                         self.pending[p as usize] = true;
                         again |= p as usize >= at;
                     }
@@ -378,60 +403,98 @@ impl Liveness {
         grew
     }
 
-    /// Marks the instructions whose results nothing reads, given the live-in
-    /// sets. Returns how many, and whether removing them can make others
-    /// dead: they read a global vreg that the dataflow took for live because
-    /// their block-local result was.
-    fn sweep(&mut self, cfg: &Cfg, blocks: usize) -> (usize, bool) {
-        let base = self.words as u32 * 64;
-        let (mut removed, mut again) = (0, false);
-        for b in 0..blocks {
-            self.at_end(cfg, b as BlockId);
-            let (info, next) = (&self.blocks[b], &self.blocks[b + 1]);
-            let live = &mut self.live[..];
-            for u in info.term {
-                if u != NONE {
-                    add(live, u);
-                }
+    /// Marks the instructions of `b` whose results nothing reads, given its
+    /// successors' live-in sets, and computes its own. Returns how many it
+    /// marked, and whether removing them can make others dead: they read a
+    /// global vreg that the dataflow took for live because their block-local
+    /// result was. Such vregs are in `extra`.
+    fn sweep(&mut self, cfg: &Cfg, b: BlockId) -> (usize, bool) {
+        self.at_end(cfg, b);
+        let (words, b) = (self.words, b as usize);
+        let base = words as u32 * 64;
+        let (mut removed, mut again, mut any_extra) = (0, false, false);
+        let (info, next) = (&self.blocks[b], &self.blocks[b + 1]);
+        let (live, extra) = (&mut self.live[..], &mut self.extra[..]);
+        for u in info.term {
+            if u != NONE {
+                add(live, u);
             }
-            let mut fault = next.fault as usize;
-            let mut end = next.read as usize;
-            for s in self.steps[info.step as usize..next.step as usize]
-                .iter_mut()
-                .rev()
-            {
-                let from = s.reads();
-                let to = std::mem::replace(&mut end, from);
-                if s.at & DEAD != 0 {
-                    continue;
-                }
-                let reads = &self.reads[from..to];
-                if s.at & KEPT == 0 && !has(live, s.dst) {
-                    s.at |= DEAD;
-                    removed += 1;
-                    let local = s.dst >= base || self.demoted[s.dst as usize];
-                    for &u in reads {
-                        let i = u & !EXPOSED;
-                        again |= local && i < base && !self.demoted[i as usize];
-                        if u & EXPOSED != 0 {
-                            self.exposed[i as usize] -= 1;
-                            if self.exposed[i as usize] == 0 {
-                                self.lost.push(i);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if s.dst != NONE {
-                    remove(live, s.dst);
+        }
+        let mut fault = next.fault as usize;
+        let mut end = next.read as usize;
+        for s in self.steps[info.step as usize..next.step as usize]
+            .iter_mut()
+            .rev()
+        {
+            let from = s.reads();
+            let to = std::mem::replace(&mut end, from);
+            if s.at & DEAD != 0 {
+                continue;
+            }
+            let reads = &self.reads[from..to];
+            if s.at & KEPT == 0 && !has(live, s.dst) {
+                s.at |= DEAD;
+                removed += 1;
+                let local = s.dst >= base || self.demoted[s.dst as usize];
+                let flows = local || any_extra && has(extra, s.dst);
+                if any_extra && s.dst < base {
+                    remove(extra, s.dst);
                 }
                 for &u in reads {
-                    add(live, u & !EXPOSED);
+                    let i = u & !EXPOSED;
+                    if flows && i < base {
+                        again |= local && !self.demoted[i as usize];
+                        any_extra = true;
+                        add(extra, i);
+                    }
+                    if u & EXPOSED != 0 {
+                        self.exposed[i as usize] -= 1;
+                        if self.exposed[i as usize] == 0 {
+                            self.lost.push(i);
+                        }
+                    }
                 }
-                if s.at & FAULTS != 0 {
-                    fault -= 1;
-                    live[0] |= written_back(self.dirty_in[b] | self.faults[fault], s.at);
+                continue;
+            }
+            if s.dst != NONE {
+                remove(live, s.dst);
+                if any_extra && s.dst < base {
+                    remove(extra, s.dst);
                 }
+            }
+            for &u in reads {
+                add(live, u & !EXPOSED);
+            }
+            if s.at & FAULTS != 0 {
+                fault -= 1;
+                live[0] |= written_back(self.dirty_in[b] | self.faults[fault], s.at);
+            }
+        }
+        let known = &mut self.live_in[b * words..][..words];
+        known.copy_from_slice(&live[..words]);
+        if any_extra {
+            for (k, x) in known.iter_mut().zip(extra) {
+                *k |= std::mem::take(x);
+            }
+        }
+        (removed, again)
+    }
+
+    /// One round of elimination: marks what `sweep` finds dead anywhere, and
+    /// returns the same as it.
+    fn eliminate(&mut self, cfg: &Cfg) -> (usize, bool) {
+        let (mut removed, mut again) = (0, false);
+        let mut sweep = |l: &mut Self, b: BlockId| {
+            let (n, more) = l.sweep(cfg, b);
+            removed += n;
+            again |= more;
+        };
+        self.solve(cfg, |l, b, _| sweep(l, b));
+        for b in 0..cfg.pos.len() {
+            if cfg.pos[b] == UNREACHED {
+                sweep(self, b as BlockId);
+                // The dataflow leaves these out.
+                self.live_in[b * self.words..][..self.words].fill(0);
             }
         }
         for i in self.lost.drain(..) {
@@ -453,7 +516,11 @@ fn written_back(dirty: StateMask, flags: u32) -> StateMask {
 
 pub(super) fn analyze(f: &Function, cfg: &Cfg, l: &mut Liveness) -> Analysis {
     l.build(f, cfg);
-    l.solve(cfg);
+    l.solve(cfg, |l, b, known| {
+        if !known {
+            l.flow(cfg, b);
+        }
+    });
     Analysis {
         dirty_in: l.dirty_in.clone(),
         dirty_end: l.dirty_end.clone(),
@@ -467,14 +534,13 @@ pub(super) fn analyze(f: &Function, cfg: &Cfg, l: &mut Liveness) -> Analysis {
 /// Removes instructions whose results are never used, in rounds, each on the
 /// liveness of what the round before it left. A round changes neither what
 /// state is dirty where it is written back (a write that reaches such a
-/// point is live) nor, unless `Liveness::sweep` says so, the liveness of
+/// point is live) nor, unless `Liveness::eliminate` says so, the liveness of
 /// what remains.
 pub(super) fn dce(f: &mut Function, cfg: &Cfg, l: &mut Liveness) -> usize {
     l.build(f, cfg);
     let mut removed = 0;
     loop {
-        l.solve(cfg);
-        let (n, again) = l.sweep(cfg, f.blocks.len());
+        let (n, again) = l.eliminate(cfg);
         removed += n;
         if !again {
             break;

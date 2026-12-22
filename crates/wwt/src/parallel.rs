@@ -60,13 +60,25 @@ pub fn for_each<T: Send>(
     threads: &dyn Threads,
     items: &mut [T],
     work: impl Fn(usize, &mut T) + Sync,
+    progress: impl FnMut(usize),
+) {
+    for_each_with(threads, items, || (), |_, i, item| work(i, item), progress)
+}
+
+/// `for_each` with working memory: `scratch` makes it once per thread, and
+/// `work` must not let what an earlier item left there show in its result.
+pub fn for_each_with<T: Send, S>(
+    threads: &dyn Threads,
+    items: &mut [T],
+    scratch: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize, &mut T) + Sync,
     mut progress: impl FnMut(usize),
 ) {
     let total = items.len();
     let chunks: Vec<Mutex<&mut [T]>> = items.chunks_mut(CHUNK).map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
-    let step = || {
+    let step = |scratch: &mut S| {
         let at = next.fetch_add(1, Ordering::Relaxed);
         let Some(chunk) = chunks.get(at) else {
             return false;
@@ -74,13 +86,18 @@ pub fn for_each<T: Send>(
         // No other thread asks for this chunk: the lock only proves it.
         let mut chunk = chunk.lock().unwrap();
         for (i, item) in chunk.iter_mut().enumerate() {
-            work(at * CHUNK + i, item);
+            work(scratch, at * CHUNK + i, item);
         }
         done.fetch_add(chunk.len(), Ordering::Relaxed);
         true
     };
-    threads.run(&|| while threads.goes_on() && step() {}, &mut || {
-        while step() {
+    let others = || {
+        let mut scratch = scratch();
+        while threads.goes_on() && step(&mut scratch) {}
+    };
+    threads.run(&others, &mut || {
+        let mut scratch = scratch();
+        while step(&mut scratch) {
             progress(done.load(Ordering::Relaxed));
         }
     });

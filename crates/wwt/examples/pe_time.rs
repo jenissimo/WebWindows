@@ -30,7 +30,6 @@ fn main() {
         }
     };
     let threads = args.get(3).map(|s| s.parse().unwrap());
-    cfg.keep_ir = false;
     let t = translate::translate_pe_on(
         &NativeThreads(threads.unwrap_or(1)),
         &pe,
@@ -56,8 +55,8 @@ fn main() {
         return;
     }
 
-    cfg.keep_ir = true;
     cfg.inline = false;
+    cfg.keep_ir = true;
     let mut funcs = translate::translate_pe_with_progress(&pe, &cfg, &[], None)
         .unwrap()
         .ir;
