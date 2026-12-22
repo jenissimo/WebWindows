@@ -72,3 +72,88 @@ pub(super) fn reads<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> &'a [V] {
     };
     &buf[..n]
 }
+
+/// Applies `change` to every register `op` reads, in the order of `Op::uses`.
+#[inline(always)]
+pub(super) fn change_reads(op: &mut Op, mut change: impl FnMut(&mut V)) {
+    match op {
+        Op::Const(_) | Op::Cond(_) | Op::Eflags => {}
+        Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) | Op::Load { addr: a, .. } => change(a),
+        Op::Bin(_, a, b)
+        | Op::Store {
+            addr: a, val: b, ..
+        }
+        | Op::AtomicRmw {
+            addr: a, val: b, ..
+        }
+        | Op::RoundPc {
+            single: a,
+            value: b,
+        }
+        | Op::Math { a, b, .. }
+        | Op::FaultIf {
+            cond: a, info: b, ..
+        } => {
+            change(a);
+            change(b);
+        }
+        Op::Select {
+            cond: a,
+            t: b,
+            f: c,
+        }
+        | Op::StoreIf {
+            cond: a,
+            addr: b,
+            val: c,
+            ..
+        }
+        | Op::AtomicCmpxchg {
+            addr: a,
+            expected: b,
+            new: c,
+            ..
+        }
+        | Op::MemCopy {
+            dst: a,
+            src: b,
+            len: c,
+        }
+        | Op::MemFill {
+            dst: a,
+            val: b,
+            len: c,
+        }
+        | Op::MemFillPattern {
+            dst: a,
+            val: b,
+            len: c,
+            ..
+        } => {
+            change(a);
+            change(b);
+            change(c);
+        }
+        Op::CallHelper(_, args) | Op::Vec(_, args) => args.iter_mut().for_each(change),
+    }
+}
+
+/// Applies `change` to every register `term` reads.
+pub(super) fn change_term_reads(term: &mut Term, mut change: impl FnMut(&mut V)) {
+    match term {
+        Term::Branch { cond: v, .. }
+        | Term::Call {
+            target: CallTarget::Indirect(v),
+            ..
+        }
+        | Term::Ret(v)
+        | Term::JmpInd(v) => change(v),
+        Term::Switch {
+            index, fallback, ..
+        } => {
+            change(index);
+            change(fallback);
+        }
+        _ => {}
+    }
+}
