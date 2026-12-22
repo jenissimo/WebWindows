@@ -122,10 +122,13 @@ pub struct Vreg {
     /// Upper bound of those values that have one (masks, shifts,
     /// zero-extending loads), else u32::MAX.
     pub max: u32,
-    /// Its entry in `Tables::alias_tree` and the last of its facts in
-    /// `Tables::facts_tree`, as index + 1.
+    /// The last of its entries in `Tables::alias` and in `Tables::facts`, as
+    /// index + 1.
     pub alias: u32,
     pub fact: u32,
+    /// When it was last defined (see `FnGen::now`), for registers whose
+    /// definitions end what was known.
+    pub since: u32,
     /// Live across a block boundary.
     pub global: bool,
     /// A temporary used once, in its block.
@@ -351,6 +354,7 @@ impl Registers {
                 max: u32::MAX,
                 alias: 0,
                 fact: 0,
+                since: 0,
                 global: span.global,
                 once: temporary && span.uses == 1 && !span.global,
             });

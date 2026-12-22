@@ -31,7 +31,6 @@ pub(crate) mod operands;
 mod simplify;
 mod x87;
 mod x87mask;
-pub use fcmp::fuse_fcmp;
 
 /// Tables the passes fill per function, kept for the next function on the
 /// same thread.
@@ -43,6 +42,7 @@ struct Scratch {
     tops: x87::TopTable,
     masks: x87mask::Masks,
     copies: copies::StateCopies,
+    branches: fcmp::Tables,
     demand: bits::Demand,
     addresses: memfwd::Addresses,
     defs: narrow::Defs,
@@ -583,6 +583,12 @@ pub fn forward_memory(f: &mut Function) -> usize {
     })
 }
 
+/// Branches on one floating-point comparison instead of the x87 status word
+/// it was copied into (see the `fcmp` module). Returns how many.
+pub fn fuse_fcmp(f: &mut Function) -> usize {
+    with_scratch(|s| fcmp::fuse_fcmp(f, &mut s.branches))
+}
+
 /// Runs the standard pipeline.
 pub fn optimize(f: &mut Function, level: u32) {
     lower_flags(f);
@@ -610,7 +616,7 @@ impl Scratch {
         let seen = self.simplify(f, false);
         copies::propagate(f, &self.cfg, &mut self.copies, true);
         if seen.f64_compares {
-            fuse_fcmp(f);
+            fcmp::fuse_fcmp(f, &mut self.branches);
             // What it adds has one definition each.
             self.copies.defs.resize(f.vtypes.len(), 1);
         }
