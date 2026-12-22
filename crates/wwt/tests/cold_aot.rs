@@ -69,6 +69,11 @@ fn liveness_distinguishes_local_and_cross_block_temporaries() {
 
 #[test]
 fn pe_reentry_into_a_full_region_keeps_the_shared_tail_reachable() {
+    reentry_into_a_full_region(|lift| lift.max_blocks = 2);
+    reentry_into_a_full_region(|lift| lift.max_insts = 4);
+}
+
+fn reentry_into_a_full_region(limit: impl FnOnce(&mut wwt::lift::LiftConfig)) {
     use std::path::Path;
     use wwt::discover::{Discovery, FlatCode, SeedKind};
     use wwt::pe::PeFile;
@@ -92,7 +97,7 @@ fn pe_reentry_into_a_full_region_keeps_the_shared_tail_reachable() {
     let mut cfg = Config::default();
     cfg.prove_flags_abi = true;
     cfg.lift.define_all_flags = true;
-    cfg.lift.max_blocks = 2;
+    limit(&mut cfg.lift);
     cfg.keep_ir = true;
     let out = translate_discovered(
         &src,

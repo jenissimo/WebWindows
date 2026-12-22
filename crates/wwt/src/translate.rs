@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::abi;
-use crate::codegen::{CodegenConfig, ModuleGen, Scratch};
+use crate::codegen::{CodegenConfig, FunctionCode, ModuleGen, Scratch};
 use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
 use crate::inline::{Caller, Plan};
 use crate::ir::{
@@ -117,6 +117,10 @@ pub struct Report {
     pub blocks: usize,
     pub x86_instructions: usize,
     pub wasm_bytes: usize,
+    /// The bytes of the longest function. Known too late for the module's
+    /// own copy of the report.
+    #[serde(skip)]
+    pub longest_function: usize,
     pub seeds: std::collections::BTreeMap<String, usize>,
     /// Instructions the lifter could not translate: (address, text).
     pub unsupported: Vec<(u64, String)>,
@@ -212,6 +216,7 @@ fn discover_pe_reporting(
     mut decoded: Option<&mut dyn FnMut(usize)>,
 ) -> Discovery {
     let mut d = Discovery::new_in(pe.mode);
+    d.max_insts = cfg.lift.max_insts;
     if let Some(e) = pe.entry_point() {
         d.add_function_seed(e, SeedKind::Entry);
     }
@@ -415,20 +420,7 @@ pub fn translate_pe_on(
         cfg.native_heap = false;
         cfg.native_strings = false;
     }
-    let cfg = &cfg;
     let img = pe.image()?;
-    let mut d = if let Some(report) = &mut progress {
-        report(PePhase::Discover, 0, 0);
-        discover_pe_reporting(
-            pe,
-            &img,
-            profile,
-            cfg,
-            Some(&mut |n| report(PePhase::Discover, n, 0)),
-        )
-    } else {
-        discover_pe(pe, &img, profile, cfg)
-    };
     let meta = image_meta(pe);
     let names: HashMap<u64, String> = pe.code_names().into_iter().collect();
     let tried = if cfg.native_strings && pe.is_wine_builtin() {
@@ -436,16 +428,51 @@ pub fn translate_pe_on(
     } else {
         HashMap::new()
     };
-    translate_discovered_on(
-        threads,
-        &img,
-        &mut d,
-        cfg,
-        Some(&meta),
-        &names,
-        &tried,
-        progress,
-    )
+    within_engine_limits(&cfg, |cfg| {
+        let mut d = if let Some(report) = &mut progress {
+            report(PePhase::Discover, 0, 0);
+            discover_pe_reporting(
+                pe,
+                &img,
+                profile,
+                cfg,
+                Some(&mut |n| report(PePhase::Discover, n, 0)),
+            )
+        } else {
+            discover_pe(pe, &img, profile, cfg)
+        };
+        translate_discovered_on(
+            threads,
+            &img,
+            &mut d,
+            cfg,
+            Some(&meta),
+            &names,
+            &tried,
+            progress.as_deref_mut(),
+        )
+    })
+}
+
+/// WebAssembly engines refuse a module with a longer function (WebAssembly
+/// JavaScript Interface, implementation-defined limits).
+pub const MAX_FUNCTION_BYTES: usize = 7_654_321;
+
+/// Translates again with shorter functions while one is too long for the
+/// engines. `LiftConfig::max_insts` leaves room for 150 bytes per
+/// instruction, and few kinds take more.
+fn within_engine_limits(
+    cfg: &Config,
+    mut translate: impl FnMut(&Config) -> Result<Translation>,
+) -> Result<Translation> {
+    let mut out = translate(cfg)?;
+    let mut cfg = Cow::Borrowed(cfg);
+    while out.report.longest_function > MAX_FUNCTION_BYTES && cfg.lift.max_insts > 100 {
+        cfg.to_mut().lift.max_insts /= 4;
+        drop(out);
+        out = translate(&cfg)?;
+    }
+    Ok(out)
 }
 
 /// Native implementations to try first, by function entry: those
@@ -504,18 +531,21 @@ pub fn translate_region_with_known(
     known: &[u64],
     cfg: &Config,
 ) -> Result<Translation> {
-    let mut d = Discovery::new_in(cfg.mode());
-    for &k in known {
-        if !entries.contains(&k) {
-            d.functions.insert(k);
-            d.external.insert(k);
+    within_engine_limits(cfg, |cfg| {
+        let mut d = Discovery::new_in(cfg.mode());
+        d.max_insts = cfg.lift.max_insts;
+        for &k in known {
+            if !entries.contains(&k) {
+                d.functions.insert(k);
+                d.external.insert(k);
+            }
         }
-    }
-    for &e in entries {
-        d.add_function_seed(e, SeedKind::Profile);
-    }
-    d.explore(src);
-    translate_discovered(src, &mut d, cfg, None, &HashMap::new(), &HashMap::new())
+        for &e in entries {
+            d.add_function_seed(e, SeedKind::Profile);
+        }
+        d.explore(src);
+        translate_discovered(src, &mut d, cfg, None, &HashMap::new(), &HashMap::new())
+    })
 }
 
 /// Lifts, optimizes and generates code for every discovered function.
@@ -725,7 +755,8 @@ fn translate_discovered_on(
         |n| progress(PePhase::Emit, n, total),
     );
     let (ir, bodies): (Vec<_>, Vec<_>) = code.into_iter().unzip();
-    let bodies = bodies.into_iter().flatten().collect();
+    let bodies: Vec<FunctionCode> = bodies.into_iter().flatten().collect();
+    report.longest_function = bodies.iter().map(FunctionCode::max_size).max().unwrap_or(0);
     let wasm = gen.assemble(&entries, bodies, &meta_json);
     report.wasm_bytes = wasm.len();
     Ok(Translation {

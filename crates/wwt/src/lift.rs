@@ -92,6 +92,11 @@ pub struct LiftConfig {
     pub strict_ordering: bool,
     /// Upper bound on x86 basic blocks per function before splitting.
     pub max_blocks: usize,
+    /// Upper bound on x86 instructions per function before splitting.
+    /// Compiled programs stay below the default. Data read as code does not:
+    /// packed files have runs of millions of zero bytes. See
+    /// `translate::MAX_FUNCTION_BYTES`.
+    pub max_insts: usize,
     /// 32-bit or 64-bit x86.
     pub mode: Mode,
     /// The CPU pointer is i64 (64-bit memory).
@@ -114,6 +119,7 @@ impl Default for LiftConfig {
             smc_deopt: false,
             strict_ordering: false,
             max_blocks: 4000,
+            max_insts: 50_000,
             mode: Mode::X86,
             mem64: false,
             abi: CallAbi::default(),
@@ -304,6 +310,7 @@ pub(crate) fn plan_region(
     let mut index = IntMap::<u64, u32>::default();
     let mut work = VecDeque::from([(entry, SEVERAL)]);
     let mut extra = vec![];
+    let (mut insts, mut full) = (0, false);
     let primary = joined.as_ref().is_some_and(|set| !set.contains(&entry));
     while let Some((b, predecessor)) = work.pop_front() {
         if let Some(&known) = index.get(&b) {
@@ -327,8 +334,18 @@ pub(crate) fn plan_region(
         if b != entry && !disc.insts.contains(&b) {
             continue;
         }
-        if blocks.len() >= cfg.max_blocks || boundary.is_some_and(|set| set.contains(&b)) {
+        full |= blocks.len() >= cfg.max_blocks;
+        if full || boundary.is_some_and(|set| set.contains(&b)) {
             extra.push(b);
+            continue;
+        }
+        let this = blocks.len() as u32;
+        let queued = work.len();
+        insts += each_successor(src, disc, b, |s| work.push_back((s, this)));
+        if insts > cfg.max_insts && this > 0 {
+            work.truncate(queued);
+            extra.push(b);
+            full = true;
             continue;
         }
         if alternate {
@@ -336,13 +353,11 @@ pub(crate) fn plan_region(
                 set.insert(b);
             }
         }
-        let this = blocks.len() as u32;
         index.insert(b, this);
         blocks.push(b);
         predecessors.push(predecessor);
-        each_successor(src, disc, b, |s| work.push_back((s, this)));
     }
-    if blocks.len() == cfg.max_blocks {
+    if full || blocks.len() == cfg.max_blocks {
         if let Some(set) = covered {
             set.extend(blocks.iter().copied());
         }
@@ -421,15 +436,17 @@ pub(crate) fn lift_planned(
     (l.f, l.unsupported)
 }
 
-/// Intra-procedural successors of an x86 block.
+/// Intra-procedural successors of an x86 block. Returns how many instructions
+/// it has.
 fn each_successor(
     src: &dyn CodeSource,
     disc: &Discovery,
     start: u64,
     mut successor: impl FnMut(u64),
-) {
+) -> usize {
     let mut block = disc.block(src, start);
-    if let Some(last) = block.by_ref().last() {
+    let mut insts = 0;
+    if let Some(last) = block.by_ref().inspect(|_| insts += 1).last() {
         use iced_x86::FlowControl as FC;
         match last.flow_control() {
             FC::ConditionalBranch | FC::UnconditionalBranch => {
@@ -446,6 +463,7 @@ fn each_successor(
         }
     }
     block.fall.into_iter().for_each(successor);
+    insts
 }
 impl<'a> Lifter<'a> {
     // ---- Emission helpers ------------------------------------------------
