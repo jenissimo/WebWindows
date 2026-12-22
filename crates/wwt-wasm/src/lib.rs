@@ -15,6 +15,9 @@
 //!   `wwt_kernel_code64()` for x86-64 code on one (64-bit code addresses).
 //! * `wwt_abi() -> ptr` — the ABI JSON, same format.
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+mod threads;
+
 use wwt::discover::FlatCode;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
@@ -270,7 +273,12 @@ unsafe fn translate_pe_impl(
             )
         })
         .collect();
-    match wwt::translate::translate_pe_with_progress(&pe, &cfg, &profile, progress) {
+    cfg.keep_ir = false;
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    let threads = threads::WorkerThreads;
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    let threads = wwt::parallel::OneThread;
+    match wwt::translate::translate_pe_on(&threads, &pe, &cfg, &profile, progress) {
         Ok(t) => result(t.wasm),
         Err(_) => result(vec![]),
     }
