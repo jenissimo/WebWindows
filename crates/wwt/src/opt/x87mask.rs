@@ -5,12 +5,12 @@
 //! values nothing else reads is one update of a known set of registers,
 //! rotated by the stack top once.
 
-use std::collections::HashMap;
-
 use crate::ir::*;
 
-use super::{i32_consts, TopRel, TopTrack};
-
+use super::operands::reads;
+use super::reset;
+use super::simplify::Values;
+use super::x87::{i32_const, TopRel, TopTable, TopTrack};
 /// `c` in every byte: rotating it by `p` (0..8) rotates each byte by `p`.
 fn bytes(c: u8) -> u64 {
     c as u64 * 0x0101_0101
@@ -55,12 +55,68 @@ impl Run {
     }
 }
 
-pub fn coalesce_x87_masks(f: &mut Function) -> usize {
-    let consts = i32_consts(f);
-    let mut uses = vec![0u32; f.vtypes.len()];
+/// What the block being visited knows of a vreg, with the block's number.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    block: u32,
+    /// The value is `1 << p` or `rotl(!1, p)`, with `p` this vreg.
+    bit: Option<(BitOp, V)>,
+    /// The value is the last update of this run.
+    run: Option<u32>,
+}
+
+#[derive(Default)]
+pub(super) struct Masks {
+    uses: Vec<u32>,
+    block: u32,
+    entries: Vec<Entry>,
+}
+
+impl Masks {
+    fn entry(&mut self, v: V) -> &mut Entry {
+        let e = &mut self.entries[v as usize];
+        if e.block != self.block {
+            *e = Entry {
+                block: self.block,
+                ..Entry::default()
+            };
+        }
+        e
+    }
+}
+
+pub(super) fn coalesce_x87_masks(
+    f: &mut Function,
+    values: &Values,
+    table: &mut TopTable,
+    masks: &mut Masks,
+) -> usize {
+    // Makes a register's bit when its other operand is a register.
+    let one_bit = |i: &Inst| match i.op {
+        Op::Bin(BinOp::I32Shl, a, _) => i32_const(values, a) == Some(1),
+        Op::Bin(BinOp::I32Rotl, a, _) => i32_const(values, a) == Some(-2),
+        _ => false,
+    };
+    let mut n = 0;
+    masks.uses.clear();
+    for b in 0..f.blocks.len() {
+        if !f.blocks[b].insts.iter().any(one_bit) {
+            continue;
+        }
+        if masks.uses.is_empty() {
+            count_uses(f, &mut masks.uses);
+        }
+        n += coalesce_block(f, b, values, table, masks);
+    }
+    n
+}
+
+fn count_uses(f: &Function, uses: &mut Vec<u32>) {
+    reset(uses, f.vtypes.len(), 0);
     for b in &f.blocks {
         for inst in &b.insts {
-            for u in inst.op.uses() {
+            let mut buf = [0; 3];
+            for &u in reads(&inst.op, &mut buf) {
                 uses[u as usize] += 1;
             }
         }
@@ -68,55 +124,53 @@ pub fn coalesce_x87_masks(f: &mut Function) -> usize {
             uses[u as usize] += 1;
         }
     }
-    let mut n = 0;
-    for b in 0..f.blocks.len() {
-        n += coalesce_block(f, b, &consts, &uses);
-    }
-    n
 }
 
-fn coalesce_block(f: &mut Function, b: usize, consts: &[Option<i32>], uses: &[u32]) -> usize {
-    let c = |v: V| consts.get(v as usize).copied().flatten();
-    let mut track = TopTrack::new(consts);
-    // Registers' bits: `1 << p` and `rotl(!1, p)` with p = Top(k).
-    let mut bit_of: HashMap<V, BitOp> = HashMap::new();
+fn coalesce_block(
+    f: &mut Function,
+    b: usize,
+    values: &Values,
+    table: &mut TopTable,
+    masks: &mut Masks,
+) -> usize {
+    let mut track = TopTrack::new(table, f.vtypes.len(), values);
+    masks.block += 1;
+    if masks.entries.len() < f.vtypes.len() {
+        masks.entries.resize(f.vtypes.len(), Entry::default());
+    }
     let mut runs: Vec<Run> = vec![];
-    // The run a value ends, while that value is the run's last update.
-    let mut open: HashMap<V, usize> = HashMap::new();
-    let mut p_of: HashMap<V, V> = HashMap::new();
     for (i, inst) in f.blocks[b].insts.iter().enumerate() {
         if let (Some(d), Op::Bin(op, a, x)) = (inst.dst, &inst.op) {
             if d >= NUM_STATE && f.vtypes[d as usize] == Ty::I32 {
-                let top_k = |v: V| match track.get(v) {
-                    Some(TopRel::Top(k)) => Some(k),
+                let bit = match op {
+                    BinOp::I32Shl if i32_const(values, *a) == Some(1) => {
+                        Some(BitOp::Set as fn(_) -> _)
+                    }
+                    BinOp::I32Rotl if i32_const(values, *a) == Some(-2) => {
+                        Some(BitOp::Clear as fn(_) -> _)
+                    }
                     _ => None,
                 };
-                match (op, c(*a), top_k(*x)) {
-                    (BinOp::I32Shl, Some(1), Some(k)) => {
-                        bit_of.insert(d, BitOp::Set(k));
-                        p_of.insert(d, *x);
-                    }
-                    (BinOp::I32Rotl, Some(-2), Some(k)) => {
-                        bit_of.insert(d, BitOp::Clear(k));
-                        p_of.insert(d, *x);
-                    }
-                    _ => {}
+                if let (Some(bit), Some(TopRel::Top(k))) = (bit, track.get(*x)) {
+                    masks.entry(d).bit = Some((bit(k), *x));
                 }
                 let update = match op {
                     BinOp::I32Or | BinOp::I32And => {
                         [(*a, *x), (*x, *a)].into_iter().find_map(|(m, y)| {
-                            match (op, bit_of.get(&y)) {
-                                (BinOp::I32Or, Some(&BitOp::Set(k))) => Some((m, y, k, true)),
-                                (BinOp::I32And, Some(&BitOp::Clear(k))) => Some((m, y, k, false)),
+                            match (op, masks.entry(y).bit) {
+                                (BinOp::I32Or, Some((BitOp::Set(k), p))) => Some((m, p, k, true)),
+                                (BinOp::I32And, Some((BitOp::Clear(k), p))) => {
+                                    Some((m, p, k, false))
+                                }
                                 _ => None,
                             }
                         })
                     }
                     _ => None,
                 };
-                if let Some((m, y, k, set)) = update {
-                    let run = match open.remove(&m) {
-                        Some(r) if uses[m as usize] == 1 => r,
+                if let Some((m, p, k, set)) = update {
+                    let run = match masks.entry(m).run.take() {
+                        Some(r) if masks.uses[m as usize] == 1 => r,
                         _ => {
                             runs.push(Run {
                                 base: m,
@@ -126,24 +180,23 @@ fn coalesce_block(f: &mut Function, b: usize, consts: &[Option<i32>], uses: &[u3
                                 net: [None; 8],
                                 len: 0,
                             });
-                            runs.len() - 1
+                            runs.len() as u32 - 1
                         }
                     };
-                    let r = &mut runs[run];
+                    let r = &mut runs[run as usize];
                     r.net[k.rem_euclid(8) as usize] = Some(set);
                     r.last = i;
-                    r.last_p = p_of[&y];
+                    r.last_p = p;
                     r.last_k = k;
                     r.len += 1;
-                    open.insert(d, run);
+                    masks.entry(d).run = Some(run);
                 }
             }
         }
         track.step(inst);
     }
     // New instructions go before each run's last update, which becomes the result.
-    let mut before: HashMap<usize, Vec<Inst>> = HashMap::new();
-    let mut done = 0;
+    let mut before: Vec<(usize, Vec<Inst>)> = vec![];
     for r in &runs {
         if r.len < 2 || r.cost() >= 2 * r.len {
             continue;
@@ -185,13 +238,15 @@ fn coalesce_block(f: &mut Function, b: usize, consts: &[Option<i32>], uses: &[u3
             op: fin.unwrap(),
             eip,
         };
-        before.insert(r.last, new);
-        done += 1;
+        before.push((r.last, new));
     }
+    let done = before.len();
     if done > 0 {
+        before.sort_unstable_by_key(|&(at, _)| at);
+        let mut before = before.into_iter().peekable();
         let old = std::mem::take(&mut f.blocks[b].insts);
         for (i, inst) in old.into_iter().enumerate() {
-            if let Some(new) = before.remove(&i) {
+            if let Some((_, new)) = before.next_if(|&(at, _)| at == i) {
                 f.blocks[b].insts.extend(new);
             }
             f.blocks[b].insts.push(inst);
@@ -199,7 +254,6 @@ fn coalesce_block(f: &mut Function, b: usize, consts: &[Option<i32>], uses: &[u3
     }
     done
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
