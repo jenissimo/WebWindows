@@ -361,14 +361,6 @@ pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
     replace(funcs, new)
 }
 
-/// Inlines what a profile names (see [`Plan::profiled`]). Returns the
-/// indexes of the functions that changed.
-#[cfg(test)]
-fn inline_profiled(funcs: &mut [Function], edges: &[(u64, u64)]) -> Vec<usize> {
-    let new = Plan::profiled(funcs, edges).apply();
-    replace(funcs, new)
-}
-
 /// Copies `g` into `f`, returning the block that starts it. Returns of `g`
 /// continue at `cont` when they pop `ret`, and leave the function for the
 /// popped address otherwise.
@@ -447,6 +439,11 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inline_profiled(funcs: &mut [Function], edges: &[(u64, u64)]) -> Vec<usize> {
+        let new = Plan::profiled(funcs, edges).apply();
+        replace(funcs, new)
+    }
 
     /// f: push ret; call g; (cont) ret eax. g: eax = ecx + 1; ret.
     fn caller_and_callee() -> (Function, Function) {

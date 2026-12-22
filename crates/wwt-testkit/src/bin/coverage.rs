@@ -40,7 +40,10 @@ fn main() -> Result<()> {
     for f in &files {
         let pe = PeFile::parse(std::fs::read(f)?)?;
         let img = pe.image()?;
-        let cfg = wwt::Config::default();
+        let cfg = wwt::Config {
+            keep_ir: true,
+            ..wwt::Config::default()
+        };
         let mut d = wwt::translate::discover_pe(&pe, &img, &[], &cfg);
         let t = wwt::translate::translate_discovered(
             &img,

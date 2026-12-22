@@ -180,6 +180,15 @@ impl Discovery {
         self.seed_kinds.entry(va).or_insert(kind);
     }
 
+    /// Frees what only lifting needs: the decoded code and what is known
+    /// of its structure within functions.
+    pub(crate) fn forget_code(&mut self) {
+        self.insts = HashMap::new();
+        self.leaders = BTreeSet::new();
+        self.jump_tables = HashMap::new();
+        self.data_refs = HashSet::new();
+    }
+
     /// Explores everything reachable from the current functions and leaders.
     /// `region` restricts decoding to `[start, end)` when given.
     pub fn explore(&mut self, src: &dyn CodeSource) {
