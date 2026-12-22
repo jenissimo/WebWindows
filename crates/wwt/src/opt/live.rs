@@ -480,16 +480,18 @@ pub(super) fn dce(f: &mut Function, cfg: &Cfg, l: &mut Liveness) -> usize {
             break;
         }
     }
-    if removed == 0 {
-        return 0;
-    }
+    // Lifted code loses about half of its instructions here, and the whole
+    // module's functions are in memory at once: no block keeps spare room.
     for (blk, info) in f.blocks.iter_mut().zip(l.blocks.windows(2)) {
         let steps = &l.steps[info[0].step as usize..info[1].step as usize];
-        if steps.iter().any(|s| s.at & DEAD != 0) {
-            let mut steps = steps.iter();
-            blk.insts
-                .retain(|_| steps.next().is_some_and(|s| s.at & DEAD == 0));
+        let left = steps.iter().filter(|s| s.at & DEAD == 0).count();
+        if left == steps.len() {
+            blk.insts.shrink_to_fit();
+            continue;
         }
+        let all = std::mem::replace(&mut blk.insts, Vec::with_capacity(left));
+        let kept = all.into_iter().zip(steps).filter(|(_, s)| s.at & DEAD == 0);
+        blk.insts.extend(kept.map(|(inst, _)| inst));
     }
     removed
 }

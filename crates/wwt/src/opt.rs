@@ -619,6 +619,8 @@ impl Scratch {
         narrow::fold_address_offsets(f, Some(&self.values), &mut self.defs);
         narrow::narrow(f, &mut self.defs);
         live::dce(f, &self.cfg, &mut self.live);
+        f.blocks.shrink_to_fit();
+        f.vtypes.shrink_to_fit();
     }
 
     /// `simplify`, keeping `cfg` up to date. `first`: it was for another
@@ -626,8 +628,12 @@ impl Scratch {
     fn simplify(&mut self, f: &mut Function, first: bool) -> simplify::Seen {
         let seen = simplify::simplify(f, &mut self.values);
         if first || seen.jumps {
-            f.remove_unreachable();
-            self.cfg.build(f);
+            self.cfg.build_order(f);
+            if self.cfg.order.len() < f.blocks.len() {
+                f.remove_unreachable();
+                self.cfg.build_order(f);
+            }
+            self.cfg.complete(f);
         }
         seen
     }

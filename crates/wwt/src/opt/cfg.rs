@@ -40,6 +40,11 @@ impl Cfg {
     /// Computes everything for `f`.
     pub fn build(&mut self, f: &Function) {
         self.build_order(f);
+        self.complete(f);
+    }
+
+    /// Computes the rest after `build_order`.
+    pub fn complete(&mut self, f: &Function) {
         self.build_preds();
         let irreducible = !self.is_reducible();
         self.preempt.clear();
