@@ -16,6 +16,8 @@ pub const NO_BLOCK: BlockId = BlockId::MAX;
 const SEVERAL: BlockId = BlockId::MAX - 1;
 /// In `Step::dst`: it writes no register.
 const NOTHING: V = V::MAX;
+/// In `Vreg::deferred`: it is not.
+pub const NOT_DEFERRED: u32 = u32::MAX;
 /// In `Span::first_def`: the register has no shared local at this point.
 const NOT_SHARING: u32 = u32::MAX;
 
@@ -102,6 +104,11 @@ impl Span {
         self.uses = self.uses.saturating_add(1);
     }
 
+    /// Whether it is that of a temporary used once, in its block.
+    fn used_once(&self, v: V) -> bool {
+        v >= NUM_STATE && self.uses == 1 && !self.global
+    }
+
     fn defined(&mut self, b: BlockId) {
         self.occurs_in(b);
         self.scattered |= self.defs != 0 && self.def_block != b;
@@ -122,14 +129,18 @@ pub struct Vreg {
     /// Upper bound of those values that have one (masks, shifts,
     /// zero-extending loads), else u32::MAX.
     pub max: u32,
-    /// Its entry in `Tables::alias_tree` and the last of its facts in
-    /// `Tables::facts_tree`, as index + 1.
+    /// The last of its entries in `Tables::alias` and in `Tables::facts`, as
+    /// index + 1.
     pub alias: u32,
     pub fact: u32,
+    /// When it was last defined (see `FnGen::now`), for registers whose
+    /// definitions end what was known.
+    pub since: u32,
+    /// For one that is emitted at its use, the instruction in the block that
+    /// defines it.
+    pub deferred: u32,
     /// Live across a block boundary.
     pub global: bool,
-    /// A temporary used once, in its block.
-    once: bool,
 }
 
 /// Kinds of instructions in a function.
@@ -179,6 +190,8 @@ pub struct Registers {
     pools: [Vec<u32>; 5],
     /// Temporaries whose last use is the current step, by first definition.
     done: Vec<(u32, V)>,
+    /// For `Stackifier::claim`.
+    unclaimed: Vec<Reads>,
 }
 
 impl Registers {
@@ -319,6 +332,7 @@ impl Registers {
             locals,
             pools,
             done,
+            unclaimed,
             ..
         } = self;
         locals.runs.clear();
@@ -351,8 +365,9 @@ impl Registers {
                 max: u32::MAX,
                 alias: 0,
                 fact: 0,
+                since: 0,
+                deferred: NOT_DEFERRED,
                 global: span.global,
-                once: temporary && span.uses == 1 && !span.global,
             });
         }
         for b in &*blocks {
@@ -391,7 +406,9 @@ impl Registers {
             let mut stack = Stackifier {
                 steps: &mut *steps,
                 reads: &*reads,
-                vregs: &*vregs,
+                spans: &*spans,
+                vregs: &mut *vregs,
+                unclaimed: &mut *unclaimed,
                 first: b.first as usize,
             };
             for user in (b.first as usize..=b.last as usize).rev() {
@@ -420,47 +437,76 @@ impl Registers {
 struct Stackifier<'a> {
     steps: &'a mut [Step],
     reads: &'a [V],
-    vregs: &'a [Vreg],
+    spans: &'a [Span],
+    vregs: &'a mut [Vreg],
+    /// Operands whose producers may be claimed yet, innermost last. Such an
+    /// expression can be as long as the block.
+    unclaimed: &'a mut Vec<Reads>,
     /// The block's first step.
     first: usize,
 }
 
+/// A run of `Registers::reads`.
+struct Reads {
+    start: u32,
+    end: u32,
+    /// The roles of the producers that can be emitted there.
+    accepts: u8,
+}
+
 impl Stackifier<'_> {
     /// Defers the producers of `user`'s operands, last operand first, among
-    /// the instructions just before it; returns where they start.
-    fn claim(&mut self, user: usize) -> usize {
-        let Step { end, role, .. } = self.steps[user];
-        let end = end as usize;
-        let start = if role & IN_ORDER != 0 {
-            self.steps[user - 1].end as usize
-        } else if role & LAST != 0 {
-            end - 1
-        } else {
-            return user;
-        };
-        let emitted_there = if role & IN_ORDER != 0 {
-            PURE | EFFECTS
-        } else {
-            PURE
-        };
+    /// the instructions just before it, and likewise those of theirs.
+    fn claim(&mut self, user: usize) {
+        // The first of the instructions claimed so far.
         let mut cursor = user;
-        for &v in self.reads[start..end].iter().rev() {
-            if cursor == self.first {
-                break;
+        self.operands_of(user);
+        while let Some(reads) = self.unclaimed.last_mut() {
+            if reads.start == reads.end || cursor == self.first {
+                self.unclaimed.pop();
+                continue;
             }
+            let v = self.reads[reads.end as usize - 1];
             let producer = &mut self.steps[cursor - 1];
             if producer.dst != v
-                || !self.vregs[v as usize].once
+                || !self.spans[v as usize].used_once(v)
                 || producer.role & DEFERRED != 0
-                || producer.role & emitted_there == 0
+                || producer.role & reads.accepts == 0
             {
-                break;
+                self.unclaimed.pop();
+                continue;
             }
             producer.role |= DEFERRED;
-            cursor = self.claim(cursor - 1);
+            reads.end -= 1;
+            cursor -= 1;
+            self.vregs[v as usize].deferred = (cursor - self.first) as u32;
+            self.operands_of(cursor);
         }
-        cursor
     }
+
+    /// Adds the operands of `user` that its emission reads in order.
+    fn operands_of(&mut self, user: usize) {
+        let Step { end, role, .. } = self.steps[user];
+        let (start, accepts) = if role & IN_ORDER != 0 {
+            (self.steps[user - 1].end, PURE | EFFECTS)
+        } else if role & LAST != 0 {
+            (end - 1, PURE)
+        } else {
+            return;
+        };
+        self.unclaimed.push(Reads {
+            start,
+            end,
+            accepts,
+        });
+    }
+}
+
+/// The operands of `op` in the order its emission reads them, if it reads
+/// each once and nothing is emitted before them.
+pub fn in_order<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> Option<&'a [V]> {
+    let (operands, role) = operands(op, buf);
+    (role & IN_ORDER != 0).then_some(operands)
 }
 
 /// The registers `op` reads, those its emission reads in order in that

@@ -54,11 +54,11 @@ fn main() -> Result<()> {
             &Default::default(),
         )?;
         let refused: BTreeSet<u64> = t.report.unsupported.iter().map(|(va, _)| *va).collect();
-        for (va, i) in &d.insts {
+        for i in d.iter(&img) {
             let form = format!("{:?}", i.code());
-            if refused.contains(va) || wwt::lift::only_faults(i) {
+            if refused.contains(&i.ip()) || wwt::lift::only_faults(&i) {
                 *unsupported.entry(form).or_default() += 1;
-            } else if !tested.contains(&form) && uses_segment_register(i) {
+            } else if !tested.contains(&form) && uses_segment_register(&i) {
                 *selectors.entry(form).or_default() += 1;
             } else {
                 *seen.entry(form).or_default() += 1;

@@ -12,18 +12,21 @@
 //! 7. [`translate`] — orchestration, module metadata and caching.
 
 pub mod abi;
+pub mod addr;
 pub mod builtin;
 pub mod codegen;
 pub mod discover;
 pub mod flags;
 pub mod fpu;
 mod fpu_helpers;
+mod hash;
 pub mod inline;
 pub mod ir;
 pub mod kernel;
 pub mod lift;
 pub mod opt;
 pub mod osr;
+pub mod parallel;
 pub mod pe;
 pub mod reducible;
 pub mod translate;
