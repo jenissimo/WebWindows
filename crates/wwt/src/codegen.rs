@@ -31,9 +31,11 @@ use crate::reducible::{self, Cfg};
 
 mod encode;
 mod registers;
+mod store_spans;
 
 pub(crate) use registers::Registers;
 use registers::{NO_BLOCK, UNASSIGNED};
+use store_spans::StoreSpans;
 
 /// Append-only order for the x86 per-CPU event snapshot. Counts wrap at 2^32.
 #[derive(Clone, Copy)]
@@ -152,9 +154,6 @@ const MAX_CALL_DEPTH: u32 = 1000;
 /// How far (bytes) a load may be from an address that passed a check and
 /// still skip its own (see `check_covered`).
 const CHECK_WINDOW: u32 = 0x8000 - 16;
-/// How many bytes one store-map lookup covers (see `record_spans`): no more
-/// than a page, so that they touch at most the next one.
-const RECORD_SPAN: i32 = 0x1000;
 /// Largest index range `root + [0, r]` tracked for check elimination.
 const MAX_INDEX: u32 = CHECK_WINDOW / 2;
 
@@ -891,24 +890,32 @@ struct BlockState {
 
 /// A guest-limit check that passed: some address in `root + [lo, hi]`
 /// (lo = hi: that one).
-#[derive(Clone, Copy)]
 struct Fact {
     root: V,
     lo: u32,
     hi: u32,
-    /// The root's fact before this one in `facts_tree`, as index + 1.
+    /// When it was found (see `FnGen::now`), or `ALWAYS`.
+    at: u32,
+    /// The root's fact before this one, as index + 1.
     previous: u32,
 }
 
-/// A temporary that equals `root + off + x` for some x in [0, range]
+/// A register that equals `root + off + x` for some x in [0, range]
 /// (range = 0: exactly `root + off`).
-#[derive(Clone, Copy)]
 struct Alias {
     v: V,
     root: V,
     off: u32,
     range: u32,
+    /// As in `Fact`.
+    at: u32,
+    /// The register's alias before this one, as index + 1.
+    previous: u32,
 }
+
+/// In `Fact::at` and `Alias::at`: it is about temporaries with a single
+/// definition, and holds in all blocks the current one dominates.
+const ALWAYS: u32 = u32::MAX;
 
 /// [`FnGen`]'s tables.
 #[derive(Default)]
@@ -926,16 +933,28 @@ struct Tables {
     /// come yet: (vreg, instruction, dirty mask).
     pending: Vec<(V, u32, StateMask)>,
     /// Addresses that passed a check. Loads near them skip theirs (see
-    /// `check_covered`). `facts_local` holds any vreg and lasts until the
-    /// end of the block or the vreg's next definition; `facts_tree` holds
-    /// single-definition temporaries and is scoped to the dominator subtree
-    /// being emitted.
-    facts_local: Vec<Fact>,
-    facts_tree: Vec<Fact>,
-    /// Known sums, in the same two scopes: within the current block, and
-    /// between single-definition temporaries.
+    /// `check_covered`). Those of single-definition temporaries hold in the
+    /// dominator subtree being emitted, others until the end of the block or
+    /// the root's next definition. A block can have as many as it has
+    /// instructions: they are only found through their root, and a
+    /// definition or a block's end does not touch them (see
+    /// `FnGen::holds`).
+    facts: Vec<Fact>,
+    /// Known sums, in the same way. The next definition of either register
+    /// ends one.
     alias: Vec<Alias>,
-    alias_tree: Vec<Alias>,
+    store_spans: StoreSpans,
+    /// How many entries of `facts` and `alias` were looked at.
+    #[cfg(test)]
+    looked_at: std::cell::Cell<usize>,
+}
+
+impl Tables {
+    /// Counts a step of a search through `facts` or `alias`.
+    fn looks_at_entry(&self) {
+        #[cfg(test)]
+        self.looked_at.set(self.looked_at.get() + 1);
+    }
 }
 
 struct FnGen<'g, 'a> {
@@ -960,8 +979,7 @@ struct FnGen<'g, 'a> {
     smc_pending: u32,
     /// `CodegenConfig::smc_record`, in a function it applies to.
     smc_record: bool,
-    /// The current block's `record_spans`, and that of the current store.
-    record_spans: Vec<Option<(i32, i32)>>,
+    /// The entry in `StoreSpans` of the current store.
     record_span: Option<(i32, i32)>,
     /// `cpu.CODE_WRITABLE` as of the last time host code may have run, for
     /// functions with guest stores (see `refresh_code_writable`).
@@ -979,6 +997,11 @@ struct FnGen<'g, 'a> {
     structured: bool,
     dispatch_label: u32,
     cur_block: BlockId,
+    /// Counts blocks and definitions as they are emitted, and its value at the
+    /// start of the current block: what tells whether a fact or alias found
+    /// earlier still holds.
+    now: u32,
+    block_start: u32,
     /// Inside a run emitted by `pc_region`: whether this copy rounds x87 results
     /// to 24 bits.
     pc_mode: Option<bool>,
@@ -997,8 +1020,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         t.out.clear();
         t.trap_sites.clear();
         t.fault_blocks.clear();
-        t.facts_tree.clear();
-        t.alias_tree.clear();
+        t.facts.clear();
+        t.alias.clear();
         debug_assert!(t.pending.is_empty() && t.steps.is_empty());
         let mut g = FnGen {
             m,
@@ -1015,7 +1038,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
             tmp_map: 0,
             smc_pending: UNASSIGNED,
             smc_record: m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64,
-            record_spans: vec![],
             record_span: None,
             code_writable_local: UNASSIGNED,
             tmp_i32b: 0,
@@ -1028,6 +1050,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
             structured: true,
             dispatch_label: 0,
             cur_block: 0,
+            now: 0,
+            block_start: 0,
             pc_mode: None,
         };
         g.t.regs.assign(f, &a.global);
@@ -1618,14 +1642,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
-    /// Forgets the facts and aliases of the tree scope after the first
-    /// `facts` and `aliases`.
+    /// Forgets the facts and aliases after the first `facts` and `aliases`.
     fn restore_scope(&mut self, facts: usize, aliases: usize) {
-        for fact in self.t.facts_tree.drain(facts..).rev() {
+        for fact in self.t.facts.drain(facts..).rev() {
             self.t.regs.vregs[fact.root as usize].fact = fact.previous;
         }
-        for alias in self.t.alias_tree.drain(aliases..) {
-            self.t.regs.vregs[alias.v as usize].alias = 0;
+        for alias in self.t.alias.drain(aliases..).rev() {
+            self.t.regs.vregs[alias.v as usize].alias = alias.previous;
         }
     }
 
@@ -1636,8 +1659,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let (loop_header, mut merge) = (state.loop_header, state.last_merge);
         // Facts established in x hold through its dominated descendants.
         self.t.steps.push(BodyStep::RestoreScope {
-            facts: self.t.facts_tree.len(),
-            aliases: self.t.alias_tree.len(),
+            facts: self.t.facts.len(),
+            aliases: self.t.alias.len(),
         });
         if loop_header {
             self.emit(W::Loop(BlockType::Empty));
@@ -2023,11 +2046,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // Dirty state before the current instruction, as in
         // `opt::dirty_trace`.
         let mut dirty = self.a.dirty_in[b as usize];
-        self.t.facts_local.clear();
-        self.t.alias.clear();
+        self.now += 1;
+        self.block_start = self.now;
         self.cur_block = b;
         if self.smc_record {
-            self.record_spans = self.record_spans(blk);
+            self.t.store_spans.read(blk, &self.t.regs.vregs);
         }
         let regions = if self.t.regs.occurs.rounds {
             self.pc_regions(blk)
@@ -2047,109 +2070,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
-    /// For a block that records its code writes: which bytes each store
-    /// looks up in the store map, relative to its own address, if any. The
-    /// first of the stores at constant distances from each other (a call's
-    /// arguments, a structure's fields, a matrix) does it for all of them.
-    /// The host, which takes the marks back when it looks at the pages, runs
-    /// within a block only for a fault, and the block then does not go on.
-    fn record_spans(&self, blk: &Block) -> Vec<Option<(i32, i32)>> {
-        struct Group {
-            root: V,
-            first: usize,
-            at: u32,
-            lo: i32,
-            hi: i32,
-        }
-        let mut spans = vec![None; blk.insts.len()];
-        let mut groups: Vec<Group> = vec![];
-        // Values known to be a root plus a constant.
-        let mut alias: Vec<(V, V, u32)> = vec![];
-        let resolve = |alias: &[(V, V, u32)], v: V| {
-            let known = alias.iter().find(|&&(t, _, _)| t == v);
-            known.map_or((v, 0), |&(_, root, off)| (root, off))
-        };
-        for (k, inst) in blk.insts.iter().enumerate() {
-            match &inst.op {
-                Op::Store { addr, mem, .. }
-                | Op::AtomicRmw { addr, mem, .. }
-                | Op::AtomicCmpxchg { addr, mem, .. }
-                    if mem.space != Space::Native =>
-                {
-                    let (root, off) = resolve(&alias, *addr);
-                    let at = off.wrapping_add(mem.offset);
-                    let last = mem.size as i32 - 1;
-                    let joined = groups.iter_mut().filter(|g| g.root == root).any(|g| {
-                        let from = at.wrapping_sub(g.at) as i32;
-                        if from.unsigned_abs() >= RECORD_SPAN as u32 {
-                            return false;
-                        }
-                        let (lo, hi) = (g.lo.min(from), g.hi.max(from + last));
-                        if hi - lo >= RECORD_SPAN {
-                            return false;
-                        }
-                        (g.lo, g.hi) = (lo, hi);
-                        spans[g.first] = Some((lo, hi));
-                        true
-                    });
-                    if !joined {
-                        spans[k] = Some((0, last));
-                        groups.push(Group {
-                            root,
-                            first: k,
-                            at,
-                            lo: 0,
-                            hi: last,
-                        });
-                    }
-                }
-                // It may not happen, so no other store can rely on it.
-                Op::StoreIf { mem, .. } => spans[k] = Some((0, mem.size as i32 - 1)),
-                _ => {}
-            }
-            let Some(d) = inst.dst else { continue };
-            let sum = match inst.op {
-                Op::Copy(x) => Some((x, 0)),
-                Op::Bin(BinOp::I32Add, x, y) => match (self.const_of(x), self.const_of(y)) {
-                    (_, Some(c)) => Some((x, c)),
-                    (Some(c), _) => Some((y, c)),
-                    _ => None,
-                },
-                Op::Bin(BinOp::I32Sub, x, y) => self.const_of(y).map(|c| (x, c.wrapping_neg())),
-                _ => None,
-            };
-            let sum = sum.map(|(v, c)| {
-                let (root, off) = resolve(&alias, v);
-                (root, off.wrapping_add(c))
-            });
-            alias.retain(|&(t, _, _)| t != d);
-            match sum {
-                // The root moved (a push): so did all distances from it.
-                Some((root, by)) if root == d => {
-                    for a in alias.iter_mut().filter(|a| a.1 == d) {
-                        a.2 = a.2.wrapping_sub(by);
-                    }
-                    for g in groups.iter_mut().filter(|g| g.root == d) {
-                        g.at = g.at.wrapping_sub(by);
-                    }
-                }
-                _ => {
-                    alias.retain(|&(_, root, _)| root != d);
-                    groups.retain(|g| g.root != d);
-                    if let Some((root, off)) = sum {
-                        alias.push((d, root, off));
-                    }
-                }
-            }
-        }
-        spans
-    }
-
     /// Emits instruction `k` of `blk` or leaves it to its use. Returns the
     /// dirty state after it.
     fn block_inst(&mut self, blk: &Block, k: usize, dirty: StateMask) -> StateMask {
         let inst = &blk.insts[k];
-        self.record_span = self.record_spans.get(k).copied().flatten();
+        if self.smc_record {
+            self.record_span = self.t.store_spans.of(k);
+        }
         if self.t.regs.is_deferred(self.cur_block, k) {
             self.t.pending.push((inst.dst.unwrap(), k as u32, dirty));
         } else {
@@ -2159,8 +2086,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // Facts and aliases about the old value of `d` are void. A temporary
         // of this block with one definition had none.
         if self.t.regs.vregs[d as usize].global || !self.has_one_def(d) {
-            self.t.facts_local.retain(|f| f.root != d);
-            self.t.alias.retain(|a| a.v != d && a.root != d);
+            self.now += 1;
+            self.t.regs.vregs[d as usize].since = self.now;
         }
         if let Op::Bin(BinOp::I32Add, x, y) = inst.op {
             let bound = |v: V| self.t.regs.vregs[v as usize].max;
@@ -2180,18 +2107,17 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 _ => (d, 0, 0),
             };
             if root != d && range <= MAX_INDEX {
-                let alias = Alias {
+                let always = self.structured && self.has_one_def(d) && self.has_one_def(root);
+                let vreg = &mut self.t.regs.vregs[d as usize];
+                self.t.alias.push(Alias {
                     v: d,
                     root,
                     off,
                     range,
-                };
-                if self.structured && self.has_one_def(d) && self.has_one_def(root) {
-                    self.t.alias_tree.push(alias);
-                    self.t.regs.vregs[d as usize].alias = self.t.alias_tree.len() as u32;
-                } else {
-                    self.t.alias.push(alias);
-                }
+                    at: if always { ALWAYS } else { self.now },
+                    previous: vreg.alias,
+                });
+                vreg.alias = self.t.alias.len() as u32;
             }
         }
         dirty | opt::state_bit(d) & ALL_STATE
@@ -2271,17 +2197,22 @@ impl<'g, 'a> FnGen<'g, 'a> {
     ) -> StateMask {
         self.get(single);
         self.emit(W::If(BlockType::Empty));
-        let (facts, aliases) = (self.t.facts_local.clone(), self.t.alias.clone());
-        let tree = (self.t.facts_tree.len(), self.t.alias_tree.len());
+        // The second copy starts from what was known before the first.
+        let known = (self.t.facts.len(), self.t.alias.len());
+        let run = first..=last;
+        let defined = blk.insts[run.clone()].iter().filter_map(|i| i.dst);
+        let since: Vec<(V, u32)> = defined
+            .map(|d| (d, self.t.regs.vregs[d as usize].since))
+            .collect();
         let pending = self.t.pending.clone();
         let residue = self.residue;
         self.pc_mode = Some(true);
-        let run = first..=last;
         run.clone()
             .fold(dirty, |dirty, k| self.block_inst(blk, k, dirty));
-        self.t.facts_local = facts;
-        self.t.alias = aliases;
-        self.restore_scope(tree.0, tree.1);
+        self.restore_scope(known.0, known.1);
+        for (d, since) in since {
+            self.t.regs.vregs[d as usize].since = since;
+        }
         self.t.pending = pending;
         self.residue = residue;
         self.emit(W::Else);
@@ -2391,19 +2322,26 @@ impl<'g, 'a> FnGen<'g, 'a> {
     // (`native_layout::GUARD`). While code may be written they go through
     // the store map regardless (it has to see every page they touch).
 
-    /// `v + off` as `root + off' + x` for some x in [0, r], following this
-    /// block's aliases.
+    /// Whether what was found about `v` at `at` is still true of it here.
+    fn holds(&self, at: u32, v: V) -> bool {
+        at >= self.block_start.max(self.t.regs.vregs[v as usize].since)
+    }
+
+    /// `v + off` as `root + off' + x` for some x in [0, r], following
+    /// aliases.
     fn resolve(&self, v: V, off: u32) -> (V, u32, u32) {
-        let known = match self.t.alias.iter().find(|a| a.v == v) {
-            None => match self.t.regs.vregs[v as usize].alias {
-                0 => None,
-                at => Some(&self.t.alias_tree[at as usize - 1]),
-            },
-            local => local,
-        };
-        match known {
-            Some(a) => (a.root, a.off.wrapping_add(off), a.range),
-            None => (v, off, 0),
+        // If the last alias does not hold, those before it do not either.
+        match self.t.regs.vregs[v as usize].alias {
+            0 => (v, off, 0),
+            last => {
+                self.t.looks_at_entry();
+                let a = &self.t.alias[last as usize - 1];
+                if self.holds(a.at, v) && self.holds(a.at, a.root) {
+                    (a.root, a.off.wrapping_add(off), a.range)
+                } else {
+                    (v, off, 0)
+                }
+            }
         }
     }
 
@@ -2415,36 +2353,36 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let hi = lo.wrapping_add(range);
         let near = |a: u32, b: u32| (a.wrapping_sub(b) as i32).unsigned_abs() <= CHECK_WINDOW;
         let covers = |f: &Fact| near(hi, f.lo) && near(f.hi, lo);
-        let mut at = self.t.regs.vregs[root as usize].fact;
-        while at != 0 {
-            let fact = &self.t.facts_tree[at as usize - 1];
+        let mut last = self.t.regs.vregs[root as usize].fact;
+        while last != 0 {
+            self.t.looks_at_entry();
+            let fact = &self.t.facts[last as usize - 1];
+            // Those before it do not hold either.
+            if !self.holds(fact.at, root) {
+                return false;
+            }
             if covers(fact) {
                 return true;
             }
-            at = fact.previous;
+            last = fact.previous;
         }
-        let mut local = self.t.facts_local.iter();
-        local.any(|f| f.root == root && covers(f))
+        false
     }
 
     /// Records that the address `v + off` passed a check.
     fn checked(&mut self, v: V, off: u32) {
         let (root, lo, range) = self.resolve(v, off);
         let vreg = &mut self.t.regs.vregs[root as usize];
-        let mut fact = Fact {
+        let d = vreg.def_block;
+        let always = self.structured && d != NO_BLOCK && self.cfg.dominates(d, self.cur_block);
+        self.t.facts.push(Fact {
             root,
             lo,
             hi: lo.wrapping_add(range),
-            previous: 0,
-        };
-        let d = vreg.def_block;
-        if self.structured && d != NO_BLOCK && self.cfg.dominates(d, self.cur_block) {
-            fact.previous = vreg.fact;
-            self.t.facts_tree.push(fact);
-            vreg.fact = self.t.facts_tree.len() as u32;
-        } else {
-            self.t.facts_local.push(fact);
-        }
+            at: if always { ALWAYS } else { self.now },
+            previous: vreg.fact,
+        });
+        vreg.fact = self.t.facts.len() as u32;
     }
 
     /// Pushes the largest valid `address - NULL_LIMIT` for an access of up
@@ -3308,8 +3246,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 val,
                 mem,
             } => {
-                let facts = self.t.facts_local.len();
-                let tree = (self.t.facts_tree.len(), self.t.alias_tree.len());
+                let known = (self.t.facts.len(), self.t.alias.len());
                 self.get(*cond);
                 self.emit(W::If(BlockType::Empty));
                 self.inst_value(
@@ -3326,8 +3263,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     false,
                 );
                 self.emit(W::End);
-                self.t.facts_local.truncate(facts);
-                self.restore_scope(tree.0, tree.1);
+                self.restore_scope(known.0, known.1);
             }
             Op::FaultIf { cond, code, info } => {
                 self.get(*cond);
@@ -4224,5 +4160,45 @@ mod tests {
             g.helper_func_index(crate::ir::Helper::Eflags),
             super::F_FIRST_NATIVE
         );
+    }
+
+    /// `add [eax], al` over and over, which zeros in a code section decode to.
+    #[test]
+    fn looking_up_checks_and_sums_grows_with_the_block() {
+        use crate::ir::*;
+        let looked_at = |adds: usize| {
+            let mut f = Function::new(0x1000);
+            f.new_block(0x1000);
+            for _ in 0..adds {
+                let [byte, sum, mask, low] = [(); 4].map(|_| f.new_vreg(Ty::I32));
+                let (addr, mem) = (EAX, Mem::guest(1));
+                let ops = [
+                    (Some(byte), Op::Load { addr, mem }),
+                    (Some(sum), Op::Bin(BinOp::I32Add, byte, EAX)),
+                    (Some(mask), Op::Const(0xff)),
+                    (Some(low), Op::Bin(BinOp::I32And, sum, mask)),
+                    (
+                        None,
+                        Op::Store {
+                            addr,
+                            val: low,
+                            mem,
+                        },
+                    ),
+                ];
+                let eip = f.entry;
+                let insts = ops.into_iter().map(|(dst, op)| Inst { dst, op, eip });
+                f.blocks[0].insts.extend(insts);
+            }
+            f.blocks[0].term = Term::Ret(EAX);
+            let cfg = super::CodegenConfig::default();
+            let gen = super::ModuleGen::new(&cfg, std::slice::from_ref(&f));
+            let mut scratch = super::Scratch::default();
+            gen.function_code(std::borrow::Cow::Borrowed(&f), &mut scratch);
+            scratch.tables.looked_at.get()
+        };
+        let (once, twice) = (looked_at(20_000), looked_at(40_000));
+        assert!((20_000..=100_000).contains(&once), "{once}");
+        assert!(twice <= 2 * once + 10, "{once}, then {twice}");
     }
 }
