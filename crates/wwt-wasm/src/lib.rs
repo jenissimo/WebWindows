@@ -15,6 +15,8 @@
 //!   `wwt_kernel_code64()` for x86-64 code on one (64-bit code addresses).
 //! * `wwt_abi() -> ptr` — the ABI JSON, same format.
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod heap;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod threads;
 
