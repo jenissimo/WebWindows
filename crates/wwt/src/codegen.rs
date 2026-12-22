@@ -35,7 +35,7 @@ mod registers;
 mod store_spans;
 
 pub(crate) use registers::Registers;
-use registers::{NO_BLOCK, UNASSIGNED};
+use registers::{in_order, NOT_DEFERRED, NO_BLOCK, UNASSIGNED};
 use store_spans::StoreSpans;
 
 /// Append-only order for the x86 per-CPU event snapshot. Counts wrap at 2^32.
@@ -985,6 +985,14 @@ struct Alias {
 /// definition, and holds in all blocks the current one dominates.
 const ALWAYS: u32 = u32::MAX;
 
+/// A part of an expression that instructions emitted at their use make up.
+enum Part {
+    /// What gives this register its value.
+    Value(V),
+    /// What instruction `k` of the block does with the operands before it.
+    Operation(u32),
+}
+
 /// [`FnGen`]'s tables.
 #[derive(Default)]
 struct Tables {
@@ -998,9 +1006,8 @@ struct Tables {
     trap_sites: Vec<TrapSite>,
     /// Shared fault blocks: (state mask, fault code), in creation order.
     fault_blocks: Vec<(StateMask, u32)>,
-    /// The current block's instructions to emit at their use, which has not
-    /// come yet: (vreg, instruction, dirty mask).
-    pending: Vec<(V, u32, StateMask)>,
+    /// What is left of the expression being emitted, last part first.
+    expression: Vec<Part>,
     /// Addresses that passed a check. Loads near them skip theirs (see
     /// `check_covered`). Those of single-definition temporaries hold in the
     /// dominator subtree being emitted, others until the end of the block or
@@ -1066,6 +1073,9 @@ struct FnGen<'g, 'a> {
     structured: bool,
     dispatch_label: u32,
     cur_block: BlockId,
+    /// The dirty state at the instructions left to the next use. They write
+    /// temporaries: it is the same for all of them.
+    deferred_dirty: StateMask,
     /// Counts blocks and definitions as they are emitted, and its value at the
     /// start of the current block: what tells whether a fact or alias found
     /// earlier still holds.
@@ -1092,7 +1102,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         t.fault_blocks.clear();
         t.facts.clear();
         t.alias.clear();
-        debug_assert!(t.pending.is_empty() && t.steps.is_empty());
+        debug_assert!(t.expression.is_empty() && t.steps.is_empty());
         let mut g = FnGen {
             m,
             f,
@@ -1120,6 +1130,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             structured: true,
             dispatch_label: 0,
             cur_block: 0,
+            deferred_dirty: 0,
             now: 0,
             block_start: 0,
             pc_mode: None,
@@ -1315,23 +1326,55 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn get(&mut self, v: V) {
-        if !self.t.pending.is_empty() {
-            if let Some((k, dirty)) = self.take_pending(v) {
-                let block = &self.f.blocks[self.cur_block as usize];
-                self.inst_value(&block.insts[k], dirty, true);
-                return;
-            }
+        let vreg = &self.t.regs.vregs[v as usize];
+        if vreg.deferred != NOT_DEFERRED {
+            return self.expression(v);
         }
-        let l = self.local_of(v);
-        debug_assert!(l != UNASSIGNED, "vreg {v} has no local");
+        debug_assert!(vreg.local != UNASSIGNED, "vreg {v} has no local");
+        let l = vreg.local;
         self.emit(W::LocalGet(l));
     }
 
-    /// Removes a stackified value: its instruction and dirty mask.
-    fn take_pending(&mut self, v: V) -> Option<(usize, StateMask)> {
-        let i = self.t.pending.iter().position(|p| p.0 == v)?;
-        let (_, k, dirty) = self.t.pending.remove(i);
-        Some((k as usize, dirty))
+    /// Emits the deferred value `v` and those it is made of. They can be all
+    /// of a long block, so what is left of them is kept on the heap.
+    fn expression(&mut self, v: V) {
+        let block = &self.f.blocks[self.cur_block as usize];
+        debug_assert!(self.t.expression.is_empty());
+        self.t.expression.push(Part::Value(v));
+        while let Some(part) = self.t.expression.pop() {
+            let v = match part {
+                Part::Value(v) => v,
+                Part::Operation(k) => {
+                    self.operation(&block.insts[k as usize].op);
+                    continue;
+                }
+            };
+            let k = self.t.regs.vregs[v as usize].deferred;
+            if k == NOT_DEFERRED {
+                self.get(v);
+                continue;
+            }
+            let inst = &block.insts[k as usize];
+            let mut buf = [0; 3];
+            match in_order(&inst.op, &mut buf) {
+                Some(operands) => {
+                    self.t.expression.push(Part::Operation(k));
+                    let operands = operands.iter().rev().map(|&v| Part::Value(v));
+                    self.t.expression.extend(operands);
+                }
+                None => self.inst_value(inst, self.deferred_dirty, true),
+            }
+        }
+    }
+
+    /// Emits what `op` does with its operands, if it reads them in order.
+    fn operation(&mut self, op: &Op) {
+        match op {
+            Op::Bin(op, ..) => self.emit(bin_instr(*op)),
+            Op::Un(op, _) => self.emit(un_instr(*op)),
+            Op::Select { .. } => self.emit(W::Select),
+            _ => {}
+        }
     }
 
     fn set(&mut self, v: V) {
@@ -2168,7 +2211,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.record_span = self.t.store_spans.of(k);
         }
         if self.t.regs.is_deferred(self.cur_block, k) {
-            self.t.pending.push((inst.dst.unwrap(), k as u32, dirty));
+            self.deferred_dirty = dirty;
         } else {
             self.inst_value(inst, dirty, false);
         }
@@ -2294,7 +2337,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let since: Vec<(V, u32)> = defined
             .map(|d| (d, self.t.regs.vregs[d as usize].since))
             .collect();
-        let pending = self.t.pending.clone();
         let residue = self.residue;
         self.pc_mode = Some(true);
         run.clone()
@@ -2303,7 +2345,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         for (d, since) in since {
             self.t.regs.vregs[d as usize].since = since;
         }
-        self.t.pending = pending;
         self.residue = residue;
         self.emit(W::Else);
         self.pc_mode = Some(false);
@@ -2345,16 +2386,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::F32DemoteF64);
         self.emit(W::F64PromoteF32);
         self.emit(W::End);
-    }
-
-    /// Drops a stackified value nothing will read, with the operands it claimed.
-    fn discard_pending(&mut self, v: V) {
-        if let Some((k, _)) = self.take_pending(v) {
-            let block = &self.f.blocks[self.cur_block as usize];
-            for u in block.insts[k].op.uses() {
-                self.discard_pending(u);
-            }
-        }
     }
 
     /// Finds upper bounds of single-definition temporaries (`Vreg::max`), in
@@ -3043,21 +3074,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     Ty::V128 => self.emit(W::V128Const(c as i128)),
                 }
             }
-            Op::Copy(a) => self.get(*a),
-            Op::Bin(op, a, b) => {
+            Op::Copy(a) | Op::Un(_, a) => {
+                self.get(*a);
+                self.operation(&inst.op);
+            }
+            Op::Bin(_, a, b) => {
                 self.get(*a);
                 self.get(*b);
-                self.emit(bin_instr(*op));
-            }
-            Op::Un(op, a) => {
-                self.get(*a);
-                self.emit(un_instr(*op));
+                self.operation(&inst.op);
             }
             Op::Select { cond, t, f } => {
                 self.get(*t);
                 self.get(*f);
                 self.get(*cond);
-                self.emit(W::Select);
+                self.operation(&inst.op);
             }
             Op::Load { addr, mem } => {
                 let checks = self.needs_check(mem) && !self.check_covered(*addr, mem.offset);
@@ -3258,7 +3288,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // dependency chain. Inside a `pc_region` the run was tested once.
             Op::RoundPc { single, value } => match self.pc_mode {
                 Some(round) => {
-                    self.discard_pending(*single);
                     if round {
                         self.round_significand24(*value);
                     } else {
@@ -4247,6 +4276,62 @@ mod tests {
             needs.helper_index(crate::ir::Helper::Eflags),
             super::F_FIRST_NATIVE
         );
+    }
+
+    /// Sums that nest on the left and on the right, deeper than the stack is.
+    #[test]
+    fn an_expression_can_be_as_long_as_its_block() {
+        use crate::ir::*;
+        const SUMS: usize = 100_000;
+        let code = |left: bool| {
+            let mut f = Function::new(0x1000);
+            f.new_block(0x1000);
+            let mut sum = f.new_vreg(Ty::I32);
+            let mut ops = vec![(sum, Op::Copy(EBX))];
+            for _ in 0..SUMS {
+                let last = std::mem::replace(&mut sum, f.new_vreg(Ty::I32));
+                let (a, b) = if left {
+                    let three = f.new_vreg(Ty::I32);
+                    ops.push((three, Op::Const(3)));
+                    (last, three)
+                } else {
+                    (ECX, last)
+                };
+                ops.push((sum, Op::Bin(BinOp::I32Add, a, b)));
+            }
+            let eip = f.entry;
+            let insts = ops.into_iter().map(|(dst, op)| Inst {
+                dst: Some(dst),
+                op,
+                eip,
+            });
+            f.blocks[0].insts.extend(insts);
+            let state = Inst {
+                dst: Some(EAX),
+                op: Op::Copy(sum),
+                eip,
+            };
+            f.blocks[0].insts.push(state);
+            f.blocks[0].term = Term::Ret(EAX);
+            let cfg = super::CodegenConfig::default();
+            let gen = super::ModuleGen::new(&cfg, std::slice::from_ref(&f));
+            let f = std::borrow::Cow::Owned(f);
+            let code = gen.function_code(f, &mut super::Scratch::default());
+            code.code().to_vec()
+        };
+        let both = move || [code(true), code(false)];
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        let both = small.spawn(both).unwrap().join().unwrap();
+        const GET: u8 = 0x20;
+        const ADD: u8 = 0x6a;
+        let mut windows = both[1].windows(5);
+        let innermost = windows.find(|w| [w[0], w[2], w[4]] == [GET, GET, ADD]);
+        let (ecx, ebx) = innermost.map(|w| (w[1], w[3])).unwrap();
+        let left = [0x41, 3, ADD].repeat(SUMS);
+        let right = [[GET, ecx].repeat(SUMS), vec![GET, ebx], vec![ADD; SUMS]].concat();
+        let find = |code: &[u8], part: &[u8]| code.windows(part.len()).any(|w| w == part);
+        assert!(find(&both[0], &left));
+        assert!(find(&both[1], &right));
     }
 
     /// `add [eax], al` over and over, which zeros in a code section decode to.
