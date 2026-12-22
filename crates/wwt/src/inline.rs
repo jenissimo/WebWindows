@@ -20,9 +20,9 @@
 //! frame, and its return would then reach its own caller's check unexpected
 //! and go through the dispatcher.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::borrow::{Borrow, Cow};
 
+use crate::hash::IntMap;
 use crate::ir::*;
 use crate::opt::operands::{change_reads, change_term_reads};
 
@@ -35,28 +35,7 @@ const FEW_SITES: usize = 2;
 /// A caller stops growing past this many instructions.
 const MAX_CALLER: usize = 6000;
 
-/// Keyed by code addresses, which need no protection against collisions.
-type ByAddress<T> = HashMap<u64, T, BuildHasherDefault<AddressHasher>>;
-
-#[derive(Default)]
-struct AddressHasher(u64);
-
-impl Hasher for AddressHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(b as u64);
-        }
-    }
-    fn write_u64(&mut self, x: u64) {
-        let x = (self.0 ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = x ^ x >> 32;
-    }
-}
-
-fn size(f: &Function) -> usize {
+pub(crate) fn size(f: &Function) -> usize {
     f.blocks.iter().map(|b| b.insts.len() + 1).sum()
 }
 
@@ -90,14 +69,14 @@ fn is_inlinable(f: &Function) -> bool {
 
 /// A direct call: its block, its target, and where it continues.
 #[derive(Clone, Copy)]
-struct Call {
+pub(crate) struct Call {
     block: BlockId,
-    target: u64,
+    pub target: u64,
     ret: u64,
     cont: BlockId,
 }
 
-fn direct_calls(f: &Function) -> impl Iterator<Item = Call> + '_ {
+pub(crate) fn direct_calls(f: &Function) -> impl Iterator<Item = Call> + '_ {
     f.blocks.iter().enumerate().filter_map(|(b, blk)| {
         let Term::Call {
             target: CallTarget::Direct(target),
@@ -152,31 +131,19 @@ pub struct Plan<'a> {
 impl<'a> Plan<'a> {
     /// Small callees into their callers across `funcs`, one level deep.
     pub fn new(funcs: &'a mut [Function]) -> Plan<'a> {
-        let mut sites = ByAddress::<usize>::default();
+        let mut sites = IntMap::<u64, u32>::default();
         for call in funcs.iter().flat_map(direct_calls) {
             *sites.entry(call.target).or_default() += 1;
         }
-        let sizes: Vec<usize> = funcs.iter().map(size).collect();
-        let inlinable: ByAddress<Callee> = funcs
+        let shapes: Vec<Shape> = funcs.iter().map(Shape::of).collect();
+        let callees: IntMap<u64, Callee> = funcs
             .iter()
             .enumerate()
-            .filter(|&(i, g)| {
-                let few = || sites.get(&g.entry).copied().unwrap_or(0) <= FEW_SITES;
-                (sizes[i] <= SMALL || sizes[i] <= MEDIUM && few()) && is_inlinable(g)
-            })
-            .map(|(i, g)| (g.entry, Callee::new(i, g, sizes[i])))
+            .filter(|(i, g)| shapes[*i].is_callee(sites.get(&g.entry).copied().unwrap_or(0)))
+            .map(|(i, g)| (g.entry, Callee::new(i, shapes[i])))
             .collect();
-        Plan::choose(funcs, |i, f, calls| {
-            let mut total = sizes[i];
-            for call in direct_calls(f).filter(|c| c.target != f.entry) {
-                if let Some(g) = inlinable.get(&call.target) {
-                    if total + g.size <= MAX_CALLER {
-                        total += g.inlined;
-                        calls.push((call, g.index));
-                    }
-                }
-            }
-            total
+        Plan::choose(funcs, |i, f| {
+            choose(f, shapes[i].size, |target| callees.get(&target).copied())
         })
     }
 
@@ -184,63 +151,31 @@ impl<'a> Plan<'a> {
     /// profile `edges` (caller, callee) first to last. The profile ranks
     /// opportunities but never supplies a control-flow target.
     pub fn profiled(funcs: &'a mut [Function], edges: &[(u64, u64)]) -> Plan<'a> {
-        let mut callers = ByAddress::<ByAddress<usize>>::default();
-        let mut callees = ByAddress::<Option<Callee>>::default();
-        for (rank, &(caller, target)) in edges.iter().take(512).enumerate() {
-            if caller != target {
-                callers
-                    .entry(caller)
-                    .or_default()
-                    .entry(target)
-                    .or_insert(rank);
-                callees.insert(target, None);
-            }
-        }
+        let profile = Profile::new(edges);
+        let mut callees: IntMap<u64, Option<Callee>> =
+            profile.callees().map(|c| (c, None)).collect();
         for (i, g) in funcs.iter().enumerate() {
             if let Some(callee) = callees.get_mut(&g.entry) {
-                let n = size(g);
-                if n <= MEDIUM && is_inlinable(g) {
-                    *callee = Some(Callee::new(i, g, n));
-                }
+                let shape = Shape::of(g);
+                *callee = shape.is_profiled_callee().then(|| Callee::new(i, shape));
             }
         }
-        Plan::choose(funcs, |_, f, calls| {
-            let Some(ranks) = callers.get(&f.entry) else {
-                return 0;
-            };
-            let mut ranked: Vec<(usize, Call, &Callee)> = direct_calls(f)
-                .filter_map(|c| {
-                    let rank = *ranks.get(&c.target)?;
-                    Some((rank, c, callees.get(&c.target)?.as_ref()?))
-                })
-                .collect();
-            ranked.sort_unstable_by_key(|&(rank, c, _)| (rank, c.block));
-            let before = size(f);
-            let mut remaining = MEDIUM.min(MAX_CALLER.saturating_sub(before));
-            let mut total = before;
-            for (_, call, g) in ranked {
-                if g.inlined <= remaining {
-                    remaining -= g.inlined;
-                    total += g.inlined;
-                    calls.push((call, g.index));
-                }
-            }
-            total
+        Plan::choose(funcs, |_, f| {
+            profile.choose(f, |target| *callees.get(&target)?)
         })
     }
 
     /// `pick` lists the calls to inline into a function, with the indexes of
-    /// their callees, and returns the function's size after that.
+    /// their callees, and the function's size after that.
     fn choose(
         funcs: &'a mut [Function],
-        mut pick: impl FnMut(usize, &Function, &mut Vec<(Call, usize)>) -> usize,
+        pick: impl Fn(usize, &Function) -> (Vec<(Call, usize)>, usize),
     ) -> Plan<'a> {
         const UNUSED: usize = usize::MAX;
         let mut chosen = vec![];
         let mut body = vec![UNUSED; funcs.len()];
         for (i, f) in funcs.iter().enumerate() {
-            let mut calls = vec![];
-            let size = pick(i, f, &mut calls);
+            let (calls, size) = pick(i, f);
             for &(_, g) in &calls {
                 body[g] = 0;
             }
@@ -283,8 +218,40 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// A function that can be inlined.
-struct Callee {
+/// What decides whether a function can be inlined, and what that costs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shape {
+    /// In IR instructions.
+    pub size: usize,
+    returns: usize,
+    inlinable: bool,
+}
+
+impl Shape {
+    pub fn of(f: &Function) -> Shape {
+        Shape {
+            size: size(f),
+            returns: returns(f),
+            inlinable: is_inlinable(f),
+        }
+    }
+
+    /// Whether to inline it where it is called, which are `sites` places in
+    /// the module.
+    pub fn is_callee(&self, sites: u32) -> bool {
+        let few = sites as usize <= FEW_SITES;
+        self.inlinable && (self.size <= SMALL || self.size <= MEDIUM && few)
+    }
+
+    /// Whether to inline it where a profile says so.
+    pub fn is_profiled_callee(&self) -> bool {
+        self.inlinable && self.size <= MEDIUM
+    }
+}
+
+/// A function to inline.
+#[derive(Clone, Copy)]
+pub(crate) struct Callee {
     index: usize,
     size: usize,
     /// How much a caller grows by it.
@@ -292,12 +259,97 @@ struct Callee {
 }
 
 impl Callee {
-    fn new(index: usize, g: &Function, size: usize) -> Callee {
+    pub fn new(index: usize, shape: Shape) -> Callee {
         Callee {
             index,
-            size,
-            inlined: size + RETURN_SIZE * returns(g),
+            size: shape.size,
+            inlined: shape.size + RETURN_SIZE * shape.returns,
         }
+    }
+}
+
+/// The calls in `f`, of `size` instructions, to replace by the bodies of
+/// their callees, with the indexes of those, and the size `f` grows to.
+/// `callee` has the functions to inline.
+pub(crate) fn choose(
+    f: &Function,
+    size: usize,
+    callee: impl Fn(u64) -> Option<Callee>,
+) -> (Vec<(Call, usize)>, usize) {
+    let mut calls = vec![];
+    let mut total = size;
+    for call in direct_calls(f).filter(|c| c.target != f.entry) {
+        if let Some(g) = callee(call.target) {
+            if total + g.size <= MAX_CALLER {
+                total += g.inlined;
+                calls.push((call, g.index));
+            }
+        }
+    }
+    (calls, total)
+}
+
+/// Calls to inline after the ordinary ones, from a profile.
+pub(crate) struct Profile {
+    /// By caller: its callees with their ranks.
+    callers: IntMap<u64, IntMap<u64, usize>>,
+}
+
+impl Profile {
+    /// `edges`: (caller, callee), the most important first.
+    pub fn new(edges: &[(u64, u64)]) -> Profile {
+        let mut callers = IntMap::<u64, IntMap<u64, usize>>::default();
+        for (rank, &(caller, target)) in edges.iter().take(512).enumerate() {
+            if caller != target {
+                let callees = callers.entry(caller).or_default();
+                callees.entry(target).or_insert(rank);
+            }
+        }
+        Profile { callers }
+    }
+
+    pub fn has_caller(&self, entry: u64) -> bool {
+        self.callers.contains_key(&entry)
+    }
+
+    /// With repeats.
+    pub fn callees(&self) -> impl Iterator<Item = u64> + '_ {
+        self.callers
+            .values()
+            .flat_map(|callees| callees.keys().copied())
+    }
+
+    pub fn callers(&self, callee: u64) -> impl Iterator<Item = u64> + '_ {
+        let callers = self.callers.iter();
+        let callers = callers.filter(move |(_, callees)| callees.contains_key(&callee));
+        callers.map(|(&caller, _)| caller)
+    }
+
+    /// Like the function [`choose`], for a caller that has gone through that.
+    pub fn choose(
+        &self,
+        f: &Function,
+        callee: impl Fn(u64) -> Option<Callee>,
+    ) -> (Vec<(Call, usize)>, usize) {
+        let Some(ranks) = self.callers.get(&f.entry) else {
+            return (vec![], 0);
+        };
+        let mut ranked: Vec<(usize, Call, Callee)> = direct_calls(f)
+            .filter_map(|c| Some((*ranks.get(&c.target)?, c, callee(c.target)?)))
+            .collect();
+        ranked.sort_unstable_by_key(|&(rank, c, _)| (rank, c.block));
+        let before = size(f);
+        let mut remaining = MEDIUM.min(MAX_CALLER.saturating_sub(before));
+        let mut total = before;
+        let mut calls = vec![];
+        for (_, call, g) in ranked {
+            if g.inlined <= remaining {
+                remaining -= g.inlined;
+                total += g.inlined;
+                calls.push((call, g.index));
+            }
+        }
+        (calls, total)
     }
 }
 
@@ -305,37 +357,48 @@ impl Caller<'_> {
     /// The function with the calls replaced by the bodies. It needs
     /// optimizing again.
     pub fn inline(self, bodies: &Bodies) -> Function {
-        let (mut blocks, mut vregs) = (0, 0);
-        for &(_, g) in &self.calls {
-            let n = returns(bodies.0[g]);
-            blocks += bodies.0[g].blocks.len() + n;
-            vregs += bodies.0[g].vtypes.len() - NUM_STATE as usize + 2 * n;
-        }
-        let mut f = match self.func {
-            Before::Own(f) => Function {
-                blocks: with_room(std::mem::take(&mut f.blocks), blocks),
-                vtypes: with_room(std::mem::take(&mut f.vtypes), vregs),
+        let calls = self.calls.iter().map(|&(call, g)| (call, bodies.0[g]));
+        let calls: Vec<(Call, &Function)> = calls.collect();
+        let f = match self.func {
+            Before::Own(f) => Cow::Owned(Function {
+                blocks: std::mem::take(&mut f.blocks),
+                vtypes: std::mem::take(&mut f.vtypes),
                 abi: f.abi.clone(),
                 ..*f
-            },
-            Before::Body(f) => Function {
-                blocks: copy_with_room(&f.blocks, blocks),
-                vtypes: copy_with_room(&f.vtypes, vregs),
-                abi: f.abi.clone(),
-                ..*f
-            },
+            }),
+            Before::Body(f) => Cow::Borrowed(f),
         };
-        for (call, g) in self.calls {
-            let entry = splice(&mut f, bodies.0[g], call.ret, call.cont);
-            f.blocks[call.block as usize].term = Term::Jump(entry);
-        }
-        f
+        inline_into(f, &calls)
     }
 }
 
-fn with_room<T>(mut v: Vec<T>, more: usize) -> Vec<T> {
-    v.reserve_exact(more);
-    v
+/// `f` with these calls replaced by these bodies. It needs optimizing again.
+pub(crate) fn inline_into(f: Cow<Function>, calls: &[(Call, impl Borrow<Function>)]) -> Function {
+    let (mut blocks, mut vregs) = (0, 0);
+    for (_, g) in calls {
+        let g = g.borrow();
+        let n = returns(g);
+        blocks += g.blocks.len() + n;
+        vregs += g.vtypes.len() - NUM_STATE as usize + 2 * n;
+    }
+    let mut f = match f {
+        Cow::Owned(mut f) => {
+            f.blocks.reserve_exact(blocks);
+            f.vtypes.reserve_exact(vregs);
+            f
+        }
+        Cow::Borrowed(f) => Function {
+            blocks: copy_with_room(&f.blocks, blocks),
+            vtypes: copy_with_room(&f.vtypes, vregs),
+            abi: f.abi.clone(),
+            ..*f
+        },
+    };
+    for (call, g) in calls {
+        let entry = splice(&mut f, g.borrow(), call.ret, call.cont);
+        f.blocks[call.block as usize].term = Term::Jump(entry);
+    }
+    f
 }
 
 fn copy_with_room<T: Clone>(of: &[T], more: usize) -> Vec<T> {
@@ -343,7 +406,6 @@ fn copy_with_room<T: Clone>(of: &[T], more: usize) -> Vec<T> {
     v.extend_from_slice(of);
     v
 }
-
 /// Puts the functions a plan made where they belong. Returns their indexes.
 fn replace(funcs: &mut [Function], new: Vec<(usize, Function)>) -> Vec<usize> {
     let put = |(i, f)| {

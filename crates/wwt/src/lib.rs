@@ -28,6 +28,7 @@ pub mod opt;
 pub mod osr;
 pub mod parallel;
 pub mod pe;
+mod pipeline;
 pub mod reducible;
 pub mod translate;
 

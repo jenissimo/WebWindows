@@ -57,6 +57,8 @@ pub struct Config {
     /// Return the optimized IR (`Translation::ir`). Without it, decoded code
     /// and IR are freed as soon as the next step has what it needs of them.
     pub keep_ir: bool,
+    /// Translate function by function (see `pipeline`).
+    pub by_function: bool,
 }
 
 impl Default for Config {
@@ -74,6 +76,7 @@ impl Default for Config {
             native_heap: false,
             native_strings: false,
             keep_ir: false,
+            by_function: true,
         }
     }
 }
@@ -168,13 +171,13 @@ pub struct ImageMeta {
 }
 
 #[derive(Serialize)]
-struct Meta<'a> {
-    abi_version: u32,
+pub(crate) struct Meta<'a> {
+    pub abi_version: u32,
     /// Set when checks were compiled against this guest limit.
     #[serde(skip_serializing_if = "Option::is_none")]
-    guest_limit: Option<u32>,
-    image: Option<&'a ImageMeta>,
-    report: &'a Report,
+    pub guest_limit: Option<u32>,
+    pub image: Option<&'a ImageMeta>,
+    pub report: &'a Report,
 }
 
 pub fn image_meta(pe: &PeFile) -> ImageMeta {
@@ -564,8 +567,9 @@ pub fn translate_discovered(
     translate_discovered_on(&OneThread, src, d, cfg, meta, names, tried, None)
 }
 
+/// `translate_discovered` on several threads.
 #[allow(clippy::too_many_arguments)]
-fn translate_discovered_on(
+pub fn translate_discovered_on(
     threads: &dyn Threads,
     src: &dyn CodeSource,
     d: &mut Discovery,
@@ -575,6 +579,9 @@ fn translate_discovered_on(
     tried: &HashMap<u64, (&'static str, Vec<u32>)>,
     mut progress: Option<&mut PeProgress<'_>>,
 ) -> Result<Translation> {
+    if cfg.by_function {
+        return crate::pipeline::translate(threads, src, d, cfg, meta, names, tried, progress);
+    }
     let mut report = Report::default();
     let mut progress = |phase, completed, total| {
         if let Some(report) = &mut progress {
@@ -655,41 +662,11 @@ fn translate_discovered_on(
     progress(PePhase::Optimize, 0, total);
     call_through_import_stubs(&mut funcs);
     if cfg.prove_flags_abi {
-        // Imports: Wine's exports never read the flags on entry, except
-        // `_chkesp` (MSVC debug builds' stack check after calls).
-        let reading = meta
-            .map(|m| {
-                m.imports
-                    .iter()
-                    .filter(|i| i.name.to_string().contains("chkesp"))
-                    .map(|i| m.image_base + i.iat_rva as u64)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let reading = flag_reading_slots(meta);
         // Condition reads name the flag operands they use once lowered
         // (`jp` after `sahf` reads only the flags `sahf` set).
         parallel::for_each(threads, &mut funcs, |_, f| opt::lower_flags(f), |_| {});
-        // A DLL's functions are also called by other modules, which may read
-        // the flags they return with: those whose address leaves the module
-        // (exports, pointers in data, entries found at run time). Without
-        // relocations its pointers are unknown: all of them.
-        let outside = meta.filter(|m| m.is_dll).map(|m| {
-            if !m.has_relocations || d.address_taken.is_empty() {
-                return funcs.iter().map(|f| f.entry).collect();
-            }
-            let mut out: HashSet<u64> = d.address_taken.iter().copied().collect();
-            out.extend(m.exports.iter().filter_map(|ex| match ex.target {
-                ExportTarget::Rva(rva) => Some(m.image_base + rva as u64),
-                _ => None,
-            }));
-            out.extend(
-                d.seed_kinds
-                    .iter()
-                    .filter(|(_, &k)| k == SeedKind::Profile)
-                    .map(|(&va, _)| va),
-            );
-            out
-        });
+        let outside = reachable_from_outside(meta, d, || funcs.iter().map(|f| f.entry));
         report.flag_free_returns =
             prove_flags_abi_on(threads, &mut funcs, reading, outside.as_ref());
     }
@@ -767,6 +744,43 @@ fn translate_discovered_on(
     })
 }
 
+/// The import slots of functions that read the flags on entry. Wine's
+/// exports never do, except `_chkesp` (MSVC debug builds' stack check after
+/// calls).
+pub(crate) fn flag_reading_slots(meta: Option<&ImageMeta>) -> HashSet<u64> {
+    let slots = |m: &ImageMeta| {
+        m.imports
+            .iter()
+            .filter(|i| i.name.to_string().contains("chkesp"))
+            .map(|i| m.image_base + i.iat_rva as u64)
+            .collect()
+    };
+    meta.map(slots).unwrap_or_default()
+}
+
+/// A DLL's functions are also called by other modules, which may read the
+/// flags they return with: those whose address leaves the module (exports,
+/// pointers in data, entries found at run time). Without relocations its
+/// pointers are unknown: all of the `entries`. `None` for other images.
+pub(crate) fn reachable_from_outside<I: Iterator<Item = u64>>(
+    meta: Option<&ImageMeta>,
+    d: &Discovery,
+    entries: impl Fn() -> I,
+) -> Option<HashSet<u64>> {
+    let m = meta.filter(|m| m.is_dll)?;
+    if !m.has_relocations || d.address_taken.is_empty() {
+        return Some(entries().collect());
+    }
+    let mut out: HashSet<u64> = d.address_taken.iter().copied().collect();
+    out.extend(m.exports.iter().filter_map(|ex| match ex.target {
+        ExportTarget::Rva(rva) => Some(m.image_base + rva as u64),
+        _ => None,
+    }));
+    let profile = d.seed_kinds.iter().filter(|(_, &k)| k == SeedKind::Profile);
+    out.extend(profile.map(|(&va, _)| va));
+    Some(out)
+}
+
 /// Inlines what `plan` decides. Each function made is optimized before its
 /// thread makes the next: until then it takes much more memory.
 fn inline_on(
@@ -802,7 +816,7 @@ fn inline_on(
 
 /// The address ranges the module was made from, for the runtime to watch:
 /// decoded instructions and jump tables.
-fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u32)> {
+pub(crate) fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u32)> {
     let mut sources = BTreeSet::new();
     for i in d.iter(src) {
         sources.insert((i.ip() as u32, i.ip() as u32 + i.len() as u32));
@@ -833,87 +847,93 @@ fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u32)> {
 /// thunk the runtime resolved, see runtime/wine/thunks.mjs). Tail jumps
 /// to stubs likewise. In 64-bit code the slot holds 8 bytes.
 fn call_through_import_stubs(funcs: &mut [Function]) {
-    let stubs: HashMap<u64, (u64, u8, Ty, Ty)> = funcs
-        .iter()
-        .filter_map(|f| {
-            let [b] = f.blocks.as_slice() else {
-                return None;
-            };
-            let Term::JmpInd(v) = b.term else { return None };
-            match b.insts.as_slice() {
-                [Inst {
-                    dst: Some(c),
-                    op: Op::Const(slot),
-                    ..
-                }, Inst {
-                    dst: Some(l),
-                    op: Op::Load { addr, mem },
-                    ..
-                }] if *l == v
-                    && addr == c
-                    && mem.offset == 0
-                    && (mem.size == 4 || f.mode == Mode::X64 && mem.size == 8) =>
-                {
-                    Some((f.entry, (*slot, mem.size, f.ty(*c), f.ty(*l))))
-                }
-                _ => None,
-            }
-        })
-        .collect();
-    if stubs.is_empty() {
-        return;
-    }
-    for f in funcs.iter_mut() {
-        for b in 0..f.blocks.len() {
-            let target = match f.blocks[b].term {
-                Term::Call {
-                    target: CallTarget::Direct(t),
-                    ..
-                }
-                | Term::Exit(t) => t,
-                _ => continue,
-            };
-            let Some(&(slot, size, slot_ty, ty)) = stubs.get(&target) else {
-                continue;
-            };
-            if target == f.entry {
-                continue;
-            }
-            let eip = f.blocks[b].insts.last().map_or(f.blocks[b].addr, |i| i.eip);
-            let c = f.new_vreg(slot_ty);
-            let v = f.new_vreg(ty);
-            let blk = &mut f.blocks[b];
-            blk.insts.push(Inst {
-                dst: Some(c),
-                op: Op::Const(slot),
-                eip,
-            });
-            blk.insts.push(Inst {
-                dst: Some(v),
-                op: Op::Load {
-                    addr: c,
-                    mem: Mem {
-                        size,
-                        signed: false,
-                        space: Space::Trusted,
-                        offset: 0,
-                        atomic: false,
-                    },
-                },
-                eip,
-            });
-            blk.term = match blk.term {
-                Term::Call { ret, cont, .. } => Term::Call {
-                    target: CallTarget::Indirect(v),
-                    ret,
-                    cont,
-                },
-                _ => Term::JmpInd(v),
-            };
+    let stubs: Stubs = funcs.iter().filter_map(import_stub).collect();
+    funcs.iter_mut().for_each(|f| through_stubs(f, &stubs));
+}
+
+/// Import stubs: by entry, the slot, the size of what it holds, and the
+/// types of its address and of that.
+pub(crate) type Stubs = HashMap<u64, (u64, u8, Ty, Ty)>;
+
+/// An entry of [`Stubs`] when `f` is one.
+pub(crate) fn import_stub(f: &Function) -> Option<(u64, (u64, u8, Ty, Ty))> {
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let Term::JmpInd(v) = b.term else { return None };
+    match b.insts.as_slice() {
+        [Inst {
+            dst: Some(c),
+            op: Op::Const(slot),
+            ..
+        }, Inst {
+            dst: Some(l),
+            op: Op::Load { addr, mem },
+            ..
+        }] if *l == v
+            && addr == c
+            && mem.offset == 0
+            && (mem.size == 4 || f.mode == Mode::X64 && mem.size == 8) =>
+        {
+            Some((f.entry, (*slot, mem.size, f.ty(*c), f.ty(*l))))
         }
+        _ => None,
     }
 }
 
+/// See [`call_through_import_stubs`].
+pub(crate) fn through_stubs(f: &mut Function, stubs: &Stubs) {
+    if stubs.is_empty() {
+        return;
+    }
+    for b in 0..f.blocks.len() {
+        let target = match f.blocks[b].term {
+            Term::Call {
+                target: CallTarget::Direct(t),
+                ..
+            }
+            | Term::Exit(t) => t,
+            _ => continue,
+        };
+        let Some(&(slot, size, slot_ty, ty)) = stubs.get(&target) else {
+            continue;
+        };
+        if target == f.entry {
+            continue;
+        }
+        let eip = f.blocks[b].insts.last().map_or(f.blocks[b].addr, |i| i.eip);
+        let c = f.new_vreg(slot_ty);
+        let v = f.new_vreg(ty);
+        let blk = &mut f.blocks[b];
+        blk.insts.push(Inst {
+            dst: Some(c),
+            op: Op::Const(slot),
+            eip,
+        });
+        blk.insts.push(Inst {
+            dst: Some(v),
+            op: Op::Load {
+                addr: c,
+                mem: Mem {
+                    size,
+                    signed: false,
+                    space: Space::Trusted,
+                    offset: 0,
+                    atomic: false,
+                },
+            },
+            eip,
+        });
+        blk.term = match blk.term {
+            Term::Call { ret, cont, .. } => Term::Call {
+                target: CallTarget::Indirect(v),
+                ret,
+                cont,
+            },
+            _ => Term::JmpInd(v),
+        };
+    }
+}
 /// Lazy flag state, which the C calling convention leaves dead across calls.
 const FLAGS: [u32; 5] = crate::ir::FLAG_STATE;
 
