@@ -21,7 +21,7 @@ use crate::flags::{self, E};
 use crate::ir::*;
 
 mod bits;
-mod cfg;
+pub(crate) mod cfg;
 mod copies;
 mod fcmp;
 mod live;
@@ -32,6 +32,7 @@ mod simplify;
 mod x87;
 mod x87mask;
 pub use fcmp::fuse_fcmp;
+pub use live::Liveness;
 
 /// Tables the passes fill per function, kept for the next function on the
 /// same thread.
@@ -409,99 +410,14 @@ pub fn call_preserved(f: &Function) -> StateMask {
     }
 }
 
-/// A dense bit set.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BitSet(Words);
-
-/// Sets of most functions fit in place.
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum Words {
-    Few([u64; 2]),
-    Many(Box<[u64]>),
-}
-
-impl BitSet {
-    fn of(words: &[u64]) -> BitSet {
-        BitSet(match *words {
-            [] => Words::Few([0, 0]),
-            [a] => Words::Few([a, 0]),
-            [a, b] => Words::Few([a, b]),
-            _ => Words::Many(words.into()),
-        })
-    }
-    pub fn contains(&self, i: usize) -> bool {
-        let words: &[u64] = match &self.0 {
-            Words::Few(w) => w,
-            Words::Many(w) => w,
-        };
-        words[i / 64] >> (i % 64) & 1 != 0
-    }
-}
-/// Facts for code generation.
-pub struct Analysis {
-    /// Dirty state vregs on entry to each block.
-    pub dirty_in: Vec<StateMask>,
-    /// Dirty state vregs at the end of each block (before the terminator).
-    pub dirty_end: Vec<StateMask>,
-    /// Vregs that are live across block boundaries, densely numbered.
-    pub dense: Vec<u32>,
-    pub global: Vec<V>,
-    pub live_in: Vec<BitSet>,
-    /// Blocks at whose end all dirty state is live: see `preempt_points`.
-    pub preempt: Vec<bool>,
-}
-
-impl Analysis {
-    pub fn is_live_in(&self, b: BlockId, v: V) -> bool {
-        let d = self.dense[v as usize];
-        d != u32::MAX && self.live_in[b as usize].contains(d as usize)
-    }
-    /// State vregs live on entry to a block.
-    pub fn state_live_in(&self, b: BlockId) -> StateMask {
-        let mut m = 0;
-        for v in 0..NUM_STATE {
-            if self.is_live_in(b, v) {
-                m |= 1u64 << v;
-            }
-        }
-        m
-    }
-}
-
-/// Dirty state vregs before each instruction of a block, plus at the end.
-pub fn dirty_trace(b: &Block, dirty_in: StateMask) -> Vec<StateMask> {
-    let mut d = dirty_in;
-    let mut out = Vec::with_capacity(b.insts.len() + 1);
-    for inst in &b.insts {
-        out.push(d);
-        if let Some(v) = inst.dst {
-            d |= state_bit(v) & ALL_STATE;
-        }
-    }
-    out.push(d);
-    out
-}
-
-/// Blocks whose edges may get a preemption check in code generation
-/// (`codegen::preempt_check`): a thread that has used up its time slice
-/// writes its state back there and later resumes at the edge's target, so
-/// all dirty state must still be in its vregs at the block's end. These are
-/// blocks with a retreating edge in reverse postorder (loop back edges),
-/// and in an irreducible function also blocks with an edge into a block
-/// with several predecessors, since making it reducible turns edges into
-/// loop entries into back edges.
-pub fn preempt_points(f: &Function) -> Vec<bool> {
+/// The facts code generation uses, on their own.
+pub fn analyze(f: &Function) -> Liveness {
+    let mut live = Liveness::default();
     with_scratch(|s| {
         s.cfg.build(f);
-        s.cfg.preempt.clone()
-    })
-}
-
-pub fn analyze(f: &Function) -> Analysis {
-    with_scratch(|s| {
-        s.cfg.build(f);
-        live::analyze(f, &s.cfg, &mut s.live)
-    })
+        live.analyze(f, &s.cfg);
+    });
+    live
 }
 
 /// Removes instructions whose results are never used. Repeats until stable.

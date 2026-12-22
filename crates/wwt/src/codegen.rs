@@ -25,9 +25,10 @@ use crate::abi::{self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layo
 use crate::discover::CodeSource;
 use crate::flags::{self, E};
 use crate::ir::*;
-use crate::opt::{self, Analysis, StateMask, ALL_STATE, FAULT_SYNC};
+use crate::opt::cfg::{Cfg, UNREACHED};
+use crate::opt::{self, Liveness, StateMask, ALL_STATE, FAULT_SYNC};
 use crate::osr;
-use crate::reducible::{self, Cfg};
+use crate::reducible;
 
 mod encode;
 mod registers;
@@ -687,40 +688,43 @@ impl<'a> ModuleGen<'a> {
         let Scratch {
             cfg,
             next_cfg,
+            live,
             tables,
         } = scratch;
-        cfg.compute(&f);
+        cfg.build_with_dominators(&f);
         // Where the optimizer kept the state a preemption check writes back.
         let lifted = Lifted {
             blocks: f.blocks.len(),
-            preempt: cfg.preempt_points(),
+            preempt: cfg.preempt.clone(),
             irreducible: !cfg.reducible,
         };
         if lifted.irreducible {
             let f = f.to_mut();
             reducible::merge_switches(f);
             reducible::make_reducible(f);
-            cfg.compute(f);
+            cfg.build_with_dominators(f);
         }
         tables.regs.read(&f);
-        let mut analysis = None;
+        let mut analyzed = false;
         let mut reentry = None;
         // Never trade structured code for re-entry.
         if self.cfg.osr && cfg.reducible {
-            let (headers, a) = osr::headers(&f, cfg, &tables.regs);
-            if headers.is_empty() {
-                analysis = a;
-            } else {
+            let headers;
+            (headers, analyzed) = osr::headers(&f, cfg, &tables.regs, live);
+            if !headers.is_empty() {
+                analyzed = false;
                 let f = f.to_mut();
                 reentry = Some(osr::add_reentry(f, cfg, &headers));
                 tables.regs.reenter(f);
-                next_cfg.compute(f);
+                next_cfg.build_with_dominators(f);
                 std::mem::swap(cfg, next_cfg);
                 debug_assert!(cfg.reducible);
             }
         }
-        let a = analysis.unwrap_or_else(|| opt::analyze(&f));
-        let mut g = FnGen::new(self, &f, &a, cfg, tables, lifted, reentry);
+        if !analyzed {
+            live.analyze(&f, cfg);
+        }
+        let mut g = FnGen::new(self, &f, live, cfg, tables, lifted, reentry);
         g.run();
         g.finish()
     }
@@ -766,6 +770,7 @@ impl FunctionCode {
 pub struct Scratch {
     cfg: Cfg,
     next_cfg: Cfg,
+    live: Liveness,
     tables: Tables,
 }
 
@@ -774,7 +779,7 @@ pub struct Scratch {
 struct Lifted {
     /// The number of blocks: those numbered from here on were added.
     blocks: usize,
-    /// `opt::preempt_points`, and whether it was irreducible: where its back
+    /// `Cfg::preempt`, and whether it was irreducible: where its back
     /// edges' state survived the optimizer.
     preempt: Vec<bool>,
     irreducible: bool,
@@ -941,7 +946,7 @@ struct Tables {
 struct FnGen<'g, 'a> {
     m: &'g ModuleGen<'a>,
     f: &'g Function,
-    a: &'g Analysis,
+    a: &'g Liveness,
     cfg: &'g Cfg,
     t: &'g mut Tables,
     residue: Residue,
@@ -988,7 +993,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn new(
         m: &'g ModuleGen<'a>,
         f: &'g Function,
-        a: &'g Analysis,
+        a: &'g Liveness,
         cfg: &'g Cfg,
         t: &'g mut Tables,
         lifted: Lifted,
@@ -1030,7 +1035,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             cur_block: 0,
             pc_mode: None,
         };
-        g.t.regs.assign(f, &a.global);
+        g.t.regs.assign(f, a.global());
         g.bound_values();
         let occurs = g.t.regs.occurs;
         g.tmp_i32 = g.new_local(ValType::I32);
@@ -1582,10 +1587,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         );
         for (i, &b) in cfg.order.iter().enumerate() {
             let mut forward = 0;
-            for &p in cfg.predecessors(b) {
-                match cfg.number(p) {
-                    n if (n as usize) < i => forward += 1,
-                    _ => blocks[b as usize].loop_header |= cfg.is_reachable(p),
+            for &p in cfg.preds(b) {
+                match cfg.pos[p as usize] {
+                    at if (at as usize) < i => forward += 1,
+                    at => blocks[b as usize].loop_header |= at != UNREACHED,
                 }
             }
             blocks[b as usize].merge |= forward >= 2;
@@ -1661,7 +1666,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Whether an edge from `src` to `tgt` does not go forward.
     fn retreats(&self, src: BlockId, tgt: BlockId) -> bool {
-        self.cfg.number(tgt) <= self.cfg.number(src)
+        self.cfg.pos[tgt as usize] <= self.cfg.pos[src as usize]
     }
 
     /// The label to branch to for the edge from `src` to `tgt`, which is a
@@ -1685,7 +1690,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let Some(resume) = self.resume_addr(src, tgt) else {
             return;
         };
-        self.preempt_at(resume, self.a.dirty_end[src as usize]);
+        self.preempt_at(resume, self.a.dirty_end(src));
     }
 
     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
@@ -1722,7 +1727,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// check.
     ///
     /// The edge must also leave a block whose dirty state the optimizer kept
-    /// for it (`opt::preempt_points`): a lifted block it marked, or a label
+    /// for it (`Cfg::preempt`): a lifted block it marked, or a label
     /// setter, whose predecessors' edges into the loop entry it marked.
     fn resume_addr(&self, src: BlockId, tgt: BlockId) -> Option<u64> {
         let s = &self.f.blocks[src as usize];
@@ -1787,13 +1792,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             && !state.merge
             && !state.loop_header
             && !self.retreats(src, b)
-            && self.cfg.successors(b).is_empty()
+            && self.cfg.succs(b).is_empty()
     }
 
     fn terminator(&mut self, x: BlockId) {
         let f = self.f;
         let blk = &f.blocks[x as usize];
-        let dirty = self.a.dirty_end[x as usize] & opt::term_sync(self.f, x);
+        let dirty = self.a.dirty_end(x) & self.cfg.sync(self.f, x);
         if self
             .osr_reentry
             .as_ref()
@@ -1801,7 +1806,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         {
             // The synthetic latch replaced a checked x86 back edge. At this
             // point RESUME is still clear and blk.addr is the x86 loop header.
-            self.preempt_at(blk.addr, self.a.dirty_end[x as usize]);
+            self.preempt_at(blk.addr, self.a.dirty_end(x));
         }
         match &blk.term {
             Term::Jump(t) => self.do_branch(x, *t),
@@ -1998,8 +2003,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // label -> case: br_table indexes by block id, the cases are in
         // reverse postorder.
         let table: Vec<u32> = (0..self.f.blocks.len() as BlockId)
-            .map(|b| match self.cfg.number(b) {
-                u32::MAX => 0,
+            .map(|b| match self.cfg.pos[b as usize] {
+                UNREACHED => 0,
                 case => case,
             })
             .collect();
@@ -2020,9 +2025,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn block_body(&mut self, b: BlockId) {
         let f = self.f;
         let blk = &f.blocks[b as usize];
-        // Dirty state before the current instruction, as in
-        // `opt::dirty_trace`.
-        let mut dirty = self.a.dirty_in[b as usize];
+        // Dirty state before the current instruction.
+        let mut dirty = self.a.dirty_in(b);
         self.t.facts_local.clear();
         self.t.alias.clear();
         self.cur_block = b;
