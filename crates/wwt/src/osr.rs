@@ -16,7 +16,8 @@
 
 use crate::abi::cpu;
 use crate::ir::*;
-use crate::opt;
+use crate::opt::{self, Analysis};
+use crate::reducible::Cfg;
 
 /// Back edges between re-entries.
 pub const PERIOD: u32 = 1 << 16;
@@ -31,78 +32,113 @@ pub struct Reentry {
     pub latches: Vec<BlockId>,
 }
 
-/// Adds re-entry points to reducible loops and returns the moved entry and latches.
-pub fn add_reentry(f: &mut Function) -> Option<Reentry> {
-    let before = f.clone();
-    let reentry = add_reentry_points(f)?;
-    // Never trade structured code for re-entry.
-    if !crate::reducible::is_reducible(f) {
-        *f = before;
-        return None;
-    }
-    Some(reentry)
-}
-
-fn add_reentry_points(f: &mut Function) -> Option<Reentry> {
-    let order = f.rpo();
-    let n = f.blocks.len();
-    let mut rpo_num = vec![u32::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        rpo_num[b as usize] = i as u32;
-    }
-    let preds = f.predecessors();
-    // Headers: targets of retreating edges.
-    let mut headers: Vec<BlockId> = vec![];
-    for &b in &order {
-        let back = preds[b as usize].iter().any(|&p| {
-            rpo_num[p as usize] != u32::MAX && rpo_num[p as usize] >= rpo_num[b as usize]
-        });
-        if back {
-            headers.push(b);
-        }
-    }
-    if headers.is_empty() {
-        return None;
-    }
+/// The headers of `f` that get a re-entry point, and `f`'s analysis if it
+/// took one to tell. `cfg` describes `f`, which must be reducible.
+pub fn headers(f: &Function, cfg: &Cfg) -> (Vec<BlockId>, Option<Analysis>) {
     // Only outermost loops: making an inner loop's header reachable from
     // the entry would give its enclosing loop a second entry (irreducible).
-    // Natural loop bodies, from each header's retreating edges.
-    let mut inner = vec![false; n];
-    for &h in &headers {
-        let mut body = vec![false; n];
-        body[h as usize] = true;
-        let mut work: Vec<BlockId> = preds[h as usize]
-            .iter()
-            .copied()
-            .filter(|&p| {
-                rpo_num[p as usize] != u32::MAX && rpo_num[p as usize] >= rpo_num[h as usize]
-            })
-            .collect();
-        while let Some(b) = work.pop() {
-            if body[b as usize] || rpo_num[b as usize] == u32::MAX {
-                continue;
-            }
-            body[b as usize] = true;
-            work.extend(preds[b as usize].iter().copied());
+    let mut headers: Vec<BlockId> = vec![];
+    // Blocks of the loops found so far. A header comes before the rest of
+    // its loop, so one that is not in here yet starts an outermost loop.
+    let mut in_loop = vec![];
+    let mut work = vec![];
+    for &h in &cfg.order {
+        if in_loop.get(h as usize) == Some(&true) {
+            continue;
         }
-        for &h2 in &headers {
-            if h2 != h && body[h2 as usize] {
-                inner[h2 as usize] = true;
+        work.extend(cfg.retreating_into(h));
+        if work.is_empty() {
+            continue;
+        }
+        headers.push(h);
+        in_loop.resize(f.blocks.len(), false);
+        in_loop[h as usize] = true;
+        while let Some(b) = work.pop() {
+            if cfg.is_reachable(b) && !std::mem::replace(&mut in_loop[b as usize], true) {
+                work.extend(cfg.predecessors(b));
             }
         }
     }
-    headers.retain(|&h| !inner[h as usize]);
+    headers.retain(|&h| h != 0);
+    if headers.is_empty() || only_state_live(f, cfg, &headers) {
+        return (headers, None);
+    }
     let a = opt::analyze(f);
     headers.retain(|&h| {
-        h != 0
-            && a.global
-                .iter()
-                .enumerate()
-                .all(|(d, &v)| v < NUM_STATE || !a.live_in[h as usize].contains(d))
+        a.global
+            .iter()
+            .enumerate()
+            .all(|(d, &v)| v < NUM_STATE || !a.live_in[h as usize].contains(d))
     });
-    if headers.is_empty() {
-        return None;
+    (headers, Some(a))
+}
+
+/// Whether it is certain that no temporary is live at `headers`. It counts
+/// every use, also by code whose own result is dead, so `opt::analyze` may
+/// find fewer live temporaries, but never more.
+fn only_state_live(f: &Function, cfg: &Cfg, headers: &[BlockId]) -> bool {
+    const NOT_DEFINED: BlockId = BlockId::MAX;
+    const MANY: BlockId = BlockId::MAX - 1;
+    let mut def = vec![NOT_DEFINED; f.vtypes.len()];
+    // Uses with no definition before them in their block.
+    let mut exposed: Vec<(V, BlockId)> = vec![];
+    for &b in &cfg.order {
+        let block = &f.blocks[b as usize];
+        let mut used = |v: V, def: &[BlockId]| {
+            if v >= NUM_STATE && def[v as usize] != b && exposed.last() != Some(&(v, b)) {
+                exposed.push((v, b));
+            }
+        };
+        for inst in &block.insts {
+            for v in inst.op.uses() {
+                used(v, &def);
+            }
+            if let Some(d) = inst.dst {
+                let def = &mut def[d as usize];
+                *def = if *def == NOT_DEFINED || *def == b {
+                    b
+                } else {
+                    MANY
+                };
+            }
+        }
+        for v in block.term.uses() {
+            used(v, &def);
+        }
     }
+    // Follow each use back to the definition. Long live ranges are left to
+    // the analysis.
+    let mut steps = 16 * f.blocks.len();
+    let mut live_at = vec![CPU; f.blocks.len()];
+    let mut work = vec![];
+    for (v, b) in exposed {
+        let from = def[v as usize];
+        if from == MANY {
+            return false;
+        }
+        work.push(b);
+        while let Some(b) = work.pop() {
+            if std::mem::replace(&mut live_at[b as usize], v) == v {
+                continue;
+            }
+            if steps == 0 || headers.contains(&b) {
+                return false;
+            }
+            steps -= 1;
+            work.extend(
+                cfg.predecessors(b)
+                    .iter()
+                    .filter(|&&p| p != from && cfg.is_reachable(p)),
+            );
+        }
+    }
+    true
+}
+
+/// Adds re-entry points at `headers`, as [`headers`] returns them for `f`,
+/// which `cfg` describes. The result is reducible: an edge from the entry to
+/// an outermost loop's header enters no loop but at its header.
+pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry {
     // Block 0 must stay the entry: move its code to a new block.
     let old_entry = f.blocks.len() as BlockId;
     let b0 = f.blocks[0].clone();
@@ -195,7 +231,6 @@ fn add_reentry_points(f: &mut Function) -> Option<Reentry> {
     }
     f.blocks[cur as usize].term = Term::Jump(old_entry);
     // Back edges: count, and re-enter when the count runs out.
-    let preds = f.predecessors();
     let mut latches = Vec::with_capacity(headers.len());
     for (k, &h) in headers.iter().enumerate() {
         let addr = f.blocks[h as usize].addr;
@@ -252,23 +287,16 @@ fn add_reentry_points(f: &mut Function) -> Option<Reentry> {
             },
         ];
         f.blocks[exit as usize].term = Term::Exit(f.entry);
-        // Retreating edges into h (by the order before this pass).
-        for &p in &preds[h as usize] {
-            let (pr, hr) = (
-                rpo_num.get(p as usize).copied().unwrap_or(u32::MAX),
-                rpo_num[h as usize],
-            );
-            if pr != u32::MAX && pr >= hr {
-                for s in f.blocks[p as usize].term.successors_mut() {
-                    if *s == h {
-                        *s = latch;
-                    }
+        for p in cfg.retreating_into(h) {
+            for s in f.blocks[p as usize].term.successors_mut() {
+                if *s == h {
+                    *s = latch;
                 }
             }
         }
     }
-    Some(Reentry {
+    Reentry {
         moved_entry: old_entry,
         latches,
-    })
+    }
 }
