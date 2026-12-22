@@ -6,7 +6,7 @@ use crate::ir::*;
 /// The registers `op` reads, in the order of `Op::uses`; `buf` holds them
 /// when the operation does not keep them as a list itself.
 #[inline(always)]
-pub(super) fn reads<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> &'a [V] {
+pub(crate) fn reads<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> &'a [V] {
     let n = match op {
         Op::Const(_) | Op::Cond(_) | Op::Eflags => 0,
         Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) | Op::Load { addr: a, .. } => {
@@ -75,7 +75,7 @@ pub(super) fn reads<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> &'a [V] {
 
 /// Applies `change` to every register `op` reads, in the order of `Op::uses`.
 #[inline(always)]
-pub(super) fn change_reads(op: &mut Op, mut change: impl FnMut(&mut V)) {
+pub(crate) fn change_reads(op: &mut Op, mut change: impl FnMut(&mut V)) {
     match op {
         Op::Const(_) | Op::Cond(_) | Op::Eflags => {}
         Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) | Op::Load { addr: a, .. } => change(a),
@@ -139,7 +139,7 @@ pub(super) fn change_reads(op: &mut Op, mut change: impl FnMut(&mut V)) {
 }
 
 /// Applies `change` to every register `term` reads.
-pub(super) fn change_term_reads(term: &mut Term, mut change: impl FnMut(&mut V)) {
+pub(crate) fn change_term_reads(term: &mut Term, mut change: impl FnMut(&mut V)) {
     match term {
         Term::Branch { cond: v, .. }
         | Term::Call {

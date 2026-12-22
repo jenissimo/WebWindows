@@ -27,7 +27,7 @@ mod fcmp;
 mod live;
 mod memfwd;
 mod narrow;
-mod operands;
+pub(crate) mod operands;
 mod simplify;
 mod x87;
 mod x87mask;
