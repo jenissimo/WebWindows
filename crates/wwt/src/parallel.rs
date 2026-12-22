@@ -50,9 +50,26 @@ impl Threads for NativeThreads {
     }
 }
 
-/// Items a thread takes at a time: few enough that no thread is left with
-/// much to do when the others run out of work.
-const CHUNK: usize = 8;
+/// Items a thread takes at a time. Neighbours were made one after the other
+/// and share memory, which is free for new use only once all that share it
+/// are done: long runs of them keep the peak low. Towards the end the runs
+/// get short, so that no thread is left with much to do when the others run
+/// out of work.
+const FEWEST: usize = 8;
+const MOST: usize = 128;
+
+fn runs<T>(mut items: &mut [T]) -> Vec<Mutex<(usize, &mut [T])>> {
+    let mut runs = vec![];
+    let mut first = 0;
+    while !items.is_empty() {
+        let n = (items.len() / 64).clamp(FEWEST, MOST).min(items.len());
+        let (run, rest) = items.split_at_mut(n);
+        runs.push(Mutex::new((first, run)));
+        first += n;
+        items = rest;
+    }
+    runs
+}
 
 /// Calls `work` on every item with its index. `progress` runs on the calling
 /// thread, now and then, with the number of items done.
@@ -75,20 +92,20 @@ pub fn for_each_with<T: Send, S>(
     mut progress: impl FnMut(usize),
 ) {
     let total = items.len();
-    let chunks: Vec<Mutex<&mut [T]>> = items.chunks_mut(CHUNK).map(Mutex::new).collect();
+    let runs = runs(items);
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let step = |scratch: &mut S| {
         let at = next.fetch_add(1, Ordering::Relaxed);
-        let Some(chunk) = chunks.get(at) else {
+        let Some(run) = runs.get(at) else {
             return false;
         };
-        // No other thread asks for this chunk: the lock only proves it.
-        let mut chunk = chunk.lock().unwrap();
-        for (i, item) in chunk.iter_mut().enumerate() {
-            work(scratch, at * CHUNK + i, item);
+        // No other thread asks for this run: the lock only proves it.
+        let (first, run) = &mut *run.lock().unwrap();
+        for (i, item) in run.iter_mut().enumerate() {
+            work(scratch, *first + i, item);
         }
-        done.fetch_add(chunk.len(), Ordering::Relaxed);
+        done.fetch_add(run.len(), Ordering::Relaxed);
         true
     };
     let others = || {
@@ -127,7 +144,7 @@ mod tests {
     #[test]
     fn visits_every_item_once_on_any_number_of_threads() {
         for threads in [1, 2, 3, 7, 16] {
-            for n in [0, 1, CHUNK - 1, CHUNK, 1000] {
+            for n in [0, 1, FEWEST - 1, FEWEST, 1000, 100 * MOST] {
                 let threads = NativeThreads(threads);
                 let mut items = vec![0; n];
                 let mut reports = vec![];
