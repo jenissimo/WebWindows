@@ -823,6 +823,12 @@ impl FunctionCode {
         let numbers = self.numbers(module).map(|(_, n)| leb_len(n as usize));
         self.code_len + numbers.sum::<usize>()
     }
+
+    /// The most its code can take in any module: a number has up to five
+    /// bytes.
+    pub fn max_size(&self) -> usize {
+        self.code_len + 5 * self.calls.len()
+    }
 }
 
 /// Working memory of [`ModuleGen::function_code`], reused from one function to

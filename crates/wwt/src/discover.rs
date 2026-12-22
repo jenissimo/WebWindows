@@ -95,6 +95,9 @@ pub struct JumpTable {
 pub struct Discovery {
     /// 32-bit or 64-bit code (selects the decoder).
     pub mode: Mode,
+    /// The most instructions in a block (`LiftConfig::max_insts`), 0 for any
+    /// number.
+    pub max_insts: usize,
     /// Where instructions start. They are decoded again when needed (see
     /// `Reader`), which takes less time than finding them among so many.
     pub insts: AddrSet,
@@ -350,7 +353,7 @@ impl Discovery {
                 continue;
             }
             self.explored.insert(start);
-            let Some(inst) = self.follow(reader, start, progress) else {
+            let Some(inst) = self.follow(reader, start, work, progress) else {
                 continue;
             };
             let next = inst.next_ip();
@@ -404,15 +407,17 @@ impl Discovery {
     }
 
     /// Decodes from `start` to the next control-flow instruction, which it
-    /// returns, unless a leader or something other than code comes first.
+    /// returns, unless a leader or something other than code comes first. A
+    /// run that is too long for one block gets a leader where the next starts.
     fn follow(
         &mut self,
         reader: &mut Reader,
         start: u64,
+        work: &mut VecDeque<u64>,
         progress: &mut Option<&mut dyn FnMut(usize)>,
     ) -> Option<Instruction> {
         let mut va = start;
-        loop {
+        for followed in 1.. {
             let code = reader.src.is_code(va);
             let Some(inst) = code.then(|| reader.decode(va)).flatten() else {
                 self.invalid.insert(va);
@@ -431,10 +436,14 @@ impl Discovery {
                 return Some(inst);
             }
             va = inst.next_ip();
+            if followed == self.max_insts {
+                self.lead(va, work);
+            }
             if self.leaders.contains(&va) {
                 return None;
             }
         }
+        None
     }
 
     /// Instructions of the basic block starting at `start`, ending at a
