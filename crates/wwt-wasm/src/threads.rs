@@ -14,12 +14,11 @@
 //!    `wwt_thread_failed`. The translation then traps too.
 //!
 //! Threads can join while a translation runs, so it need not wait for them.
-//! `wwt_thread_limit` is the address of a u32 the host may write at any time:
-//! how many threads besides the translating one may work.
+//! Before each batch of functions they ask the host's `pe_thread_limit` how
+//! many threads besides the translating one may work.
 
 use std::alloc::{alloc, handle_alloc_error, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use wwt::parallel::Threads;
@@ -54,7 +53,11 @@ static POOL: Mutex<Pool> = Mutex::new(Pool {
 });
 static NEW_JOB: Condvar = Condvar::new();
 static JOB_DONE: Condvar = Condvar::new();
-static LIMIT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+#[link(wasm_import_module = "bottleship")]
+unsafe extern "C" {
+    safe fn pe_thread_limit() -> u32;
+}
 
 thread_local! {
     /// 0 for the translating thread, then counted from 1.
@@ -68,7 +71,11 @@ impl Threads for WorkerThreads {
     fn run(&self, others: &(dyn Fn() + Sync), own: &mut dyn FnMut()) {
         // SAFETY: only the lifetime changes. This function returns after
         // taking the job back and waiting for the threads that work on it.
-        let job = unsafe { std::mem::transmute::<*const (dyn Fn() + Sync), _>(others) };
+        let job = unsafe {
+            std::mem::transmute::<*const (dyn Fn() + Sync), *const (dyn Fn() + Sync + 'static)>(
+                others,
+            )
+        };
         {
             let mut pool = POOL.lock().unwrap();
             pool.job = Some(Job(job));
@@ -85,7 +92,7 @@ impl Threads for WorkerThreads {
     }
 
     fn goes_on(&self) -> bool {
-        NUMBER.get() <= LIMIT.load(Ordering::Relaxed)
+        NUMBER.get() <= pe_thread_limit()
     }
 }
 
@@ -146,9 +153,4 @@ pub extern "C" fn wwt_thread_run(stack_top: *const u8) {
 pub extern "C" fn wwt_thread_failed() {
     POOL.lock().unwrap().failed = true;
     JOB_DONE.notify_one();
-}
-
-#[no_mangle]
-pub extern "C" fn wwt_thread_limit() -> *const AtomicU32 {
-    &LIMIT
 }
