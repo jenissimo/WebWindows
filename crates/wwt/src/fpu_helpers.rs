@@ -12,7 +12,6 @@ pub fn gen(h: Helper, out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
         Helper::F80ToF64 => f80_to_f64(out, locals),
         Helper::BcdToBin => bcd_to_bin(out, locals),
         Helper::BinToBcd => bin_to_bcd(out, locals),
-        Helper::RoundSignificand24 => round_significand24(out, locals),
         _ => unreachable!("not an FPU helper"),
     }
 }
@@ -258,78 +257,5 @@ fn bin_to_bcd(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
         W::BrIf(0),
         W::End,
         W::LocalGet(1),
-    ]);
-}
-
-/// param 0: the value. Locals: 1 bits, 2 magnitude, 3 shift, 4 unit (all i64).
-/// BottleShip's v86 fpu_round_significand(bits, 24): zero, infinities and NaN pass
-/// through; a subnormal counts only its significant bits.
-fn round_significand24(out: &mut Vec<W<'static>>, locals: &mut Vec<ValType>) {
-    locals.extend([ValType::I64, ValType::I64, ValType::I64, ValType::I64]);
-    out.extend([
-        W::LocalGet(0),
-        W::I64ReinterpretF64,
-        W::LocalTee(1),
-        W::I64Const(0x7fff_ffff_ffff_ffff),
-        W::I64And,
-        W::LocalTee(2),
-        W::I64Eqz,
-        W::LocalGet(2),
-        W::I64Const(52),
-        W::I64ShrU,
-        W::I64Const(0x7ff),
-        W::I64Eq,
-        W::I32Or,
-        W::If(BlockType::Empty),
-        W::LocalGet(0),
-        W::Return,
-        W::End,
-        // shift = significant bits - 24 (53 for a normal value)
-        W::I64Const(53 - 24),
-        W::I64Const(64 - 24),
-        W::LocalGet(2),
-        W::I64Clz,
-        W::I64Sub,
-        W::LocalGet(2),
-        W::I64Const(52),
-        W::I64ShrU,
-        W::I32WrapI64,
-        W::Select,
-        W::LocalTee(3),
-        W::I64Const(1),
-        W::I64LtS,
-        W::If(BlockType::Empty),
-        W::LocalGet(0),
-        W::Return,
-        W::End,
-        W::I64Const(1),
-        W::LocalGet(3),
-        W::I64Shl,
-        W::LocalSet(4),
-        // (mag + unit/2 - 1 + ((mag >> shift) & 1)) & !(unit - 1), with the sign back on
-        W::LocalGet(2),
-        W::LocalGet(4),
-        W::I64Const(1),
-        W::I64ShrU,
-        W::I64Add,
-        W::I64Const(1),
-        W::I64Sub,
-        W::LocalGet(2),
-        W::LocalGet(3),
-        W::I64ShrU,
-        W::I64Const(1),
-        W::I64And,
-        W::I64Add,
-        W::LocalGet(4),
-        W::I64Const(1),
-        W::I64Sub,
-        W::I64Const(-1),
-        W::I64Xor,
-        W::I64And,
-        W::LocalGet(1),
-        W::I64Const(i64::MIN),
-        W::I64And,
-        W::I64Or,
-        W::F64ReinterpretI64,
     ]);
 }

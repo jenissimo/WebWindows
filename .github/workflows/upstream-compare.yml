@@ -73,10 +73,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [masks, passes]
         what: [lua, sqlite, apibench, fpbench, coremark]
+        machine: [1, 2]
         include:
-          - { set: masks, what: sizes }
+          - { what: sizes, machine: 1 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -107,16 +107,9 @@ jobs:
           off() { n=$((n + 1)); cp $B/fork/wwt $B/v$n; touch -d "@$((1700000000 + n))" $B/v$n
             V+=("$1=WWT=$B/v$n WWT_WASM=$B/fork/wwt_wasm.wasm WWT_OFF=$2"); }
           b main
-          if [ ${{ matrix.set }} = masks ]; then
-            off old latch,r24
-            off base cw,inlbig
-            off maskcall cw,inlbig,maskcall
-            off masks cw,inlbig,masks
-          elif [ ${{ matrix.what }} = fpbench ]; then
-            for p in fcmp pc r24 trap; do off -$p cw,inlbig,maskcall,$p; done
-          else
-            for p in fcmp trap bits,mem inl; do off -$p cw,inlbig,maskcall,$p; done
-          fi
+          b fork; V[-1]="new=${V[-1]#*=}"
+          if [ ${{ matrix.what }} = fpbench ]; then off -pc pc; fi
+          for p in bits mem memld; do off -$p $p; done
           ab() { node tools/bench/ab.mjs "$@" "${V[@]}"; }
           case ${{ matrix.what }} in
             lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 2' ;;
@@ -125,6 +118,8 @@ jobs:
             fpbench)
               mkdir -p target/bench
               i686-w64-mingw32-gcc -O2 -march=pentium -mfpmath=387 -fno-math-errno tools/bench/workloads/fpbench.c -o target/bench/fpbench.exe
+              i686-w64-mingw32-nm target/bench/fpbench.exe | grep -iE ' t _(bodies|transform|bounds|reflect|copy)$'
+              node tools/bench/round24.mjs
               ab --rounds 9 --wine 'target/bench/fpbench.exe 2' ;;
             coremark) ab --rounds 9 --iterations 20000 ;;
             sizes)
@@ -132,7 +127,13 @@ jobs:
                 f=$(find "$WINE_BUILD/dlls/$d" -path "*/i386-windows/$d.dll")
                 t() { "$1" translate "$f" -o /tmp/o.wasm --guest-limit-mb 1024 --mem-traps > /dev/null 2>&1; echo "$d $2 $(stat -c %s /tmp/o.wasm)"; }
                 t $B/main/wwt main; t $B/fork/wwt fork
-                for off in cw,inl cw,inlbig cw,inlbig,maskcall cw,inlbig,masks; do WWT_OFF=$off t $B/fork/wwt no-$off; done
+                for off in bits mem memld; do WWT_OFF=$off t $B/fork/wwt no-$off; done
               done ;;
           esac 2>&1 | tee result.txt
           { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: matrix.what == 'fpbench' && matrix.machine == 1
+        with:
+          name: fpbench
+          path: target/bench/fpbench.exe
+          retention-days: 7

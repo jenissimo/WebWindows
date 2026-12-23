@@ -522,9 +522,6 @@ pub enum Helper {
     BcdToBin,
     /// (value) -> its 16 low decimal digits, packed BCD.
     BinToBcd,
-    /// (value) -> the value with its significand rounded to 24 bits, half to
-    /// even, keeping the exponent (x87 precision control PC=00).
-    RoundSignificand24,
 }
 
 impl Helper {
@@ -542,7 +539,6 @@ impl Helper {
             DivU128 => (&[I64, I64, I64], I64),
             Tsc => (&[I64], I64),
             BcdToBin | BinToBcd => (&[I64], I64),
-            RoundSignificand24 => (&[F64], F64),
         }
     }
 }

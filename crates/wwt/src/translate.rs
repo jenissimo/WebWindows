@@ -110,7 +110,7 @@ impl Config {
     /// Plain guest accesses rely on the engine's bounds trap (code
     /// generation's `trap_access`).
     pub fn trapping_mem(&self) -> bool {
-        self.codegen.mem_traps && self.codegen.mem_checks && !self.codegen.mem64 && !crate::off("trap")
+        self.codegen.mem_traps && self.codegen.mem_checks && !self.codegen.mem64
     }
 }
 
