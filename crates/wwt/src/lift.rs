@@ -262,7 +262,10 @@ pub(crate) fn lift_region(
     joined: Option<&mut HashSet<u64>>,
 ) -> Lifted {
     let (region, extra_entries) = plan_region(src, disc, entry, cfg, covered, joined);
-    let (func, unsupported) = lift_planned(src, disc, &region, cfg);
+    let (mut func, unsupported) = lift_planned(src, disc, &region, cfg);
+    // Lifting grows the lists as it goes; until the optimizer gets to the
+    // function, all others are lifted.
+    func.shrink_to_fit();
     Lifted {
         func,
         extra_entries,
@@ -274,7 +277,7 @@ pub(crate) fn lift_region(
 pub(crate) struct Region {
     entry: u64,
     /// In the order they were reached from the entry.
-    blocks: Vec<u64>,
+    pub blocks: Vec<u64>,
     /// For functions of up to `X87_CARRY_MAX_BLOCKS` blocks: the index of the
     /// only block that leads to each, or `SEVERAL`.
     predecessors: Vec<u32>,
@@ -427,12 +430,6 @@ pub(crate) fn lift_planned(
             carried[id] = Some(l.x87_stack);
         }
     }
-    // Lifting grows the lists as it goes; until the optimizer gets to the
-    // function, all others are lifted.
-    for b in &mut l.f.blocks {
-        b.insts.shrink_to_fit();
-    }
-    l.f.vtypes.shrink_to_fit();
     (l.f, l.unsupported)
 }
 

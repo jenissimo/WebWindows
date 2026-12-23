@@ -1235,6 +1235,15 @@ impl Function {
         }
     }
 
+    /// Frees what its lists have to spare.
+    pub fn shrink_to_fit(&mut self) {
+        for b in &mut self.blocks {
+            b.insts.shrink_to_fit();
+        }
+        self.blocks.shrink_to_fit();
+        self.vtypes.shrink_to_fit();
+    }
+
     /// Whether `op` may raise a fault that writes the current state back
     /// (see `trapping_mem`).
     pub fn faults_precisely(&self, op: &Op) -> bool {
