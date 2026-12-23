@@ -1,5 +1,5 @@
-//! Guest stores test `cpu.CODE_WRITABLE` from a local that the function
-//! re-reads only where host code may have run. In code that only records its
+//! Guest stores test `cpu.CODE_WRITABLE` where they are: a copy in a local,
+//! read again after every call, made code slower. In code that only records its
 //! code writes (`CodegenConfig::smc_record`) one store-map lookup serves a
 //! block's stores at constant distances from each other.
 
@@ -38,11 +38,11 @@ fn count(code: &[u8], cfg: &wwt::Config, matches: impl Fn(&Operator) -> bool) ->
 }
 
 #[test]
-fn a_blocks_stores_share_one_read() {
+fn each_store_reads_it() {
     // mov [ecx], eax; mov [ecx+4], ebx; mov [edx], esi; ret
     assert_eq!(
         code_writable_reads(&[0x89, 0x01, 0x89, 0x59, 0x04, 0x89, 0x32, 0xc3]),
-        1
+        3
     );
 }
 

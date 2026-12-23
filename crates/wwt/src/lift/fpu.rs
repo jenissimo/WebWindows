@@ -30,18 +30,42 @@ const C3: u32 = 1 << 14;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IntBit {
     Unknown,
-    Clear,
+    /// Clear if the bits of these registers (a mask of st(i)) were clear when the
+    /// block was entered.
+    ClearIf(u8),
     /// Set, with this value in the shadow.
     Set(V),
 }
+
+const CLEAR: IntBit = IntBit::ClearIf(0);
+
+/// Each register's bit as the block found it.
+pub(super) const INTS_AT_ENTRY: [IntBit; 8] = {
+    let mut ints = [CLEAR; 8];
+    let mut i = 0;
+    while i < 8 {
+        ints[i] = IntBit::ClearIf(1 << i);
+        i += 1;
+    }
+    ints
+};
 
 /// An x87 register's exact integer, as read to copy it.
 #[derive(Clone, Copy)]
 enum Exact {
     None,
     Known(V),
-    /// The shadow, which counts if the second value is not zero.
-    Maybe(V, V),
+    /// The shadow, which counts if `valid` is not zero.
+    Maybe { shadow: V, valid: V, bit: IntBit },
+}
+
+/// An instruction that does nothing if the exact-integer bits of `regs` (a mask of
+/// st(i)) were clear when its x86 block was entered.
+pub(super) struct IntOnly {
+    x86_block: BlockId,
+    block: BlockId,
+    inst: u32,
+    regs: u8,
 }
 
 fn sti(r: Register) -> u32 {
@@ -164,37 +188,56 @@ impl<'a> Lifter<'a> {
         self.copy(FPU_I64_VALID)
     }
 
+    /// The instruction just emitted only matters if one of `regs` held an exact
+    /// integer when the block was entered.
+    fn int_only(&mut self, regs: u8) {
+        self.int_only.push(IntOnly {
+            x86_block: self.x86_block,
+            block: self.cur,
+            inst: self.f.blocks[self.cur as usize].insts.len() as u32 - 1,
+            regs,
+        });
+    }
+
     /// Clears st(i)'s exact-integer bit unless it is known clear.
     fn clear_i64_valid(&mut self, i: u32) {
-        if self.x87_int[i as usize] != IntBit::Clear {
+        let bit = self.x87_int[i as usize];
+        if bit != CLEAR {
             let mask = self.i64_valid_mask();
             let keep = self.phys_clear(i);
             let next = self.bin(BinOp::I32And, mask, keep);
             self.emit_to(FPU_I64_VALID, Op::Copy(next));
-            self.x87_int[i as usize] = IntBit::Clear;
+            if let IntBit::ClearIf(regs) = bit {
+                self.int_only(regs);
+            }
+            self.x87_int[i as usize] = CLEAR;
         }
     }
 
     /// st(i)'s exact integer, if it holds one.
     fn exact(&mut self, i: u32) -> Exact {
         match self.x87_int[i as usize] {
-            IntBit::Clear => Exact::None,
+            CLEAR => Exact::None,
             IntBit::Set(v) => Exact::Known(v),
-            IntBit::Unknown => {
-                let (exact, valid) = self.read_i64_slot(i);
-                Exact::Maybe(exact, valid)
+            bit => {
+                let (shadow, valid) = self.read_i64_slot(i);
+                Exact::Maybe { shadow, valid, bit }
             }
         }
     }
 
     /// Gives st(i), which has just been written, its exact integer.
     fn set_exact(&mut self, i: u32, exact: Exact) {
-        let (value, valid) = match exact {
+        let (value, valid, state) = match exact {
             Exact::None => return self.clear_i64_valid(i),
-            Exact::Known(v) => (v, None),
-            Exact::Maybe(v, valid) => (v, Some(valid)),
+            Exact::Known(v) => (v, None, IntBit::Set(v)),
+            Exact::Maybe { shadow, valid, bit } => (shadow, Some(valid), bit),
         };
+        let old = self.x87_int[i as usize];
         self.set_i64_shadow(i, value);
+        if let IntBit::ClearIf(regs) = state {
+            self.int_only(regs);
+        }
         let mask = self.i64_valid_mask();
         let bit = self.phys_bit(i);
         let set = self.bin(BinOp::I32Or, mask, bit);
@@ -207,10 +250,10 @@ impl<'a> Lifter<'a> {
             }
         };
         self.emit_to(FPU_I64_VALID, Op::Copy(next));
-        self.x87_int[i as usize] = match valid {
-            None => IntBit::Set(value),
-            Some(_) => IntBit::Unknown,
-        };
+        if let (IntBit::ClearIf(regs), IntBit::ClearIf(old)) = (state, old) {
+            self.int_only(regs | old);
+        }
+        self.x87_int[i as usize] = state;
     }
 
     fn read_i64_slot(&mut self, i: u32) -> (V, V) {
@@ -230,7 +273,7 @@ impl<'a> Lifter<'a> {
         self.emit_to(FPU_TOP, Op::Copy(t));
         self.x87_stack.rotate_right(1);
         self.x87_int.rotate_right(1);
-        self.x87_int[0] = IntBit::Clear;
+        self.x87_int[0] = CLEAR;
         self.store_st(0, v);
         self.tag_update(true);
     }
@@ -422,7 +465,7 @@ impl<'a> Lifter<'a> {
                     let x = match self.exact(0) {
                         Exact::None => x,
                         Exact::Known(exact) => exact,
-                        Exact::Maybe(shadow, valid) => {
+                        Exact::Maybe { shadow, valid, .. } => {
                             let valid = self.bini(BinOp::I32Ne, valid, 0);
                             let back = self.un(UnOp::F64ConvertI64S, shadow);
                             let same = self.fbin(BinOp::F64Eq, back, v);
@@ -780,14 +823,18 @@ impl<'a> Lifter<'a> {
                 let b = self.st(sti(i.op1_register()));
                 let v = self.select(c, b, a);
                 let src = sti(i.op_register(i.op_count() - 1));
-                let clear = |l: &Self, i: u32| l.x87_int[i as usize] == IntBit::Clear;
-                let exact = if clear(self, 0) && clear(self, src) {
+                let bit = match (self.x87_int[0], self.x87_int[src as usize]) {
+                    (IntBit::ClearIf(a), IntBit::ClearIf(b)) => IntBit::ClearIf(a | b),
+                    _ => IntBit::Unknown,
+                };
+                let exact = if bit == CLEAR {
                     Exact::None
                 } else {
                     let (dst_exact, dst_valid) = self.read_i64_slot(0);
                     let (src_exact, src_valid) = self.read_i64_slot(src);
-                    let exact = self.select(c, src_exact, dst_exact);
-                    Exact::Maybe(exact, self.select(c, src_valid, dst_valid))
+                    let shadow = self.select(c, src_exact, dst_exact);
+                    let valid = self.select(c, src_valid, dst_valid);
+                    Exact::Maybe { shadow, valid, bit }
                 };
                 self.store_st(0, v);
                 self.set_exact(0, exact);
@@ -1177,5 +1224,54 @@ impl<'a> Lifter<'a> {
                 }
             }
         }
+    }
+}
+
+/// Drops the exact-integer work of registers that never hold one when their block is
+/// entered. A loop's blocks are lifted before what comes back to them is known, so
+/// they are lifted for any state and this follows the states around the loop. `ends`
+/// has the state at the end of each x86 block that passes one on.
+pub(super) fn drop_int_only(
+    f: &mut Function,
+    int_only: &[IntOnly],
+    ends: impl Fn(usize) -> Option<[IntBit; 8]>,
+) {
+    if int_only.is_empty() {
+        return;
+    }
+    // The registers known clear at each block's entry; at the function's, none.
+    let mut clear = vec![0xffu8; f.blocks.len()];
+    clear[0] = 0;
+    let mut work: Vec<usize> = (0..f.blocks.len()).rev().collect();
+    let mut queued = vec![true; f.blocks.len()];
+    while let Some(b) = work.pop() {
+        queued[b] = false;
+        let known = |bit: &IntBit| matches!(bit, IntBit::ClearIf(regs) if regs & !clear[b] == 0);
+        let end = ends(b).map_or(0, |ints| {
+            (0..8).fold(0, |mask, i| mask | (known(&ints[i]) as u8) << i)
+        });
+        for s in f.blocks[b].term.successors() {
+            let s = s as usize;
+            if clear[s] & !end != 0 {
+                clear[s] &= end;
+                if !std::mem::replace(&mut queued[s], true) {
+                    work.push(s);
+                }
+            }
+        }
+    }
+    let mut dead: Vec<(BlockId, u32)> = int_only
+        .iter()
+        .filter(|o| o.regs & !clear[o.x86_block as usize] == 0)
+        .map(|o| (o.block, o.inst))
+        .collect();
+    dead.sort_unstable();
+    for of_block in dead.chunk_by(|a, b| a.0 == b.0) {
+        let mut dead = of_block.iter().map(|d| d.1).peekable();
+        let mut i = 0;
+        f.blocks[of_block[0].0 as usize].insts.retain(|_| {
+            i += 1;
+            dead.next_if_eq(&(i - 1)).is_none()
+        });
     }
 }

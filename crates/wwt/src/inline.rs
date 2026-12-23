@@ -27,7 +27,7 @@ use crate::ir::*;
 use crate::opt::operands::{change_reads, change_term_reads};
 
 /// Callees up to this many IR instructions are inlined at every call site.
-const SMALL: usize = 150;
+const SMALL: usize = 130;
 /// Callees that make calls of their own, up to this many: what surrounds
 /// those still runs through the CPU struct, so a larger body only adds code.
 const SMALL_CALLING: usize = 50;
@@ -250,7 +250,7 @@ impl Shape {
         let few = sites as usize <= FEW_SITES;
         self.inlinable
             && if self.calls {
-                self.size <= SMALL_CALLING
+                self.size <= SMALL_CALLING && !crate::off("callinl")
             } else {
                 self.size <= SMALL || self.size <= MEDIUM && few
             }

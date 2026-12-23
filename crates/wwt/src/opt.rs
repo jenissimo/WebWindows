@@ -536,7 +536,7 @@ impl Scratch {
             // What it adds has one definition each.
             self.copies.defs.resize(f.vtypes.len(), 1);
         }
-        if !crate::off("bits") {
+        if !crate::off("bits") && (x87 || !crate::off("bitsx")) {
             bits::demanded_bits(f, &self.cfg, &self.copies.defs, &mut self.demand);
         }
         self.simplify(f, false);
@@ -547,7 +547,7 @@ impl Scratch {
         narrow::narrow(f, &mut self.defs);
         live::dce(f, &self.cfg, &mut self.live);
         let calls = |b: &Block| matches!(b.term, Term::Call { .. });
-        if x87 && f.blocks.iter().any(calls) {
+        if x87 && (crate::off("maskloc") || f.blocks.iter().any(calls)) {
             maskmem::masks_to_memory(f);
         }
         f.blocks.shrink_to_fit();
