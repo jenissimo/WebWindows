@@ -1,0 +1,33 @@
+name: Window drag check
+# Temporary branch, not for merging.
+on:
+  push:
+    branches: [bench/gui-drag]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  drag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: 3eadfb7, run: '51358530584' }
+          - { tag: 6d2bb1d, run: '51368376411' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: wine-build
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - run: |
+          zstd -dc wine-build.tar.zst | tar -xf -
+          npx --yes playwright@1 install --with-deps chromium
+          npm install --no-save playwright@1
+          node tools/bench/drag.mjs "$PWD" ${{ matrix.tag }} 8
