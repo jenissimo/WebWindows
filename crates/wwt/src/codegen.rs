@@ -1090,6 +1090,9 @@ struct FnGen<'g, 'a> {
     /// Inside a run emitted by `pc_region`: whether this copy rounds x87 results
     /// to 24 bits.
     pc_mode: Option<bool>,
+    /// A value being rounded, and whether it is a number (see
+    /// `round_significand24_simd`).
+    rounding: Option<(u32, u32)>,
 }
 
 impl<'g, 'a> FnGen<'g, 'a> {
@@ -1140,6 +1143,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             now: 0,
             block_start: 0,
             pc_mode: None,
+            rounding: None,
         };
         g.t.regs.assign(f, a.global());
         g.bound_values();
@@ -2364,6 +2368,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// exact when that result is a normal binary32 value or a signed zero; any other
     /// result takes the helper.
     fn round_significand24(&mut self, value: V) {
+        if !crate::off("r24") {
+            return self.round_significand24_simd(value);
+        }
         self.get(value);
         self.emit(W::F32DemoteF64);
         self.emit(W::F64PromoteF32);
@@ -2392,6 +2399,43 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::F32DemoteF64);
         self.emit(W::F64PromoteF32);
         self.emit(W::End);
+    }
+
+    /// The same on the bits, half to even: without a branch or a call, across
+    /// which the engine would keep no value in a floating-point register. NaN
+    /// passes through. A result below 2^-1022, of which binary64 has already
+    /// dropped bits, is rounded where the smallest normal number would be.
+    fn round_significand24_simd(&mut self, value: V) {
+        const DROPPED: i64 = (1 << 29) - 1;
+        let both = |c: i64| W::V128Const((c as i128) << 64 | c as i128);
+        let (x, number) = self.rounding.unwrap_or_else(|| {
+            let v = ValType::V128;
+            (self.new_local(v), self.new_local(v))
+        });
+        self.rounding = Some((x, number));
+        self.get(value);
+        self.emit(W::F64x2Splat);
+        self.emit(W::LocalTee(x));
+        // x + half + odd
+        self.emit(W::LocalGet(x));
+        self.emit(W::I32Const(29));
+        self.emit(W::I64x2ShrU);
+        self.emit(both(1));
+        self.emit(W::V128And);
+        self.emit(both(DROPPED >> 1));
+        self.emit(W::I64x2Add);
+        self.emit(W::LocalGet(x));
+        self.emit(W::LocalGet(x));
+        self.emit(W::F64x2Eq);
+        self.emit(W::LocalTee(number));
+        self.emit(W::V128And);
+        self.emit(W::I64x2Add);
+        // without the bits below
+        self.emit(both(DROPPED));
+        self.emit(W::LocalGet(number));
+        self.emit(W::V128And);
+        self.emit(W::V128AndNot);
+        self.emit(W::F64x2ExtractLane(0));
     }
 
     /// Finds upper bounds of single-definition temporaries (`Vreg::max`), in

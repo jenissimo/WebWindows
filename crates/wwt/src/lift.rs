@@ -156,9 +156,9 @@ struct Lifter<'a> {
     // The current IR block's logical x87 stack values. CPU memory is updated
     // eagerly so faults and dispatcher exits still see the architectural state.
     x87_stack: [Option<V>; 8],
-    /// Bit i: st(i)'s exact-integer bit is known clear in the current IR block, so
-    /// copies and integer stores of st(i) need no shadow. Rotates with `x87_stack`.
-    x87_clear: u8,
+    /// What is known in the current IR block about the registers' exact-integer
+    /// bits. Rotates with `x87_stack`.
+    x87_int: [fpu::IntBit; 8],
     cfg: &'a LiftConfig,
     src: &'a dyn CodeSource,
     disc: &'a Discovery,
@@ -401,7 +401,7 @@ pub(crate) fn lift_planned(
         f,
         cur: 0,
         x87_stack: [None; 8],
-        x87_clear: 0,
+        x87_int: [fpu::IntBit::Unknown; 8],
         cfg,
         src,
         disc,
@@ -413,21 +413,22 @@ pub(crate) fn lift_planned(
         unsupported: vec![],
     };
     // The x87 values at the end of each block that can pass them on.
-    let mut carried: Vec<Option<[Option<V>; 8]>> = vec![None; region.predecessors.len()];
+    let unknown = ([None; 8], [fpu::IntBit::Unknown; 8]);
+    let mut carried = vec![None; region.predecessors.len()];
     for (id, &b) in region.blocks.iter().enumerate() {
         let predecessor = region.predecessors.get(id);
         let passed_on = predecessor.and_then(|&p| *carried.get(p as usize)?);
-        l.x87_stack = passed_on.unwrap_or([None; 8]);
+        (l.x87_stack, l.x87_int) = passed_on.unwrap_or(unknown);
         l.lift_block(id as BlockId, b);
         if id < carried.len()
             && l.cur == id as BlockId
-            && l.x87_stack.iter().any(Option::is_some)
+            && (l.x87_stack, l.x87_int) != unknown
             && matches!(
                 l.f.blocks[l.cur as usize].term,
                 Term::Jump(_) | Term::Branch { .. }
             )
         {
-            carried[id] = Some(l.x87_stack);
+            carried[id] = Some((l.x87_stack, l.x87_int));
         }
     }
     (l.f, l.unsupported)
@@ -1275,7 +1276,6 @@ impl<'a> Lifter<'a> {
         self.eip = start;
         self.next = start;
         self.loaded_from = [None; 16];
-        self.x87_clear = 0;
         let mut x86 = self.disc.block(self.src, start);
         for i in x86.by_ref() {
             let i = &i;
@@ -1287,13 +1287,13 @@ impl<'a> Lifter<'a> {
             if !self.lift_inst(i) {
                 return;
             }
-            if self.x87_clear != 0 && !fpu::is_fpu(i) {
+            if self.x87_int != [fpu::IntBit::Unknown; 8] && !fpu::is_fpu(i) {
                 // MMX, EMMS and FXRSTOR redefine the exact-integer mask or TOP.
                 let redefines = |inst: &Inst| matches!(inst.dst, Some(FPU_I64_VALID | FPU_TOP));
                 if self.cur as usize != block
                     || self.f.blocks[block].insts[first_op..].iter().any(redefines)
                 {
-                    self.x87_clear = 0;
+                    self.x87_int = [fpu::IntBit::Unknown; 8];
                 }
             }
             if self.cfg.smc_deopt {

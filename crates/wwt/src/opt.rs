@@ -25,6 +25,7 @@ pub(crate) mod cfg;
 mod copies;
 mod fcmp;
 mod live;
+mod maskmem;
 mod memfwd;
 mod narrow;
 pub(crate) mod operands;
@@ -530,7 +531,7 @@ impl Scratch {
         }
         let seen = self.simplify(f, false);
         copies::propagate(f, &self.cfg, &mut self.copies, true);
-        if seen.f64_compares {
+        if seen.f64_compares && !crate::off("fcmp") {
             fcmp::fuse_fcmp(f, &mut self.branches);
             // What it adds has one definition each.
             self.copies.defs.resize(f.vtypes.len(), 1);
@@ -545,6 +546,10 @@ impl Scratch {
         narrow::fold_address_offsets(f, Some(&self.values), &mut self.defs);
         narrow::narrow(f, &mut self.defs);
         live::dce(f, &self.cfg, &mut self.live);
+        let calls = || f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. }));
+        if x87 && (crate::off("masks") || crate::off("maskcall") && calls()) {
+            maskmem::masks_to_memory(f);
+        }
         f.blocks.shrink_to_fit();
         f.vtypes.shrink_to_fit();
     }

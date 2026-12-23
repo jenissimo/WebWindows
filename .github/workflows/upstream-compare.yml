@@ -22,15 +22,6 @@ jobs:
       matrix:
         include:
           - { name: main, ref: 5c845c1b45659cfb5ed00a0da5d3870025c022f3 }
-          - { name: h1, ref: be0eaee }
-          - { name: h2, ref: 28c7378 }
-          - { name: h3, ref: a25e6c6 }
-          - { name: h4, ref: 5b65285 }
-          - { name: h5, ref: 93cab96 }
-          - { name: h6, ref: 923dbf2 }
-          - { name: h7, ref: adab26e }
-          - { name: h8, ref: 06be3a2 }
-          - { name: h9, ref: 514f466 }
           - { name: fork, ref: '' }
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +44,18 @@ jobs:
           path: wwt-${{ matrix.name }}.tgz
           retention-days: 7
 
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [wwt, wwt-testkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p ${{ matrix.package }} --no-fail-fast
+
   wine:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -70,10 +73,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [history, tune]
+        set: [masks, passes]
         what: [lua, sqlite, apibench, fpbench, coremark]
         include:
-          - { set: tune, what: sizes }
+          - { set: masks, what: sizes }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -104,35 +107,32 @@ jobs:
           off() { n=$((n + 1)); cp $B/fork/wwt $B/v$n; touch -d "@$((1700000000 + n))" $B/v$n
             V+=("$1=WWT=$B/v$n WWT_WASM=$B/fork/wwt_wasm.wasm WWT_OFF=$2"); }
           b main
-          if [ ${{ matrix.set }} = history ]; then
-            for h in h1 h2 h3 h4 h5 h6 h7 h8 h9; do if [ -d $B/$h ]; then b $h; fi; done
-            off fork latch
+          if [ ${{ matrix.set }} = masks ]; then
+            off old latch,r24
+            off base cw,inlbig
+            off maskcall cw,inlbig,maskcall
+            off masks cw,inlbig,masks
+          elif [ ${{ matrix.what }} = fpbench ]; then
+            for p in fcmp pc r24 trap; do off -$p cw,inlbig,maskcall,$p; done
           else
-            off fork latch
-            b fork; V[-1]="poll=${V[-1]#*=}"
-            off poll,cwcall cwcall
-            off poll,cw cw
-            off +inl cw,inl
-            off +inlcold cw,inlcold
-            off +inlbig cw,inlbig
-            if [ ${{ matrix.what }} = fpbench ]; then off +pc cw,pc; fi
+            for p in fcmp trap bits,mem inl; do off -$p cw,inlbig,maskcall,$p; done
           fi
           ab() { node tools/bench/ab.mjs "$@" "${V[@]}"; }
           case ${{ matrix.what }} in
-            lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 4' ;;
-            sqlite) mkdir -p /tmp/db; ab --rounds 9 --wine 'target/bench/suite-sqlite.exe --verify --size 50 /tmp/db/speedtest.db' ;;
-            apibench) ab --rounds 11 --wine 'target/bench/suite-apibench.exe 4' ;;
+            lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 2' ;;
+            sqlite) mkdir -p /tmp/db; ab --rounds 7 --wine 'target/bench/suite-sqlite.exe --verify --size 25 /tmp/db/speedtest.db' ;;
+            apibench) ab --rounds 9 --wine 'target/bench/suite-apibench.exe 2' ;;
             fpbench)
               mkdir -p target/bench
               i686-w64-mingw32-gcc -O2 -march=pentium -mfpmath=387 -fno-math-errno tools/bench/workloads/fpbench.c -o target/bench/fpbench.exe
               ab --rounds 9 --wine 'target/bench/fpbench.exe 2' ;;
-            coremark) ab --rounds 9 --iterations 30000 ;;
+            coremark) ab --rounds 9 --iterations 20000 ;;
             sizes)
               for d in kernelbase ntdll wined3d user32; do
                 f=$(find "$WINE_BUILD/dlls/$d" -path "*/i386-windows/$d.dll")
                 t() { "$1" translate "$f" -o /tmp/o.wasm --guest-limit-mb 1024 --mem-traps > /dev/null 2>&1; echo "$d $2 $(stat -c %s /tmp/o.wasm)"; }
                 t $B/main/wwt main; t $B/fork/wwt fork
-                for off in cw inl cw,inl cw,inlcold cw,inlbig; do WWT_OFF=$off t $B/fork/wwt no-$off; done
+                for off in cw,inl cw,inlbig cw,inlbig,maskcall cw,inlbig,masks; do WWT_OFF=$off t $B/fork/wwt no-$off; done
               done ;;
           esac 2>&1 | tee result.txt
           { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

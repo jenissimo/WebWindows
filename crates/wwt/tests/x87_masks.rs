@@ -45,15 +45,16 @@ const THREE_IN_THREE_OUT: &[u8] = &[
 #[test]
 fn a_blocks_pushes_and_pops_update_each_mask_once() {
     let f = translate(THREE_IN_THREE_OUT, true);
-    // One rotation each for the tag word and the exact-integer mask; the
-    // pushes' bits all cancel against the pops.
-    assert_eq!(rotates(&f), 2);
+    // One rotation for the tag word, whose bits cancel between the pushes and
+    // the pops. The exact-integer mask is not touched: an empty register's bit
+    // is clear, and so are these values'.
+    assert_eq!(rotates(&f), 1);
     assert_eq!(bits(&f), 0);
 }
 
 #[test]
 fn each_update_stays_when_the_accesses_between_them_can_fault() {
     let f = translate(THREE_IN_THREE_OUT, false);
-    assert_eq!(rotates(&f), 6);
+    assert_eq!(rotates(&f), 3);
     assert_eq!(bits(&f), 3);
 }
