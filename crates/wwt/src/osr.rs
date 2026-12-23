@@ -22,7 +22,8 @@ use crate::opt::Liveness;
 
 /// Back edges between re-entries.
 pub const PERIOD: u32 = 1 << 16;
-/// Back edges between looks at the thread's slice deadline.
+/// Back edges between looks at the thread's slice deadline. A function's
+/// first one looks too: code that keeps calling short loops must also yield.
 const POLL: u32 = 1 << 8;
 
 fn native(offset: u32) -> Mem {
@@ -130,23 +131,23 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     let polls = f.new_vreg(Ty::I32);
     let polls_left = f.new_vreg(Ty::I32);
     let resume = f.new_vreg(Ty::I32);
-    let period = f.new_vreg(Ty::I32);
+    let first = f.new_vreg(Ty::I32);
     f.blocks[0] = Block {
         addr: entry_addr,
         insts: vec![
             Inst {
-                dst: Some(period),
-                op: Op::Const(POLL as u64),
+                dst: Some(first),
+                op: Op::Const(1),
                 eip: entry_addr,
             },
             Inst {
                 dst: Some(counter),
-                op: Op::Copy(period),
+                op: Op::Copy(first),
                 eip: entry_addr,
             },
             Inst {
                 dst: Some(polls),
-                op: Op::Const((PERIOD / POLL) as u64),
+                op: Op::Const((PERIOD / POLL) as u64 + 1),
                 eip: entry_addr,
             },
             Inst {

@@ -901,8 +901,7 @@ function 0x404400:
     store8.native+0x60 [v931], v923
     v934 = const 0x1
     v935 = I32Shl v934, v927
-    v3070 = load1.native+0x5c [cpu]
-    v936 = I32Or v3070, v935
+    v936 = I32Or ftag, v935
     v938 = const 0xc
     v939 = I32Add eax, v938
     edi = v939
@@ -967,8 +966,7 @@ function 0x404400:
     v3011 = I32Rotl v3010, v1026
     v3012 = const 0xff
     v3013 = I32And v3011, v3012
-    v3071 = load1.native+0x5c [cpu]
-    v1035 = I32Or v3071, v3013
+    v1035 = I32Or ftag, v3013
     v1036 = I64ReinterpretF64 v1001
     v1037 = const 0x3f
     v1038 = I64ShrU v1036, v1037
@@ -1057,9 +1055,8 @@ function 0x404400:
     store2.trusted [v1146], v1144
     v3014 = const 0xfefefefe
     v3015 = I32Rotl v3014, v1121
-    v3072 = load1.native+0x5c [cpu]
-    v1151 = I32And v3072, v3015
-    store1.native+0x5c [cpu], v1151
+    v1151 = I32And ftag, v3015
+    ftag = v1151
     v1152 = const 0x1
     v1153 = I32Add v1121, v1152
     v1154 = const 0x7
@@ -1095,9 +1092,8 @@ function 0x404400:
     store2.trusted [v1189], v1187
     v3018 = const 0xfefefefe
     v3019 = I32Rotl v3018, v1164
-    v3074 = load1.native+0x5c [cpu]
-    v1194 = I32And v3074, v3019
-    store1.native+0x5c [cpu], v1194
+    v1194 = I32And ftag, v3019
+    ftag = v1194
     v1195 = const 0x1
     v1196 = I32Add v1164, v1195
     v1197 = const 0x7
@@ -1137,9 +1133,8 @@ function 0x404400:
     store2.trusted [v1236], v1234
     v3022 = const 0xfefefefe
     v3023 = I32Rotl v3022, v1211
-    v3076 = load1.native+0x5c [cpu]
-    v1241 = I32And v3076, v3023
-    store1.native+0x5c [cpu], v1241
+    v1241 = I32And ftag, v3023
+    ftag = v1241
     v1242 = const 0x1
     v1243 = I32Add v1211, v1242
     v1244 = const 0x7
@@ -1175,9 +1170,8 @@ function 0x404400:
     store2.trusted [v1279], v1277
     v3026 = const 0xfefefefe
     v3027 = I32Rotl v3026, v1254
-    v3078 = load1.native+0x5c [cpu]
-    v1284 = I32And v3078, v3027
-    store1.native+0x5c [cpu], v1284
+    v1284 = I32And ftag, v3027
+    ftag = v1284
     v1285 = const 0x1
     v1286 = I32Add v1254, v1285
     v1287 = const 0x7
@@ -1217,9 +1211,8 @@ function 0x404400:
     store2.trusted [v1326], v1324
     v3030 = const 0xfefefefe
     v3031 = I32Rotl v3030, v1301
-    v3080 = load1.native+0x5c [cpu]
-    v1331 = I32And v3080, v3031
-    store1.native+0x5c [cpu], v1331
+    v1331 = I32And ftag, v3031
+    ftag = v1331
     v1332 = const 0x1
     v1333 = I32Add v1301, v1332
     v1334 = const 0x7
@@ -1255,9 +1248,8 @@ function 0x404400:
     store2.trusted [v1369], v1367
     v3034 = const 0xfefefefe
     v3035 = I32Rotl v3034, v1344
-    v3082 = load1.native+0x5c [cpu]
-    v1374 = I32And v3082, v3035
-    store1.native+0x5c [cpu], v1374
+    v1374 = I32And ftag, v3035
+    ftag = v1374
     v1375 = const 0x1
     v1376 = I32Add v1344, v1375
     v1377 = const 0x7
@@ -1580,13 +1572,12 @@ function 0x404400:
   b100 @0x404dbd:
     v1679 = const 0xfffffffe
     v1680 = I32Rotl v1679, v927
-    v3084 = load1.native+0x240 [cpu]
-    v1681 = I32And v3084, v1680
-    store1.native+0x240 [cpu], v1681
+    v1681 = I32And fexact, v1680
+    fexact = v1681
     v3038 = const 0xfefefefe
     v3039 = I32Rotl v3038, v927
     v1686 = I32And v936, v3039
-    store1.native+0x5c [cpu], v1686
+    ftag = v1686
     v1687 = const 0x1
     v1688 = I32Add v927, v1687
     v1689 = const 0x7
@@ -1604,8 +1595,7 @@ function 0x404400:
     v1700 = load8.native+0x200 [v1699]
     v1703 = const 0x1
     v1704 = I32Shl v1703, v927
-    v3087 = load1.native+0x240 [cpu]
-    v1705 = I32And v3087, v1704
+    v1705 = I32And fexact, v1704
     v1706 = const 0x1
     v1707 = I32Sub v927, v1706
     v1708 = const 0x7
@@ -1620,10 +1610,10 @@ function 0x404400:
     store8.native+0x200 [v1722], v1700
     v1725 = const 0x1
     v1726 = I32Shl v1725, v1709
-    v1727 = I32Or v3087, v1726
+    v1727 = I32Or fexact, v1726
     v1729 = const 0xfffffffe
     v1730 = I32Rotl v1729, v1709
-    v1731 = I32And v3087, v1730
+    v1731 = I32And fexact, v1730
     v1732 = select v1705 ? v1727 : v1731
     v1734 = const 0xffffff88
     v1735 = I32Add ebp, v1734
@@ -1657,13 +1647,12 @@ function 0x404400:
     v1792 = I32And v1790, v1791
     v3050 = const 0x7e7e7e7e
     v3051 = I32Rotl v3050, v1792
-    v3088 = load1.native+0x240 [cpu]
-    v1810 = I32And v3088, v3051
-    store1.native+0x240 [cpu], v1810
+    v1810 = I32And fexact, v3051
+    fexact = v1810
     v3046 = const 0x7e7e7e7e
     v3047 = I32Rotl v3046, v1792
     v1815 = I32And v1035, v3047
-    store1.native+0x5c [cpu], v1815
+    ftag = v1815
     v1816 = const 0x1
     v1817 = I32Add v1792, v1816
     v1818 = const 0x7
@@ -1683,8 +1672,7 @@ function 0x404400:
     store2.trusted+0x8 [v1827], v1829
     v1834 = const 0xfffffffe
     v1835 = I32Rotl v1834, v1026
-    v3091 = load1.native+0x240 [cpu]
-    v1836 = I32And v3091, v1835
+    v1836 = I32And fexact, v1835
     v1842 = const 0x1
     v1843 = I32Add v1026, v1842
     v1847 = const 0xffffff68
@@ -2157,13 +2145,13 @@ function 0x404400:
     call 0x402830 ret=0x404e46 -> b162
   b142 @0x404cd8:
     v2337 = const 0xffffffbc
-    v2338 = I32Add v3138, v2337
+    v2338 = I32Add v3108, v2337
     ecx = v2338
     edx = eax
     eax = v1419
     v2341 = const 0x404ce4
     v2342 = const 0x4
-    v2343 = I32Sub v3143, v2342
+    v2343 = I32Sub v3113, v2342
     store4.trusted [v2343], v2341
     esp = v2343
     call 0x402830 ret=0x404ce4 -> b163
@@ -2308,11 +2296,11 @@ function 0x404400:
     v2471 = const 0xfffffffe
     v2472 = I32Rotl v2471, v1753
     v2473 = I32And v1744, v2472
-    store1.native+0x240 [cpu], v2473
+    fexact = v2473
     v3062 = const 0xfefefefe
     v3063 = I32Rotl v3062, v1753
     v2478 = I32And v1749, v3063
-    store1.native+0x5c [cpu], v2478
+    ftag = v2478
     v2479 = const 0x1
     v2480 = I32Add v1753, v2479
     v2481 = const 0x7
@@ -2345,11 +2333,11 @@ function 0x404400:
     v2508 = const 0xfffffffe
     v2509 = I32Rotl v2508, v1753
     v2510 = I32And v1744, v2509
-    store1.native+0x240 [cpu], v2510
+    fexact = v2510
     v2513 = const 0xfffffffe
     v2514 = I32Rotl v2513, v1753
     v2515 = I32And v1749, v2514
-    store1.native+0x5c [cpu], v2515
+    ftag = v2515
     v2516 = const 0x1
     v2517 = I32Add v1753, v2516
     v2518 = const 0x7
@@ -2376,11 +2364,11 @@ function 0x404400:
     v2554 = const 0xfffffffe
     v2555 = I32Rotl v2554, v2284
     v2556 = I32And v2275, v2555
-    store1.native+0x240 [cpu], v2556
+    fexact = v2556
     v3066 = const 0xfefefefe
     v3067 = I32Rotl v3066, v2284
     v2561 = I32And v2280, v3067
-    store1.native+0x5c [cpu], v2561
+    ftag = v2561
     v2562 = const 0x1
     v2563 = I32Add v2284, v2562
     v2564 = const 0x7
@@ -2413,11 +2401,11 @@ function 0x404400:
     v2591 = const 0xfffffffe
     v2592 = I32Rotl v2591, v2284
     v2593 = I32And v2275, v2592
-    store1.native+0x240 [cpu], v2593
+    fexact = v2593
     v2596 = const 0xfffffffe
     v2597 = I32Rotl v2596, v2284
     v2598 = I32And v2280, v2597
-    store1.native+0x5c [cpu], v2598
+    ftag = v2598
     v2599 = const 0x1
     v2600 = I32Add v2284, v2599
     v2601 = const 0x7
@@ -2637,56 +2625,56 @@ function 0x404400:
     ebx = v2885
     jump b181
   b188 @0x407760:
-    v3101 = const 0x4
-    v3102 = I32Sub v1989, v3101
-    store4.trusted [v3102], ebp
-    esp = v3102
+    v3071 = const 0x4
+    v3072 = I32Sub v1989, v3071
+    store4.trusted [v3072], ebp
+    esp = v3072
     eax = const 0x0
-    ebp = v3102
-    v3109 = load4.trusted+0xc [v3102]
-    edx = v3109
-    v3113 = load4.trusted+0x8 [v3102]
-    ecx = v3113
-    v3144 = const 0x0
-    v3145 = I32Ne v3109, v3144
-    br v3145 ? b189 : b190
+    ebp = v3072
+    v3079 = load4.trusted+0xc [v3072]
+    edx = v3079
+    v3083 = load4.trusted+0x8 [v3072]
+    ecx = v3083
+    v3114 = const 0x0
+    v3115 = I32Ne v3079, v3114
+    br v3115 ? b189 : b190
   b189 @0x40777f:
-    v3120 = const 0x1
-    v3121 = I32Shl eax, v3120
-    v3122 = I32Add v3113, v3121
-    v3123 = const 0x0
-    v3124 = load2 [v3122]
-    v3146 = I32Ne v3124, v3123
-    br v3146 ? b191 : b192
+    v3090 = const 0x1
+    v3091 = I32Shl eax, v3090
+    v3092 = I32Add v3083, v3091
+    v3093 = const 0x0
+    v3094 = load2 [v3092]
+    v3116 = I32Ne v3094, v3093
+    br v3116 ? b191 : b192
   b190 @0x40776f:
     jump b193
   b191 @0x407778:
-    v3129 = const 0x1
-    v3131 = I32Add eax, v3129
-    eax = v3131
-    v3134 = I32Sub v3109, v3131
+    v3099 = const 0x1
+    v3101 = I32Add eax, v3099
+    eax = v3101
+    v3104 = I32Sub v3079, v3101
     fk = const 0x203
-    fr = v3134
-    fa = v3109
-    fb = v3131
+    fr = v3104
+    fa = v3079
+    fb = v3101
     fc = const 0x0
-    v3147 = I32Eq v3109, v3131
-    br v3147 ? b193 : b189
+    v3117 = I32Eq v3079, v3101
+    br v3117 ? b193 : b189
   b192 @0x407786:
     edx = eax
     jump b193
   b193 @0x407788:
     eax = edx
-    v3138 = load4.trusted [v3102]
-    v3139 = const 0x4
-    v3140 = I32Add v3102, v3139
-    ebp = v3138
-    v3141 = load4.trusted+0x4 [v3102]
-    v3142 = const 0x4
-    v3143 = I32Add v3140, v3142
-    esp = v3143
-    v3148 = const 0x404cd8
-    v3149 = I32Eq v3141, v3148
-    br v3149 ? b142 : b194
+    v3108 = load4.trusted [v3072]
+    v3109 = const 0x4
+    v3110 = I32Add v3072, v3109
+    ebp = v3108
+    v3111 = load4.trusted+0x4 [v3072]
+    v3112 = const 0x4
+    v3113 = I32Add v3110, v3112
+    esp = v3113
+    v3118 = const 0x404cd8
+    v3119 = I32Eq v3111, v3118
+    br v3119 ? b142 : b194
   b194 @0x407788:
-    jmp v3141
+    jmp v3111

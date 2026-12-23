@@ -5,14 +5,24 @@
 //! interpreter's loop with a few floating-point cases pays for them at every
 //! call. Here a block reads a mask when it first needs it and stores each
 //! change; what the block knows of the masks still needs no memory.
+//!
+//! Code generation does this rather than the optimizer: a body inlined
+//! afterwards would keep the masks in registers.
 
-use super::operands::{change_reads, change_term_reads};
+use super::operands::{change_reads, change_term_reads, reads};
 use crate::ir::*;
 
 const MASKS: [V; 2] = [FPU_TAG, FPU_I64_VALID];
 
 fn mask(v: V) -> Option<usize> {
     MASKS.iter().position(|&m| m == v)
+}
+
+/// Whether `f` makes calls and uses the x87 stack.
+pub(crate) fn applies(f: &Function) -> bool {
+    let calls = |b: &Block| matches!(b.term, Term::Call { .. });
+    let x87 = |i: &Inst| reads(&i.op, &mut [0; 3]).contains(&FPU_TOP);
+    f.blocks.iter().any(calls) && f.blocks.iter().flat_map(|b| &b.insts).any(x87)
 }
 
 pub(crate) fn masks_to_memory(f: &mut Function) {

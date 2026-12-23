@@ -25,7 +25,7 @@ pub(crate) mod cfg;
 mod copies;
 mod fcmp;
 mod live;
-mod maskmem;
+pub(crate) mod maskmem;
 mod memfwd;
 mod narrow;
 pub(crate) mod operands;
@@ -544,10 +544,6 @@ impl Scratch {
         narrow::fold_address_offsets(f, Some(&self.values), &mut self.defs);
         narrow::narrow(f, &mut self.defs);
         live::dce(f, &self.cfg, &mut self.live);
-        let calls = |b: &Block| matches!(b.term, Term::Call { .. });
-        if x87 && f.blocks.iter().any(calls) {
-            maskmem::masks_to_memory(f);
-        }
         f.blocks.shrink_to_fit();
         f.vtypes.shrink_to_fit();
     }

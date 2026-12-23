@@ -728,6 +728,9 @@ impl<'a> ModuleGen<'a> {
             live,
             tables,
         } = scratch;
+        if opt::maskmem::applies(&f) {
+            opt::maskmem::masks_to_memory(f.to_mut());
+        }
         cfg.build_with_dominators(&f);
         // Where the optimizer kept the state a preemption check writes back.
         let lifted = Lifted {
@@ -2355,8 +2358,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// exponent. Through binary32 that takes two conversions, and is exact for
     /// results within its normal range. The others (zero too) are rounded on their
     /// bits, in place: around a call the engine would keep no value in a
-    /// floating-point register. A result below 2^-1022, of which binary64 has
-    /// already dropped bits, is rounded where the smallest normal number would be.
+    /// floating-point register. The bits of a result below 2^-1022 are an integer
+    /// times 2^-1074, which binary32 rounds as an integer.
     fn round_significand24(&mut self, value: V) {
         const DROPPED: i64 = (1 << 29) - 1;
         let (single, bits) = self
@@ -2376,9 +2379,30 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32GeU);
         self.emit(W::If(BlockType::Result(ValType::F64)));
         self.get(value);
-        self.get(value);
         self.emit(W::I64ReinterpretF64);
         self.emit(W::LocalTee(bits));
+        self.emit(W::I64Const(1));
+        self.emit(W::I64Shl);
+        self.emit(W::I64Clz);
+        // 11 to 62 zeros without the sign: no exponent, and not zero.
+        self.emit(W::I64Const(11));
+        self.emit(W::I64Sub);
+        self.emit(W::I64Const(52));
+        self.emit(W::I64LtU);
+        self.emit(W::If(BlockType::Result(ValType::F64)));
+        self.emit(W::LocalGet(bits));
+        self.emit(W::I64Const(1));
+        self.emit(W::I64Shl);
+        self.emit(W::F32ConvertI64S);
+        self.emit(W::I64TruncF32S);
+        self.emit(W::I64Const(1));
+        self.emit(W::I64ShrU);
+        self.emit(W::F64ReinterpretI64);
+        self.get(value);
+        self.emit(W::F64Copysign);
+        self.emit(W::Else);
+        self.get(value);
+        self.emit(W::LocalGet(bits));
         self.emit(W::LocalGet(bits));
         self.emit(W::I64Const(29));
         self.emit(W::I64ShrU);
@@ -2395,6 +2419,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.get(value);
         self.emit(W::F64Ne);
         self.emit(W::Select);
+        self.emit(W::End);
         self.emit(W::Else);
         self.emit(W::LocalGet(single));
         self.emit(W::F64PromoteF32);
