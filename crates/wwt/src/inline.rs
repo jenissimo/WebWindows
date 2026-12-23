@@ -54,7 +54,9 @@ fn returns(f: &Function) -> usize {
 /// Whether `f` can be inlined: every way out of it is a return or a fault,
 /// and every call comes back into it.
 fn is_inlinable(f: &Function) -> bool {
+    let leaf = crate::off("inl");
     f.blocks.iter().all(|b| {
+        !(leaf && matches!(b.term, Term::Call { .. })) &&
         matches!(
             b.term,
             Term::Jump(_)

@@ -1153,7 +1153,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
             g.smc_pending = g.new_local(ValType::I32);
         }
-        if m.cfg.smc_checks && (occurs.range_stores || occurs.stores && !g.smc_record) {
+        if !crate::off("cw") && m.cfg.smc_checks && (occurs.range_stores || occurs.stores && !g.smc_record) {
             g.code_writable_local = g.new_local(ValType::I32);
         }
         g.tmp_i32b = g.new_local(ValType::I32);

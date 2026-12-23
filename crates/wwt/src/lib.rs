@@ -11,6 +11,14 @@
 //! 6. [`codegen`] — structured WebAssembly with `wasm-encoder`.
 //! 7. [`translate`] — orchestration, module metadata and caching.
 
+/// Experiment: whether WWT_OFF names this pass.
+pub(crate) fn off(name: &str) -> bool {
+    static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| std::env::var("WWT_OFF").unwrap_or_default())
+        .split(',')
+        .any(|x| x == name)
+}
+
 pub mod abi;
 pub mod addr;
 pub mod builtin;

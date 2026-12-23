@@ -535,9 +535,11 @@ impl Scratch {
             // What it adds has one definition each.
             self.copies.defs.resize(f.vtypes.len(), 1);
         }
-        bits::demanded_bits(f, &self.cfg, &self.copies.defs, &mut self.demand);
+        if !crate::off("bits") {
+            bits::demanded_bits(f, &self.cfg, &self.copies.defs, &mut self.demand);
+        }
         self.simplify(f, false);
-        if memfwd::forward_memory(f, &self.values, &mut self.addresses) > 0 {
+        if !crate::off("mem") && memfwd::forward_memory(f, &self.values, &mut self.addresses) > 0 {
             self.simplify(f, false);
         }
         narrow::fold_address_offsets(f, Some(&self.values), &mut self.defs);

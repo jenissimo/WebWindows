@@ -57,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [lua, sqlite, apibench, coremark, translate]
+        what: [lua, sqlite, apibench, coremark, sizes]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,19 +69,35 @@ jobs:
           name: ab
       - run: tar -xzf ab.tgz && lscpu | grep -E 'Model name|^CPU\(s\)' && node --version
       - name: Build the workload
-        if: matrix.what != 'translate' && matrix.what != 'coremark'
+        if: matrix.what != 'translate' && matrix.what != 'coremark' && matrix.what != 'sizes'
         run: node tools/bench/suite.mjs --only ${{ matrix.what }} --rounds 1 --tiers wwt-wine
       - name: Compare
         run: |
           B=$PWD/target/ab
           M="WWT=$B/main/wwt WWT_WASM=$B/main/wwt_wasm.wasm"
           F="WWT=$B/fork/wwt WWT_WASM=$B/fork/wwt_wasm.wasm"
-          ab() { node tools/bench/ab.mjs "$@" "main=$M" "again=$M" "fork=$F"; }
+          # The translation cache goes by the translator file, so each variant has its own.
+          V=()
+          n=0
+          for off in inl mem cw bits inl,mem,cw,bits; do
+            n=$((n + 1)); cp $B/fork/wwt $B/v$n; touch -d "@$((1700000000 + n))" $B/v$n
+            V+=("no-$off=WWT=$B/v$n WWT_WASM=$B/fork/wwt_wasm.wasm WWT_OFF=$off")
+          done
+          ab() { node tools/bench/ab.mjs "$@" "main=$M" "fork=$F" "${V[@]}"; }
           case ${{ matrix.what }} in
             lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 4' ;;
             sqlite) mkdir -p /tmp/db; ab --rounds 9 --wine 'target/bench/suite-sqlite.exe --verify --size 50 /tmp/db/speedtest.db' ;;
             apibench) ab --rounds 11 --wine 'target/bench/suite-apibench.exe 4' ;;
-            coremark) ab --rounds 11 --iterations 30000 ;;
-            translate) bash tools/bench/compare/translate.sh "$B/main/wwt" "$B/fork/wwt" 3 ;;
+            coremark)
+              node tools/bench/coremark.mjs --build-only --tiers wwt || true
+              node tools/bench/ab.mjs --rounds 1 --iterations 30000 "main=$M" > /dev/null 2>&1
+              for b in main fork; do echo "== $b"; WWT=$B/$b/wwt WWT_WASM=$B/$b/wwt_wasm.wasm node runtime/node/run.mjs target/bench/coremark.it30000.exe 2>&1 | head -40; done ;;
+            sizes)
+              for d in kernelbase ntdll wined3d user32; do
+                f=$(find "$WINE_BUILD/dlls/$d" -path "*/i386-windows/$d.dll")
+                t() { "$1" translate "$f" -o /tmp/o.wasm --guest-limit-mb 1024 --mem-traps > /dev/null 2>&1; echo "$d $2 $(stat -c %s /tmp/o.wasm)"; }
+                t $B/main/wwt main; t $B/fork/wwt fork
+                for off in inl mem cw bits inl,mem inl,mem,cw,bits; do WWT_OFF=$off t $B/fork/wwt no-$off; done
+              done ;;
           esac 2>&1 | tee result.txt
           { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
