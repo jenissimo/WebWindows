@@ -1057,10 +1057,8 @@ function 0x404400:
     store2.trusted [v1146], v1144
     v3014 = const 0xfefefefe
     v3015 = I32Rotl v3014, v1121
-    v3016 = const 0xffffff00
-    v3017 = I32Or v3015, v3016
     v3072 = load1.native+0x5c [cpu]
-    v1151 = I32And v3072, v3017
+    v1151 = I32And v3072, v3015
     store1.native+0x5c [cpu], v1151
     v1152 = const 0x1
     v1153 = I32Add v1121, v1152
@@ -1097,10 +1095,8 @@ function 0x404400:
     store2.trusted [v1189], v1187
     v3018 = const 0xfefefefe
     v3019 = I32Rotl v3018, v1164
-    v3020 = const 0xffffff00
-    v3021 = I32Or v3019, v3020
     v3074 = load1.native+0x5c [cpu]
-    v1194 = I32And v3074, v3021
+    v1194 = I32And v3074, v3019
     store1.native+0x5c [cpu], v1194
     v1195 = const 0x1
     v1196 = I32Add v1164, v1195
@@ -1141,10 +1137,8 @@ function 0x404400:
     store2.trusted [v1236], v1234
     v3022 = const 0xfefefefe
     v3023 = I32Rotl v3022, v1211
-    v3024 = const 0xffffff00
-    v3025 = I32Or v3023, v3024
     v3076 = load1.native+0x5c [cpu]
-    v1241 = I32And v3076, v3025
+    v1241 = I32And v3076, v3023
     store1.native+0x5c [cpu], v1241
     v1242 = const 0x1
     v1243 = I32Add v1211, v1242
@@ -1181,10 +1175,8 @@ function 0x404400:
     store2.trusted [v1279], v1277
     v3026 = const 0xfefefefe
     v3027 = I32Rotl v3026, v1254
-    v3028 = const 0xffffff00
-    v3029 = I32Or v3027, v3028
     v3078 = load1.native+0x5c [cpu]
-    v1284 = I32And v3078, v3029
+    v1284 = I32And v3078, v3027
     store1.native+0x5c [cpu], v1284
     v1285 = const 0x1
     v1286 = I32Add v1254, v1285
@@ -1225,10 +1217,8 @@ function 0x404400:
     store2.trusted [v1326], v1324
     v3030 = const 0xfefefefe
     v3031 = I32Rotl v3030, v1301
-    v3032 = const 0xffffff00
-    v3033 = I32Or v3031, v3032
     v3080 = load1.native+0x5c [cpu]
-    v1331 = I32And v3080, v3033
+    v1331 = I32And v3080, v3031
     store1.native+0x5c [cpu], v1331
     v1332 = const 0x1
     v1333 = I32Add v1301, v1332
@@ -1265,10 +1255,8 @@ function 0x404400:
     store2.trusted [v1369], v1367
     v3034 = const 0xfefefefe
     v3035 = I32Rotl v3034, v1344
-    v3036 = const 0xffffff00
-    v3037 = I32Or v3035, v3036
     v3082 = load1.native+0x5c [cpu]
-    v1374 = I32And v3082, v3037
+    v1374 = I32And v3082, v3035
     store1.native+0x5c [cpu], v1374
     v1375 = const 0x1
     v1376 = I32Add v1344, v1375
@@ -1597,9 +1585,7 @@ function 0x404400:
     store1.native+0x240 [cpu], v1681
     v3038 = const 0xfefefefe
     v3039 = I32Rotl v3038, v927
-    v3040 = const 0xffffff00
-    v3041 = I32Or v3039, v3040
-    v1686 = I32And v936, v3041
+    v1686 = I32And v936, v3039
     store1.native+0x5c [cpu], v1686
     v1687 = const 0x1
     v1688 = I32Add v927, v1687
@@ -1650,9 +1636,7 @@ function 0x404400:
     v1744 = I32And v1732, v1743
     v3042 = const 0xfefefefe
     v3043 = I32Rotl v3042, v1709
-    v3044 = const 0xffffff00
-    v3045 = I32Or v3043, v3044
-    v1749 = I32And v936, v3045
+    v1749 = I32And v936, v3043
     v1750 = const 0x1
     v1751 = I32Add v1709, v1750
     v1752 = const 0x7
@@ -1673,16 +1657,12 @@ function 0x404400:
     v1792 = I32And v1790, v1791
     v3050 = const 0x7e7e7e7e
     v3051 = I32Rotl v3050, v1792
-    v3052 = const 0xffffff00
-    v3053 = I32Or v3051, v3052
     v3088 = load1.native+0x240 [cpu]
-    v1810 = I32And v3088, v3053
+    v1810 = I32And v3088, v3051
     store1.native+0x240 [cpu], v1810
     v3046 = const 0x7e7e7e7e
     v3047 = I32Rotl v3046, v1792
-    v3048 = const 0xffffff00
-    v3049 = I32Or v3047, v3048
-    v1815 = I32And v1035, v3049
+    v1815 = I32And v1035, v3047
     store1.native+0x5c [cpu], v1815
     v1816 = const 0x1
     v1817 = I32Add v1792, v1816
@@ -2125,9 +2105,7 @@ function 0x404400:
     v2275 = I32And v1836, v2274
     v3058 = const 0xfefefefe
     v3059 = I32Rotl v3058, v1857
-    v3060 = const 0xffffff00
-    v3061 = I32Or v3059, v3060
-    v2280 = I32And v1866, v3061
+    v2280 = I32And v1866, v3059
     v2281 = const 0x1
     v2282 = I32Add v1857, v2281
     v2283 = const 0x7
@@ -2333,9 +2311,7 @@ function 0x404400:
     store1.native+0x240 [cpu], v2473
     v3062 = const 0xfefefefe
     v3063 = I32Rotl v3062, v1753
-    v3064 = const 0xffffff00
-    v3065 = I32Or v3063, v3064
-    v2478 = I32And v1749, v3065
+    v2478 = I32And v1749, v3063
     store1.native+0x5c [cpu], v2478
     v2479 = const 0x1
     v2480 = I32Add v1753, v2479
@@ -2403,9 +2379,7 @@ function 0x404400:
     store1.native+0x240 [cpu], v2556
     v3066 = const 0xfefefefe
     v3067 = I32Rotl v3066, v2284
-    v3068 = const 0xffffff00
-    v3069 = I32Or v3067, v3068
-    v2561 = I32And v2280, v3069
+    v2561 = I32And v2280, v3067
     store1.native+0x5c [cpu], v2561
     v2562 = const 0x1
     v2563 = I32Add v2284, v2562

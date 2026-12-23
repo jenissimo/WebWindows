@@ -50,6 +50,9 @@ fn a_blocks_pushes_and_pops_update_each_mask_once() {
     // is clear, and so are these values'.
     assert_eq!(rotates(&f), 1);
     assert_eq!(bits(&f), 0);
+    // The masks have 8 bits, so the rotation has no others to spare.
+    let mut insts = f.blocks.iter().flat_map(|b| &b.insts);
+    assert!(!insts.any(|i| i.op == Op::Const(0xffff_ff00)));
 }
 
 #[test]
