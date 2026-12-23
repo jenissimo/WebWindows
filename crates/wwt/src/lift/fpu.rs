@@ -327,6 +327,9 @@ impl<'a> Lifter<'a> {
     /// Direct3D sets PC=00 for the titles it serves, and they compare fresh results with
     /// values they stored as float.
     fn set_st_rounded(&mut self, i: u32, r: V) {
+        if crate::off("pc") {
+            return self.set_st(i, r);
+        }
         let pc = self.bini(BinOp::I32And, FPU_CW, 0x300);
         let single = self.is_zero(pc);
         let out = self.emit(Ty::F64, Op::RoundPc { single, value: r });

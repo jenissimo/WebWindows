@@ -227,6 +227,7 @@ pub(crate) struct Shape {
     pub size: usize,
     returns: usize,
     inlinable: bool,
+    calls: bool,
 }
 
 impl Shape {
@@ -235,6 +236,7 @@ impl Shape {
             size: size(f),
             returns: returns(f),
             inlinable: is_inlinable(f),
+            calls: f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })),
         }
     }
 
@@ -242,6 +244,9 @@ impl Shape {
     /// the module.
     pub fn is_callee(&self, sites: u32) -> bool {
         let few = sites as usize <= FEW_SITES;
+        if self.calls && crate::off("inlbig") && self.size > SMALL / 3 {
+            return false;
+        }
         self.inlinable && (self.size <= SMALL || self.size <= MEDIUM && few)
     }
 
@@ -258,6 +263,7 @@ pub(crate) struct Callee {
     size: usize,
     /// How much a caller grows by it.
     inlined: usize,
+    calls: bool,
 }
 
 impl Callee {
@@ -266,8 +272,40 @@ impl Callee {
             index,
             size: shape.size,
             inlined: shape.size + RETURN_SIZE * shape.returns,
+            calls: shape.calls,
         }
     }
+}
+
+/// Which blocks of `f` are in a loop.
+fn in_loops(f: &Function) -> Vec<bool> {
+    let n = f.blocks.len();
+    let preds = f.predecessors();
+    let mut pos = vec![usize::MAX; n];
+    for (i, b) in f.rpo().into_iter().enumerate() {
+        pos[b as usize] = i;
+    }
+    let mut looping = vec![false; n];
+    for h in 0..n {
+        let mut work: Vec<BlockId> = vec![];
+        if pos[h] != usize::MAX {
+            let back = |p: &BlockId| pos[*p as usize] != usize::MAX && pos[*p as usize] >= pos[h];
+            work.extend(preds[h].iter().copied().filter(back));
+        }
+        if work.is_empty() {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        looping[h] = true;
+        while let Some(b) = work.pop() {
+            if pos[b as usize] != usize::MAX && !std::mem::replace(&mut body[b as usize], true) {
+                looping[b as usize] = true;
+                work.extend(preds[b as usize].iter().copied());
+            }
+        }
+    }
+    looping
 }
 
 /// The calls in `f`, of `size` instructions, to replace by the bodies of
@@ -280,8 +318,12 @@ pub(crate) fn choose(
 ) -> (Vec<(Call, usize)>, usize) {
     let mut calls = vec![];
     let mut total = size;
+    let looping = crate::off("inlcold").then(|| in_loops(f));
     for call in direct_calls(f).filter(|c| c.target != f.entry) {
         if let Some(g) = callee(call.target) {
+            if g.calls && looping.as_ref().is_some_and(|l| !l[call.block as usize]) {
+                continue;
+            }
             if total + g.size <= MAX_CALLER {
                 total += g.inlined;
                 calls.push((call, g.index));

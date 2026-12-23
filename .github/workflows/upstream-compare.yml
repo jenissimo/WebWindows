@@ -1,7 +1,8 @@
 name: Compare with upstream main
 
 # Temporary: this fork's translator against Glavin001/WebWindows main, with
-# upstream's own tools on upstream's runtime.
+# upstream's own tools on upstream's runtime. "history" measures points of the
+# fork's history, "tune" its passes one by one (WWT_OFF).
 on:
   push:
     branches: [bench/upstream-main]
@@ -13,51 +14,66 @@ env:
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  translator:
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          ref: 5c845c1b45659cfb5ed00a0da5d3870025c022f3
-          path: upstream
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Build both translators (in the background)
-        run: |
-          { for d in . upstream; do (cd "$d" && cargo build --locked --release -p wwt-cli \
-              && cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm) || exit 1; done; } > "$RUNNER_TEMP/rust.log" 2>&1 \
-            && echo 0 > "$RUNNER_TEMP/rust.status" || echo 1 > "$RUNNER_TEMP/rust.status" &
-      - uses: ./.github/actions/wine
-        with:
-          save: 'true'
-      - name: Wait for the translators
-        run: |
-          while [ ! -f "$RUNNER_TEMP/rust.status" ]; do sleep 1; done
-          tail -n 30 "$RUNNER_TEMP/rust.log"
-          exit "$(cat "$RUNNER_TEMP/rust.status")"
-      - run: |
-          W=wasm32-unknown-unknown/release-wasm
-          mkdir -p target/ab/main target/ab/fork
-          cp upstream/target/release/wwt "upstream/target/$W/wwt_wasm.wasm" target/ab/main/
-          cp target/release/wwt "target/$W/wwt_wasm.wasm" target/ab/fork/
-          tar -czf ab.tgz target/ab target/release/wwt target/$W/wwt_wasm.wasm target/$W/wwt_heap.wasm target/$W/wwt_strings.wasm
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ab
-          path: ab.tgz
-          retention-days: 7
-
-  compare:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        what: [lua, sqlite, apibench, coremark, sizes]
+        include:
+          - { name: main, ref: 5c845c1b45659cfb5ed00a0da5d3870025c022f3 }
+          - { name: h1, ref: be0eaee }
+          - { name: h2, ref: 28c7378 }
+          - { name: h3, ref: a25e6c6 }
+          - { name: h4, ref: 5b65285 }
+          - { name: h5, ref: 93cab96 }
+          - { name: h6, ref: 923dbf2 }
+          - { name: h7, ref: adab26e }
+          - { name: h8, ref: 06be3a2 }
+          - { name: h9, ref: 514f466 }
+          - { name: fork, ref: '' }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q --detach ${{ matrix.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: |
+          cargo build --locked --release -p wwt-cli
+          cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm
+          W=target/wasm32-unknown-unknown/release-wasm
+          mkdir -p out/${{ matrix.name }}
+          cp target/release/wwt $W/wwt_wasm.wasm $W/wwt_heap.wasm $W/wwt_strings.wasm out/${{ matrix.name }}/
+          tar -czf wwt-${{ matrix.name }}.tgz -C out ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wwt-${{ matrix.name }}
+          path: wwt-${{ matrix.name }}.tgz
+          retention-days: 7
+
+  wine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/wine
+        with:
+          save: 'true'
+
+  compare:
+    needs: [translator, wine]
+    if: ${{ !cancelled() && needs.wine.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [history, tune]
+        what: [lua, sqlite, apibench, fpbench, coremark]
+        include:
+          - { set: tune, what: sizes }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -66,38 +82,57 @@ jobs:
       - uses: ./.github/actions/wine
       - uses: actions/download-artifact@v4
         with:
-          name: ab
-      - run: tar -xzf ab.tgz && lscpu | grep -E 'Model name|^CPU\(s\)' && node --version
+          pattern: wwt-*
+          merge-multiple: true
+      - name: Unpack the translators
+        run: |
+          mkdir -p target/ab target/release target/wasm32-unknown-unknown/release-wasm
+          for f in wwt-*.tgz; do tar -xzf "$f" -C target/ab; done
+          cp target/ab/fork/wwt target/release/
+          cp target/ab/fork/*.wasm target/wasm32-unknown-unknown/release-wasm/
+          ls target/ab; lscpu | grep -E 'Model name|^CPU\(s\)'; node --version
       - name: Build the workload
-        if: matrix.what != 'translate' && matrix.what != 'coremark' && matrix.what != 'sizes'
+        if: contains('lua sqlite apibench', matrix.what)
         run: node tools/bench/suite.mjs --only ${{ matrix.what }} --rounds 1 --tiers wwt-wine
       - name: Compare
         run: |
           B=$PWD/target/ab
-          M="WWT=$B/main/wwt WWT_WASM=$B/main/wwt_wasm.wasm"
-          F="WWT=$B/fork/wwt WWT_WASM=$B/fork/wwt_wasm.wasm"
-          # The translation cache goes by the translator file, so each variant has its own.
           V=()
+          b() { V+=("$1=WWT=$B/$1/wwt WWT_WASM=$B/$1/wwt_wasm.wasm"); }
+          # The translation cache goes by the translator file, so each variant has its own.
           n=0
-          for off in inl mem cw bits inl,mem,cw,bits; do
-            n=$((n + 1)); cp $B/fork/wwt $B/v$n; touch -d "@$((1700000000 + n))" $B/v$n
-            V+=("no-$off=WWT=$B/v$n WWT_WASM=$B/fork/wwt_wasm.wasm WWT_OFF=$off")
-          done
-          ab() { node tools/bench/ab.mjs "$@" "main=$M" "fork=$F" "${V[@]}"; }
+          off() { n=$((n + 1)); cp $B/fork/wwt $B/v$n; touch -d "@$((1700000000 + n))" $B/v$n
+            V+=("$1=WWT=$B/v$n WWT_WASM=$B/fork/wwt_wasm.wasm WWT_OFF=$2"); }
+          b main
+          if [ ${{ matrix.set }} = history ]; then
+            for h in h1 h2 h3 h4 h5 h6 h7 h8 h9; do if [ -d $B/$h ]; then b $h; fi; done
+            off fork latch
+          else
+            off fork latch
+            b fork; V[-1]="poll=${V[-1]#*=}"
+            off poll,cwcall cwcall
+            off poll,cw cw
+            off +inl cw,inl
+            off +inlcold cw,inlcold
+            off +inlbig cw,inlbig
+            if [ ${{ matrix.what }} = fpbench ]; then off +pc cw,pc; fi
+          fi
+          ab() { node tools/bench/ab.mjs "$@" "${V[@]}"; }
           case ${{ matrix.what }} in
             lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 4' ;;
             sqlite) mkdir -p /tmp/db; ab --rounds 9 --wine 'target/bench/suite-sqlite.exe --verify --size 50 /tmp/db/speedtest.db' ;;
             apibench) ab --rounds 11 --wine 'target/bench/suite-apibench.exe 4' ;;
-            coremark)
-              node tools/bench/coremark.mjs --build-only --tiers wwt || true
-              node tools/bench/ab.mjs --rounds 1 --iterations 30000 "main=$M" > /dev/null 2>&1
-              for b in main fork; do echo "== $b"; WWT=$B/$b/wwt WWT_WASM=$B/$b/wwt_wasm.wasm node runtime/node/run.mjs target/bench/coremark.it30000.exe 2>&1 | head -40; done ;;
+            fpbench)
+              mkdir -p target/bench
+              i686-w64-mingw32-gcc -O2 -march=pentium -mfpmath=387 -fno-math-errno tools/bench/workloads/fpbench.c -o target/bench/fpbench.exe
+              ab --rounds 9 --wine 'target/bench/fpbench.exe 2' ;;
+            coremark) ab --rounds 9 --iterations 30000 ;;
             sizes)
               for d in kernelbase ntdll wined3d user32; do
                 f=$(find "$WINE_BUILD/dlls/$d" -path "*/i386-windows/$d.dll")
                 t() { "$1" translate "$f" -o /tmp/o.wasm --guest-limit-mb 1024 --mem-traps > /dev/null 2>&1; echo "$d $2 $(stat -c %s /tmp/o.wasm)"; }
                 t $B/main/wwt main; t $B/fork/wwt fork
-                for off in inl mem cw bits inl,mem inl,mem,cw,bits; do WWT_OFF=$off t $B/fork/wwt no-$off; done
+                for off in cw inl cw,inl cw,inlcold cw,inlbig; do WWT_OFF=$off t $B/fork/wwt no-$off; done
               done ;;
           esac 2>&1 | tee result.txt
           { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
