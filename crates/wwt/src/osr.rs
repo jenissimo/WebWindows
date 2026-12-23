@@ -22,6 +22,9 @@ use crate::opt::Liveness;
 
 /// Back edges between re-entries.
 pub const PERIOD: u32 = 1 << 16;
+/// Back edges between looks at the thread's slice deadline. A function's
+/// first one looks too: code that keeps calling short loops must also yield.
+const POLL: u32 = 1 << 8;
 
 fn native(offset: u32) -> Mem {
     Mem::native(4, offset)
@@ -125,19 +128,31 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         }
     }
     let counter = f.new_vreg(Ty::I32);
+    let polls = f.new_vreg(Ty::I32);
+    let polls_left = f.new_vreg(Ty::I32);
     let resume = f.new_vreg(Ty::I32);
-    let period = f.new_vreg(Ty::I32);
+    let first = f.new_vreg(Ty::I32);
     f.blocks[0] = Block {
         addr: entry_addr,
         insts: vec![
             Inst {
-                dst: Some(period),
-                op: Op::Const(PERIOD as u64),
+                dst: Some(first),
+                op: Op::Const(1),
                 eip: entry_addr,
             },
             Inst {
                 dst: Some(counter),
-                op: Op::Copy(period),
+                op: Op::Copy(first),
+                eip: entry_addr,
+            },
+            Inst {
+                dst: Some(polls),
+                op: Op::Const((PERIOD / POLL) as u64 + 1),
+                eip: entry_addr,
+            },
+            Inst {
+                dst: Some(polls_left),
+                op: Op::Copy(polls),
                 eip: entry_addr,
             },
             Inst {
@@ -208,8 +223,30 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     for (k, &h) in headers.iter().enumerate() {
         let addr = f.blocks[h as usize].addr;
         let latch = f.new_block(addr);
-        latches.push(latch);
         let exit = f.new_block(addr);
+        // When the counter runs out: look at the deadline, and re-enter
+        // every PERIOD back edges.
+        let slow = f.new_block(addr);
+        latches.push(slow);
+        let v: Vec<V> = (0..4).map(|_| f.new_vreg(Ty::I32)).collect();
+        let inst = |dst: V, op: Op| Inst {
+            dst: Some(dst),
+            op,
+            eip: addr,
+        };
+        f.blocks[slow as usize].insts = vec![
+            inst(v[0], Op::Const(1)),
+            inst(v[1], Op::Bin(BinOp::I32Sub, polls_left, v[0])),
+            inst(polls_left, Op::Copy(v[1])),
+            inst(v[2], Op::Const(POLL as u64)),
+            inst(counter, Op::Copy(v[2])),
+            inst(v[3], Op::Un(UnOp::I32Eqz, v[1])),
+        ];
+        f.blocks[slow as usize].term = Term::Branch {
+            cond: v[3],
+            t: exit,
+            f: h,
+        };
         let (one, dec, z, kc) = (
             f.new_vreg(Ty::I32),
             f.new_vreg(Ty::I32),
@@ -240,7 +277,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         ];
         f.blocks[latch as usize].term = Term::Branch {
             cond: z,
-            t: exit,
+            t: slow,
             f: h,
         };
         f.blocks[exit as usize].insts = vec![

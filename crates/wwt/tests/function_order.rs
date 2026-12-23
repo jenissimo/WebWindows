@@ -58,12 +58,9 @@ fn functions() -> Vec<(Function, Vec<String>)> {
     };
     let mut all = vec![
         (vec![BcdToBin, F64ToF80Lo], Term::Exit(entry(FUNCTIONS - 1))),
-        (vec![F64ToF80Lo, RoundSignificand24, BcdToBin], native_try),
+        (vec![F64ToF80Lo, F80ToF64, BcdToBin], native_try),
         (vec![], Term::Native("left")),
-        (
-            vec![BinToBcd, RoundSignificand24],
-            Term::Native("also_left"),
-        ),
+        (vec![BinToBcd, F80ToF64], Term::Native("also_left")),
     ];
     while all.len() < FUNCTIONS {
         let i = all.len();

@@ -235,7 +235,6 @@ impl Needs {
             }
             for (i, inst) in b.insts.iter().enumerate() {
                 match &inst.op {
-                    Op::RoundPc { .. } => needs.helper(Helper::RoundSignificand24),
                     Op::CallHelper(h, args) => {
                         if *h == Helper::EvalCond {
                             let cc = b.insts[..i].iter().rfind(|inst| inst.dst == Some(args[0]));
@@ -729,6 +728,9 @@ impl<'a> ModuleGen<'a> {
             live,
             tables,
         } = scratch;
+        if opt::maskmem::applies(&f) {
+            opt::maskmem::masks_to_memory(f.to_mut());
+        }
         cfg.build_with_dominators(&f);
         // Where the optimizer kept the state a preemption check writes back.
         let lifted = Lifted {
@@ -1063,9 +1065,6 @@ struct FnGen<'g, 'a> {
     smc_record: bool,
     /// The entry in `StoreSpans` of the current store.
     record_span: Option<(i32, i32)>,
-    /// `cpu.CODE_WRITABLE` as of the last time host code may have run, for
-    /// functions with guest stores (see `refresh_code_writable`).
-    code_writable_local: u32,
     tmp_i32b: u32,
     tmp_i64: u32,
     tmp_i64b: u32,
@@ -1090,6 +1089,8 @@ struct FnGen<'g, 'a> {
     /// Inside a run emitted by `pc_region`: whether this copy rounds x87 results
     /// to 24 bits.
     pc_mode: Option<bool>,
+    /// Scratch for `round_significand24`: a binary32 value and a value's bits.
+    rounding: Option<(u32, u32)>,
 }
 
 impl<'g, 'a> FnGen<'g, 'a> {
@@ -1125,7 +1126,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
             smc_pending: UNASSIGNED,
             smc_record: m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64,
             record_span: None,
-            code_writable_local: UNASSIGNED,
             tmp_i32b: 0,
             tmp_i64: 0,
             tmp_i64b: UNASSIGNED,
@@ -1140,6 +1140,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             now: 0,
             block_start: 0,
             pc_mode: None,
+            rounding: None,
         };
         g.t.regs.assign(f, a.global());
         g.bound_values();
@@ -1152,9 +1153,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         g.tmp_map = g.new_local(ValType::I32);
         if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
             g.smc_pending = g.new_local(ValType::I32);
-        }
-        if m.cfg.smc_checks && (occurs.range_stores || occurs.stores && !g.smc_record) {
-            g.code_writable_local = g.new_local(ValType::I32);
         }
         g.tmp_i32b = g.new_local(ValType::I32);
         g.tmp_i64 = g.new_local(ValType::I64);
@@ -1716,7 +1714,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
-        self.refresh_code_writable();
         if self.cfg.reducible {
             self.t.steps.push(BodyStep::Block(0));
             self.emit_body();
@@ -1871,7 +1868,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
         });
         self.emit(W::Return);
         self.emit(W::End);
-        self.refresh_code_writable();
         self.emit(W::End);
     }
 
@@ -2074,7 +2070,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.smc_poll(ret);
                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
                 self.reload(live);
-                self.refresh_code_writable();
                 self.do_branch(x, cont);
             }
             Term::Exit(addr) => {
@@ -2140,7 +2135,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(self.tmp_i32));
                 self.emit(W::Return);
                 self.emit(W::End);
-                self.refresh_code_writable();
                 self.do_branch(x, *fallback);
             }
             Term::None => self.emit(W::Unreachable),
@@ -2360,36 +2354,74 @@ impl<'g, 'a> FnGen<'g, 'a> {
         after
     }
 
-    /// `value` with its significand rounded to 24 bits. Rounding through binary32 is
-    /// exact when that result is a normal binary32 value or a signed zero; any other
-    /// result takes the helper.
+    /// `value` with its significand rounded to 24 bits, half to even, keeping its
+    /// exponent. Through binary32 that takes two conversions, and is exact for
+    /// results within its normal range. The others (zero too) are rounded on their
+    /// bits, in place: around a call the engine would keep no value in a
+    /// floating-point register. The bits of a result below 2^-1022 are an integer
+    /// times 2^-1074, which binary32 rounds as an integer.
     fn round_significand24(&mut self, value: V) {
+        const DROPPED: i64 = (1 << 29) - 1;
+        let (single, bits) = self
+            .rounding
+            .unwrap_or_else(|| (self.new_local(ValType::F32), self.new_local(ValType::I64)));
+        self.rounding = Some((single, bits));
         self.get(value);
         self.emit(W::F32DemoteF64);
-        self.emit(W::F64PromoteF32);
-        self.emit(W::I64ReinterpretF64);
-        self.emit(W::I64Const(32));
-        self.emit(W::I64ShrU);
-        self.emit(W::I32WrapI64);
-        self.emit(W::I32Const(0x7fff_ffff));
-        self.emit(W::I32And);
-        self.emit(W::I32Const(0x3810_0000));
+        self.emit(W::LocalTee(single));
+        self.emit(W::I32ReinterpretF32);
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Shl);
+        // 2^-126 itself may be what binary32 made of a smaller number.
+        self.emit(W::I32Const((1 << 24) + 2));
         self.emit(W::I32Sub);
-        self.emit(W::I32Const(0x0fe0_0000));
+        self.emit(W::I32Const(0xfdff_fffe_u32 as i32));
         self.emit(W::I32GeU);
-        self.get(value);
-        self.emit(W::I64ReinterpretF64);
-        self.emit(W::I64Const(1));
-        self.emit(W::I64Shl);
-        self.emit(W::I64Const(0));
-        self.emit(W::I64Ne);
-        self.emit(W::I32And);
         self.emit(W::If(BlockType::Result(ValType::F64)));
         self.get(value);
-        self.call_helper(Helper::RoundSignificand24);
+        self.emit(W::I64ReinterpretF64);
+        self.emit(W::LocalTee(bits));
+        self.emit(W::I64Const(1));
+        self.emit(W::I64Shl);
+        self.emit(W::I64Clz);
+        // 11 to 62 zeros without the sign: no exponent, and not zero.
+        self.emit(W::I64Const(11));
+        self.emit(W::I64Sub);
+        self.emit(W::I64Const(52));
+        self.emit(W::I64LtU);
+        self.emit(W::If(BlockType::Result(ValType::F64)));
+        self.emit(W::LocalGet(bits));
+        self.emit(W::I64Const(1));
+        self.emit(W::I64Shl);
+        self.emit(W::F32ConvertI64S);
+        self.emit(W::I64TruncF32S);
+        self.emit(W::I64Const(1));
+        self.emit(W::I64ShrU);
+        self.emit(W::F64ReinterpretI64);
+        self.get(value);
+        self.emit(W::F64Copysign);
         self.emit(W::Else);
         self.get(value);
-        self.emit(W::F32DemoteF64);
+        self.emit(W::LocalGet(bits));
+        self.emit(W::LocalGet(bits));
+        self.emit(W::I64Const(29));
+        self.emit(W::I64ShrU);
+        self.emit(W::I64Const(1));
+        self.emit(W::I64And);
+        self.emit(W::I64Const(DROPPED >> 1));
+        self.emit(W::I64Add);
+        self.emit(W::I64Add);
+        self.emit(W::I64Const(!DROPPED));
+        self.emit(W::I64And);
+        self.emit(W::F64ReinterpretI64);
+        // NaN passes through.
+        self.get(value);
+        self.get(value);
+        self.emit(W::F64Ne);
+        self.emit(W::Select);
+        self.emit(W::End);
+        self.emit(W::Else);
+        self.emit(W::LocalGet(single));
         self.emit(W::F64PromoteF32);
         self.emit(W::End);
     }
@@ -2892,26 +2924,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Pushes `cpu.CODE_WRITABLE`.
     fn code_writable(&mut self) {
-        if self.code_writable_local != UNASSIGNED {
-            self.emit(W::LocalGet(self.code_writable_local));
-            return;
-        }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::CODE_WRITABLE, 2)));
-    }
-
-    /// Re-reads `cpu.CODE_WRITABLE` into its local. Only the host changes
-    /// it, and host code runs within a function only where the function
-    /// waits for it (calls, preemption checks, natives, code-write
-    /// barriers); everywhere else the guest's stores test the local,
-    /// which the engine keeps in a register instead of reloading it around
-    /// every store that might alias the CPU struct.
-    fn refresh_code_writable(&mut self) {
-        if self.code_writable_local != UNASSIGNED {
-            self.emit(W::LocalGet(0));
-            self.emit(W::I32Load(memarg(cpu::CODE_WRITABLE, 2)));
-            self.emit(W::LocalSet(self.code_writable_local));
-        }
     }
 
     /// The store-map path of a 32-bit store: one lookup; pages that need
@@ -3360,7 +3374,6 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(self.tmp_i32));
                 self.emit(W::Return);
                 self.emit(W::End);
-                self.refresh_code_writable();
                 self.emit(W::End);
             }
             Op::StoreIf {

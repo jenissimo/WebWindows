@@ -25,6 +25,7 @@ pub(crate) mod cfg;
 mod copies;
 mod fcmp;
 mod live;
+pub(crate) mod maskmem;
 mod memfwd;
 mod narrow;
 pub(crate) mod operands;

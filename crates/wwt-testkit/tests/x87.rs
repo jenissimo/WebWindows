@@ -1,0 +1,137 @@
+//! The x87 tag word across an inlined call, and results rounded to 24 bits.
+
+use wwt::ir::Function;
+use wwt::translate::translate_snippet;
+use wwt_testkit::case::{hex, Case};
+use wwt_testkit::exec::{Executor, Run};
+use wwt_testkit::layout::*;
+
+const A: u32 = MEM_BASE + 0x40;
+
+type Translated = (Function, Vec<(u64, String)>);
+
+/// The 64 bytes at `A` after running `code` (ending in `ret`) on them with ecx = A.
+fn run(
+    code: &[u8],
+    data: &[u8],
+    translate: impl Fn(&[u8], u64, &wwt::Config) -> Translated,
+) -> Vec<u8> {
+    let mut before = data.to_vec();
+    before.resize(64, 0);
+    let mut mem_patch = vec![(STACK - MEM_BASE, RET_TGT)];
+    for (i, word) in before.chunks(4).enumerate() {
+        let word = u32::from_le_bytes(word.try_into().unwrap());
+        mem_patch.push((A - MEM_BASE + 4 * i as u32, word));
+    }
+    let case = Case {
+        form: "sequence".into(),
+        code: hex(code),
+        x64: false,
+        regs: [0, A, 0, 0, STACK, 0, 0, 0].map(u64::from).to_vec(),
+        eflags: 0x202,
+        mem_seed: 7,
+        mem_patch,
+        fx: None,
+    };
+    let mut traps = wwt::Config::default();
+    traps.codegen.mem_traps = true;
+    let exec = Executor::new().unwrap();
+    let mut results = vec![];
+    for cfg in [wwt::Config::default(), traps, wwt::Config::fast()] {
+        let cases = std::slice::from_ref(&case);
+        let Some(Run::Ok(out)) = exec.run_as(cases, &cfg, &translate).unwrap().pop() else {
+            panic!("unsupported");
+        };
+        assert_eq!((out.fault.as_str(), out.eip), ("", RET_TGT));
+        let mut after = before.clone();
+        for (offset, byte) in out.mem {
+            if let Some(b) = after.get_mut(offset.wrapping_sub(A - MEM_BASE) as usize) {
+                *b = byte;
+            }
+        }
+        results.push(after);
+    }
+    let after = results.pop().unwrap();
+    assert_eq!(results, [after.clone(), after.clone()]);
+    after
+}
+
+#[test]
+fn an_inlined_push_marks_its_register_next_to_the_callers() {
+    // fld1; call inner; fnstenv [ecx]; ret; inner: fld1; ret
+    const INNER: usize = 10;
+    let code = [
+        0xd9, 0xe8, 0xe8, 3, 0, 0, 0, 0xd9, 0x31, 0xc3, //
+        0xd9, 0xe8, 0xc3,
+    ];
+    let translate = |code: &[u8], base: u64, cfg: &wwt::Config| {
+        let (caller, unsupported) = translate_snippet(code, base, cfg);
+        let (inner, _) = translate_snippet(&code[INNER..], base + INNER as u64, cfg);
+        let mut funcs = [caller, inner];
+        assert_eq!(wwt::inline::inline_calls(&mut funcs), [0]);
+        let [mut caller, _] = funcs;
+        wwt::opt::optimize(&mut caller, cfg.opt_level);
+        (caller, unsupported)
+    };
+    let env = run(&code, &[], translate);
+    // The two top registers hold values.
+    assert_eq!(u16::from_le_bytes([env[8], env[9]]), 0x0fff);
+}
+
+/// `v` with a significand of 24 bits, half to even.
+fn round24(v: f64) -> f64 {
+    let bits = v.to_bits();
+    let (sign, exponent) = (bits & 1 << 63, (bits >> 52) & 0x7ff);
+    let mut m = bits & ((1 << 52) - 1);
+    if exponent != 0 {
+        m |= 1 << 52;
+    }
+    let drop = (64 - m.leading_zeros()).saturating_sub(24);
+    let (unit, rest) = (1u64 << drop, m & ((1 << drop) - 1));
+    m -= rest;
+    if 2 * rest > unit || 2 * rest == unit && m & unit != 0 {
+        m += unit;
+    }
+    // Adding the significand to the exponent carries into it.
+    let magnitude = match exponent {
+        0 => m,
+        e => (e << 52) + (m - (1 << 52)),
+    };
+    f64::from_bits(sign | magnitude)
+}
+
+#[test]
+fn products_keep_24_bits_at_every_magnitude() {
+    // fldcw [ecx]; fld qword [ecx+8]; fmul qword [ecx+16]; fstp qword [ecx+24]; ret
+    let code = [
+        0xd9, 0x29, 0xdd, 0x41, 0x08, 0xdc, 0x49, 0x10, 0xdd, 0x59, 0x18, 0xc3,
+    ];
+    let mut values = vec![
+        (0.0, 5.0),
+        (-0.0, 5.0),
+        (f64::MIN_POSITIVE, 1.0),
+        (f64::MIN_POSITIVE, -0.999_999_999),
+        (f64::from_bits(1), 1.0),
+        (f64::from_bits(0x1ff_ffff), 1.0),
+        (f64::from_bits(0x100_0001), -1.0),
+        (f64::MAX, 1.0),
+        (f64::INFINITY, -1.0),
+    ];
+    for exponent in [
+        -1074, -1060, -1050, -1049, -1030, -1023, -1022, -1000, -150, -127, -126, 0, 127, 1023,
+    ] {
+        values.push((
+            2f64.powi(exponent / 2),
+            2f64.powi(exponent - exponent / 2) * 1.234_567_891_2,
+        ));
+    }
+    for (a, b) in values {
+        let mut data = vec![0x7f, 0, 0, 0, 0, 0, 0, 0];
+        data.extend(a.to_le_bytes());
+        data.extend(b.to_le_bytes());
+        let after = run(&code, &data, translate_snippet);
+        let got = u64::from_le_bytes(after[24..32].try_into().unwrap());
+        let want = round24(a * b).to_bits();
+        assert_eq!(got, want, "{a:e} * {b:e}: {got:#x}, not {want:#x}");
+    }
+}

@@ -107,6 +107,16 @@ impl Executor {
     /// Translates and runs a batch of cases. The cases must all be 32-bit
     /// or all x86-64; the translator's mode follows them.
     pub fn run(&self, cases: &[Case], cfg: &wwt::Config) -> Result<Vec<Run>> {
+        self.run_as(cases, cfg, wwt::translate::translate_snippet)
+    }
+
+    /// The same with `translate` in the place of `translate_snippet`.
+    pub fn run_as(
+        &self,
+        cases: &[Case],
+        cfg: &wwt::Config,
+        translate: impl Fn(&[u8], u64, &wwt::Config) -> (wwt::ir::Function, Vec<(u64, String)>),
+    ) -> Result<Vec<Run>> {
         let x64 = cases.first().is_some_and(|c| c.x64);
         if cases.iter().any(|c| c.x64 != x64) {
             bail!("a batch mixes 32-bit and 64-bit cases");
@@ -127,8 +137,7 @@ impl Executor {
         let mut slot = vec![None; cases.len()];
         let mut results: Vec<Option<Run>> = (0..cases.len()).map(|_| None).collect();
         for (i, c) in cases.iter().enumerate() {
-            let (f, unsupported) =
-                wwt::translate::translate_snippet(&c.code_bytes(), INS as u64, cfg);
+            let (f, unsupported) = translate(&c.code_bytes(), INS as u64, cfg);
             if let Some((_, why)) = unsupported.first() {
                 results[i] = Some(Run::Unsupported(why.clone()));
                 continue;
