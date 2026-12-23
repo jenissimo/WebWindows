@@ -1,0 +1,87 @@
+name: Compare with upstream main
+
+# Temporary: this fork's translator against Glavin001/WebWindows main, with
+# upstream's own tools on upstream's runtime.
+on:
+  push:
+    branches: [bench/upstream-main]
+
+permissions:
+  contents: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 5c845c1b45659cfb5ed00a0da5d3870025c022f3
+          path: upstream
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build both translators (in the background)
+        run: |
+          { for d in . upstream; do (cd "$d" && cargo build --locked --release -p wwt-cli \
+              && cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm) || exit 1; done; } > "$RUNNER_TEMP/rust.log" 2>&1 \
+            && echo 0 > "$RUNNER_TEMP/rust.status" || echo 1 > "$RUNNER_TEMP/rust.status" &
+      - uses: ./.github/actions/wine
+        with:
+          save: 'true'
+      - name: Wait for the translators
+        run: |
+          while [ ! -f "$RUNNER_TEMP/rust.status" ]; do sleep 1; done
+          tail -n 30 "$RUNNER_TEMP/rust.log"
+          exit "$(cat "$RUNNER_TEMP/rust.status")"
+      - run: |
+          W=wasm32-unknown-unknown/release-wasm
+          mkdir -p target/ab/main target/ab/fork
+          cp upstream/target/release/wwt "upstream/target/$W/wwt_wasm.wasm" target/ab/main/
+          cp target/release/wwt "target/$W/wwt_wasm.wasm" target/ab/fork/
+          tar -czf ab.tgz target/ab target/release/wwt target/$W/wwt_wasm.wasm target/$W/wwt_heap.wasm target/$W/wwt_strings.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab
+          path: ab.tgz
+          retention-days: 7
+
+  compare:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [lua, sqlite, apibench, coremark, translate]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/wine
+      - uses: actions/download-artifact@v4
+        with:
+          name: ab
+      - run: tar -xzf ab.tgz && lscpu | grep -E 'Model name|^CPU\(s\)' && node --version
+      - name: Build the workload
+        if: matrix.what != 'translate' && matrix.what != 'coremark'
+        run: node tools/bench/suite.mjs --only ${{ matrix.what }} --rounds 1 --tiers wwt-wine
+      - name: Compare
+        run: |
+          B=$PWD/target/ab
+          M="WWT=$B/main/wwt WWT_WASM=$B/main/wwt_wasm.wasm"
+          F="WWT=$B/fork/wwt WWT_WASM=$B/fork/wwt_wasm.wasm"
+          ab() { node tools/bench/ab.mjs "$@" "main=$M" "again=$M" "fork=$F"; }
+          case ${{ matrix.what }} in
+            lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 4' ;;
+            sqlite) mkdir -p /tmp/db; ab --rounds 9 --wine 'target/bench/suite-sqlite.exe --verify --size 50 /tmp/db/speedtest.db' ;;
+            apibench) ab --rounds 11 --wine 'target/bench/suite-apibench.exe 4' ;;
+            coremark) ab --rounds 11 --iterations 30000 ;;
+            translate) bash tools/bench/compare/translate.sh "$B/main/wwt" "$B/fork/wwt" 3 ;;
+          esac 2>&1 | tee result.txt
+          { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

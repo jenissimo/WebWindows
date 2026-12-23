@@ -23,7 +23,7 @@ function limitFlags(guestLimit) {
 
 export class FastTranslator {
   static async load(bytes) {
-    const { instance } = await WebAssembly.instantiate(bytes, {});
+    const { instance } = await WebAssembly.instantiate(bytes, { bottleship: { pe_progress() {} } });
     return new FastTranslator(instance.exports);
   }
 

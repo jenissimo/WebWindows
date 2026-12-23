@@ -5,7 +5,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, bench/upstream-main]
 
 # A new push to a pull request cancels the tests of its run that is still
 # going (each test job's concurrency group), but not the build and the

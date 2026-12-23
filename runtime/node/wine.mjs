@@ -442,7 +442,7 @@ if (useUnix) {
   if (unixTrace) unix.setTrace(unixTrace);
 }
 // Fast mode: code the ahead-of-time pass missed is translated when reached.
-const tw = join(root, 'target/wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm');
+const tw = process.env.WWT_WASM ?? join(root, 'target/wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm');
 if (existsSync(tw)) {
   fastTranslator = await FastTranslator.load(readFileSync(tw));
   enableFastMode(machine, fastTranslator, {
