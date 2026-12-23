@@ -21,11 +21,12 @@ const ALL: u32 = u32::MAX;
 
 /// Every bit up to the highest of `d`: what an add, subtract or multiply
 /// needs of its operands for those bits of its result.
-fn low_closure(d: u32) -> u32 {
+fn low_closure(d: impl Into<u64>) -> u32 {
+    let d = d.into();
     if d == 0 {
         0
     } else {
-        ALL >> d.leading_zeros()
+        (u64::MAX >> d.leading_zeros()) as u32
     }
 }
 
@@ -90,6 +91,9 @@ fn facts(f: &Function, cfg: &Cfg, defs: &[u8], out: &mut Demand) -> bool {
     let (facts, def) = (&mut out.facts, &mut out.def);
     reset(facts, f.vtypes.len(), unknown);
     reset(def, f.vtypes.len(), (0, 0));
+    for (state, ones) in [(FPU_TOP, 7), (FPU_TAG, 0xff), (FPU_I64_VALID, 0xff)] {
+        facts[state as usize].ones = ones;
+    }
     let mut reducible = false;
     for &b in &cfg.order {
         for (k, i) in f.blocks[b as usize].insts.iter().enumerate() {
@@ -115,7 +119,12 @@ fn facts(f: &Function, cfg: &Cfg, defs: &[u8], out: &mut Demand) -> bool {
                 Op::Copy(a) => p(*a),
                 Op::Bin(BinOp::I32And, a, b) => p(*a) & p(*b),
                 Op::Bin(BinOp::I32Or | BinOp::I32Xor, a, b) => p(*a) | p(*b),
-                Op::Bin(BinOp::I32Shl, a, b) => k(*b).map_or(ALL, |s| p(*a) << (s & 31)),
+                Op::Bin(BinOp::I32Shl, a, b) => match k(*b) {
+                    Some(s) => p(*a) << (s & 31),
+                    // `1 << top`: by at most the largest amount.
+                    None if p(*b) < 32 => low_closure((p(*a) as u64) << p(*b)),
+                    None => ALL,
+                },
                 Op::Bin(BinOp::I32ShrU, a, b) => k(*b).map_or(ALL, |s| p(*a) >> (s & 31)),
                 Op::Bin(BinOp::I32Rotl, a, b) => k(*b).map_or(ALL, |s| p(*a).rotate_left(s & 31)),
                 Op::Bin(op, ..) if is_bool(*op) => 1,
@@ -151,11 +160,17 @@ fn reduced(op: &Op, d: u32, facts: &[Fact]) -> Option<V> {
 /// `d` of its 32-bit result are read.
 fn operand_demand(op: &Op, d: u32, facts: &[Fact], mut read: impl FnMut(V, u32)) {
     let k = |v: V| facts[v as usize].konst();
+    let p = |v: V| facts[v as usize].ones;
     match *op {
         Op::Copy(a) => read(a, d),
+        // Nothing reads what one operand has where the other is zero. The zero is
+        // then read itself, so only one of them can go by the other; a constant is
+        // the one that stays.
         Op::Bin(BinOp::I32And, a, b) => {
-            read(a, k(b).map_or(d, |c| d & c));
-            read(b, k(a).map_or(d, |c| d & c));
+            let by_b = k(b).is_some() || k(a).is_none() && p(a) == ALL;
+            let (a, b) = if by_b { (a, b) } else { (b, a) };
+            read(a, d & p(b));
+            read(b, d);
         }
         Op::Bin(BinOp::I32Or | BinOp::I32Xor, a, b) => {
             read(a, d);

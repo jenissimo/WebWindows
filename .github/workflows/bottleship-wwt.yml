@@ -34,7 +34,7 @@ jobs:
         run: |
           cargo test --locked -p wwt -p wwt-wasm
           cargo test --locked -p wwt --features call-samples --test event_counters
-          cargo test --locked -p wwt-testkit --test mem_forward --test instructions
+          cargo test --locked -p wwt-testkit --test mem_forward --test instructions --test x87
       - name: Build the BottleShip provider
         run: cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm
       - name: Check out the pinned BottleShip host
@@ -55,6 +55,7 @@ jobs:
           cp ../.github/rep-fill.test.ts tools/tests/wwt-rep-fill.test.ts
           bun test tools/tests/wwt-rep-fill.test.ts
           bun test tools/tests/pe-aot-native-progress.test.ts \
+            tools/tests/wwt-abi11-default.test.ts \
             tools/tests/wwt-fast-smc.test.ts \
             tools/tests/wwt-instruction-coverage.test.ts \
             tools/tests/wwt-x87-guard.test.ts

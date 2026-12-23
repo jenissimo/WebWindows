@@ -107,7 +107,7 @@ impl<'a> Lifter<'a> {
 
     /// Marks the x87 unit as in MMX mode: top 0, all registers valid.
     fn mmx_touch(&mut self) {
-        self.x87_clear = 0;
+        self.x87_int = [super::fpu::IntBit::Unknown; 8];
         self.emit_to(FPU_TOP, Op::Const(0));
         let t = self.c32(0xff);
         self.emit_to(FPU_TAG, Op::Copy(t));
@@ -1043,7 +1043,7 @@ impl<'a> Lifter<'a> {
                 self.vdst(i, r);
             }
             M::Emms => {
-                self.x87_clear = 0;
+                self.x87_int = [super::fpu::IntBit::Unknown; 8];
                 let z = self.c32(0);
                 self.emit_to(FPU_TAG, Op::Copy(z));
                 self.emit_to(FPU_I64_VALID, Op::Copy(z));
@@ -1279,7 +1279,7 @@ impl<'a> Lifter<'a> {
             let mx = self.load(p, 4, sp);
             self.emit_to(MXCSR, Op::Copy(mx));
             // TOP was just redefined: nothing is known about the registers' exact bits.
-            self.x87_clear = 0;
+            self.x87_int = [super::fpu::IntBit::Unknown; 8];
             for r in 0..8u32 {
                 let p = at(self, 32 + r * 16);
                 let mem = self.mem(8, sp);

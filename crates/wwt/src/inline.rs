@@ -27,7 +27,10 @@ use crate::ir::*;
 use crate::opt::operands::{change_reads, change_term_reads};
 
 /// Callees up to this many IR instructions are inlined at every call site.
-const SMALL: usize = 150;
+const SMALL: usize = 130;
+/// Callees that make calls of their own, up to this many: what surrounds
+/// those still runs through the CPU struct, so a larger body only adds code.
+const SMALL_CALLING: usize = 50;
 /// Larger callees are inlined only when they have at most `FEW_SITES` direct
 /// call sites in the module, up to this size.
 const MEDIUM: usize = 1500;
@@ -225,6 +228,7 @@ pub(crate) struct Shape {
     pub size: usize,
     returns: usize,
     inlinable: bool,
+    calls: bool,
 }
 
 impl Shape {
@@ -233,6 +237,7 @@ impl Shape {
             size: size(f),
             returns: returns(f),
             inlinable: is_inlinable(f),
+            calls: f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })),
         }
     }
 
@@ -240,7 +245,12 @@ impl Shape {
     /// the module.
     pub fn is_callee(&self, sites: u32) -> bool {
         let few = sites as usize <= FEW_SITES;
-        self.inlinable && (self.size <= SMALL || self.size <= MEDIUM && few)
+        self.inlinable
+            && if self.calls {
+                self.size <= SMALL_CALLING
+            } else {
+                self.size <= SMALL || self.size <= MEDIUM && few
+            }
     }
 
     /// Whether to inline it where a profile says so.
