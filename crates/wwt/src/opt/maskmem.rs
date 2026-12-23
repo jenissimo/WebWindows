@@ -24,18 +24,31 @@ pub(crate) fn masks_to_memory(f: &mut Function) {
         let mut known: [Option<V>; 2] = [None; 2];
         let mut out = Vec::with_capacity(f.blocks[b].insts.len());
         let mut term = std::mem::replace(&mut f.blocks[b].term, Term::None);
-        let read = |v: &mut V, known: &mut [Option<V>; 2], out: &mut Vec<Inst>, vtypes: &mut Vec<Ty>, eip| {
+        let read = |v: &mut V,
+                    known: &mut [Option<V>; 2],
+                    out: &mut Vec<Inst>,
+                    vtypes: &mut Vec<Ty>,
+                    eip| {
             let Some(m) = mask(*v) else { return };
             *v = *known[m].get_or_insert_with(|| {
                 vtypes.push(Ty::I32);
                 let t = vtypes.len() as V - 1;
-                out.push(Inst { dst: Some(t), op: Op::Load { addr: CPU, mem: mem[m] }, eip });
+                out.push(Inst {
+                    dst: Some(t),
+                    op: Op::Load {
+                        addr: CPU,
+                        mem: mem[m],
+                    },
+                    eip,
+                });
                 t
             });
         };
         for mut inst in std::mem::take(&mut f.blocks[b].insts) {
             let eip = inst.eip;
-            change_reads(&mut inst.op, |v| read(v, &mut known, &mut out, &mut f.vtypes, eip));
+            change_reads(&mut inst.op, |v| {
+                read(v, &mut known, &mut out, &mut f.vtypes, eip)
+            });
             let Some(m) = inst.dst.and_then(mask) else {
                 out.push(inst);
                 continue;
@@ -44,11 +57,21 @@ pub(crate) fn masks_to_memory(f: &mut Function) {
             let t = f.vtypes.len() as V - 1;
             inst.dst = Some(t);
             out.push(inst);
-            out.push(Inst { dst: None, op: Op::Store { addr: CPU, val: t, mem: mem[m] }, eip });
+            out.push(Inst {
+                dst: None,
+                op: Op::Store {
+                    addr: CPU,
+                    val: t,
+                    mem: mem[m],
+                },
+                eip,
+            });
             known[m] = Some(t);
         }
         let eip = out.last().map_or(f.blocks[b].addr, |i| i.eip);
-        change_term_reads(&mut term, |v| read(v, &mut known, &mut out, &mut f.vtypes, eip));
+        change_term_reads(&mut term, |v| {
+            read(v, &mut known, &mut out, &mut f.vtypes, eip)
+        });
         f.blocks[b].insts = out;
         f.blocks[b].term = term;
     }

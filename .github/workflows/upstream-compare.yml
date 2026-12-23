@@ -1,8 +1,7 @@
 name: Compare with upstream main
 
 # Temporary: this fork's translator against Glavin001/WebWindows main, with
-# upstream's own tools on upstream's runtime. "history" measures points of the
-# fork's history, "tune" its passes one by one (WWT_OFF).
+# upstream's own tools on upstream's runtime.
 on:
   push:
     branches: [bench/upstream-main]
@@ -102,32 +101,27 @@ jobs:
           B=$PWD/target/ab
           V=()
           b() { V+=("$1=WWT=$B/$1/wwt WWT_WASM=$B/$1/wwt_wasm.wasm"); }
-          # The translation cache goes by the translator file, so each variant has its own.
-          n=0
-          off() { n=$((n + 1)); cp $B/fork/wwt $B/v$n; touch -d "@$((1700000000 + n))" $B/v$n
-            V+=("$1=WWT=$B/v$n WWT_WASM=$B/fork/wwt_wasm.wasm WWT_OFF=$2"); }
           b main
+          # main again, for the noise.
+          V+=("main2=${V[0]#*=}")
           b fork; V[-1]="new=${V[-1]#*=}"
-          if [ ${{ matrix.what }} = fpbench ]; then off -pc pc; fi
-          for p in bits mem memld; do off -$p $p; done
           ab() { node tools/bench/ab.mjs "$@" "${V[@]}"; }
           case ${{ matrix.what }} in
-            lua) ab --rounds 9 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 2' ;;
-            sqlite) mkdir -p /tmp/db; ab --rounds 7 --wine 'target/bench/suite-sqlite.exe --verify --size 25 /tmp/db/speedtest.db' ;;
-            apibench) ab --rounds 9 --wine 'target/bench/suite-apibench.exe 2' ;;
+            lua) ab --rounds 13 --file 'tools/bench/workloads/bench.lua=C:\bench.lua' --wine 'target/bench/suite-lua.exe C:\bench.lua 2' ;;
+            sqlite) mkdir -p /tmp/db; ab --rounds 11 --wine 'target/bench/suite-sqlite.exe --verify --size 25 /tmp/db/speedtest.db' ;;
+            apibench) ab --rounds 13 --wine 'target/bench/suite-apibench.exe 2' ;;
             fpbench)
               mkdir -p target/bench
               i686-w64-mingw32-gcc -O2 -march=pentium -mfpmath=387 -fno-math-errno tools/bench/workloads/fpbench.c -o target/bench/fpbench.exe
               i686-w64-mingw32-nm target/bench/fpbench.exe | grep -iE ' t _(bodies|transform|bounds|reflect|copy)$'
               node tools/bench/round24.mjs
               ab --rounds 9 --wine 'target/bench/fpbench.exe 2' ;;
-            coremark) ab --rounds 9 --iterations 20000 ;;
+            coremark) ab --rounds 15 --iterations 40000 ;;
             sizes)
               for d in kernelbase ntdll wined3d user32; do
                 f=$(find "$WINE_BUILD/dlls/$d" -path "*/i386-windows/$d.dll")
                 t() { "$1" translate "$f" -o /tmp/o.wasm --guest-limit-mb 1024 --mem-traps > /dev/null 2>&1; echo "$d $2 $(stat -c %s /tmp/o.wasm)"; }
                 t $B/main/wwt main; t $B/fork/wwt fork
-                for off in bits mem memld; do WWT_OFF=$off t $B/fork/wwt no-$off; done
               done ;;
           esac 2>&1 | tee result.txt
           { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

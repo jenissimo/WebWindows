@@ -237,10 +237,7 @@ impl Shape {
             size: size(f),
             returns: returns(f),
             inlinable: is_inlinable(f),
-            calls: f
-                .blocks
-                .iter()
-                .any(|b| matches!(b.term, Term::Call { .. })),
+            calls: f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })),
         }
     }
 
@@ -250,7 +247,7 @@ impl Shape {
         let few = sites as usize <= FEW_SITES;
         self.inlinable
             && if self.calls {
-                self.size <= SMALL_CALLING && !crate::off("callinl")
+                self.size <= SMALL_CALLING
             } else {
                 self.size <= SMALL || self.size <= MEDIUM && few
             }

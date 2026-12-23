@@ -348,7 +348,6 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                         let off = o.wrapping_add(mem.offset);
                         let (size, signed) = (mem.size, mem.signed && mem.size < 4);
                         let hit = memory.find(r, off, size);
-                        let hit = hit.filter(|k| !crate::off(if k.stored { "memst" } else { "memld" }));
                         match hit.map(|k| reuse(k, ty(k.val), ty(d), signed)) {
                             Some(Some(op)) => {
                                 inst.op = op;

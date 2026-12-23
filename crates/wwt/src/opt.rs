@@ -536,18 +536,16 @@ impl Scratch {
             // What it adds has one definition each.
             self.copies.defs.resize(f.vtypes.len(), 1);
         }
-        if !crate::off("bits") && (x87 || !crate::off("bitsx")) {
-            bits::demanded_bits(f, &self.cfg, &self.copies.defs, &mut self.demand);
-        }
+        bits::demanded_bits(f, &self.cfg, &self.copies.defs, &mut self.demand);
         self.simplify(f, false);
-        if !crate::off("mem") && memfwd::forward_memory(f, &self.values, &mut self.addresses) > 0 {
+        if memfwd::forward_memory(f, &self.values, &mut self.addresses) > 0 {
             self.simplify(f, false);
         }
         narrow::fold_address_offsets(f, Some(&self.values), &mut self.defs);
         narrow::narrow(f, &mut self.defs);
         live::dce(f, &self.cfg, &mut self.live);
         let calls = |b: &Block| matches!(b.term, Term::Call { .. });
-        if x87 && (crate::off("maskloc") || f.blocks.iter().any(calls)) {
+        if x87 && f.blocks.iter().any(calls) {
             maskmem::masks_to_memory(f);
         }
         f.blocks.shrink_to_fit();
