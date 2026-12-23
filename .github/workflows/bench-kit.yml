@@ -1,0 +1,48 @@
+name: Bench kit
+
+# Temporary: Wine's i386 PE files and the benchmark programs, to run the
+# comparisons on another machine.
+on:
+  push:
+    branches: [bench/kit]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: 2
+
+jobs:
+  kit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/wine
+      - uses: actions/download-artifact@v4
+        with:
+          name: wwt-fork
+          run-id: 51343110634
+          github-token: ${{ github.token }}
+      - run: |
+          mkdir -p target/ab target/release target/wasm32-unknown-unknown/release-wasm target/bench kit/wine-build kit/wine-src kit/bench
+          tar -xzf wwt-fork.tgz -C target/ab
+          cp target/ab/fork/wwt target/release/
+          cp target/ab/fork/*.wasm target/wasm32-unknown-unknown/release-wasm/
+          for w in lua sqlite apibench; do node tools/bench/suite.mjs --only $w --rounds 1 --tiers wwt-wine; done
+          node tools/bench/ab.mjs --rounds 1 --iterations 20000 "x=WWT=$PWD/target/release/wwt"
+          i686-w64-mingw32-gcc -O2 -march=pentium -mfpmath=387 -fno-math-errno tools/bench/workloads/fpbench.c -o target/bench/fpbench.exe
+          cp target/bench/*.exe kit/bench/
+          (cd "$WINE_BUILD" && find dlls programs -path '*/i386-windows/*' -type f ! -path '*/tests/*' \( -name '*.dll' -o -name '*.drv' -o -name '*.exe' -o -name '*.sys' -o -name '*.acm' -o -name '*.ax' -o -name '*.cpl' -o -name '*.ocx' \) -print0 | xargs -0 cp --parents -t "$GITHUB_WORKSPACE/kit/wine-build")
+          (cd "$WINE_BUILD" && [ -d fonts ] && cp -r fonts "$GITHUB_WORKSPACE/kit/wine-build/" || true)
+          cp -r "$WINE_SRC/nls" "$WINE_SRC/fonts" kit/wine-src/
+          du -sh kit/*; ls kit/bench
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-kit
+          path: kit
+          retention-days: 3
