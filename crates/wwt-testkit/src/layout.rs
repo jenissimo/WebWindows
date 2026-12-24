@@ -19,4 +19,7 @@ pub const ZERO_L2: u32 = NATIVE_BASE + 0x40_0000;
 /// One byte per 4 KB page of the 4 GB space (`wwt::abi::store_map`).
 pub const STORE_MAP: u32 = ZERO_L2 + 0x4000;
 pub const CPU: u32 = STORE_MAP + 0x10_0000;
-pub const MEMORY_PAGES: u64 = (CPU as u64 + 0x1_0000) / 65536 + 1;
+/// Protected mode's page cache, and its page tables in guest memory.
+pub const PAGE_TLB: u32 = CPU + 0x1_0000;
+pub const PAGE_DIRECTORY: u32 = 0x0080_0000;
+pub const MEMORY_PAGES: u64 = (PAGE_TLB as u64 + 0x10_0000) / 65536 + 1;

@@ -91,6 +91,14 @@ pub struct JumpTable {
     pub entry_size: u32,
 }
 
+impl JumpTable {
+    /// Whether all of the table is on the 4 KB page numbered `page`.
+    pub(crate) fn on_page(&self, page: u64) -> bool {
+        let end = self.base + self.targets.len() as u64 * self.entry_size as u64;
+        self.base >> 12 == page && end.saturating_sub(1) >> 12 == page
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Discovery {
     /// 32-bit or 64-bit code (selects the decoder).

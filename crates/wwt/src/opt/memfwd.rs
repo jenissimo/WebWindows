@@ -297,7 +297,9 @@ fn fits(size: u8, ty: Ty) -> bool {
 /// Reuses guest loads and stores within each block (see the module docs).
 /// Returns how many loads were replaced.
 pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresses) -> usize {
-    if f.mode != Mode::X86 {
+    // In protected mode a load may be of a device register, which has to see
+    // every access.
+    if f.mode != Mode::X86 || f.protected {
         return 0;
     }
     let Function { blocks, vtypes, .. } = f;

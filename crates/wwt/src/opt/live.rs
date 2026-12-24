@@ -210,7 +210,7 @@ impl Liveness {
                     at |= KEPT;
                     if f.faults_precisely(&inst.op) {
                         at |= FAULTS;
-                        if matches!(inst.op, Op::SmcBarrier(_)) {
+                        if f.protected || matches!(inst.op, Op::SmcBarrier(_)) {
                             at |= ALL;
                         }
                         faults.push(written);

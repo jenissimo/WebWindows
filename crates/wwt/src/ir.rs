@@ -83,6 +83,8 @@ pub const FPU_TAG: V = 28;
 /// The physical x87 registers whose exact 64-bit integer (`cpu::FPU_I64`) is
 /// current, one bit each.
 pub const FPU_I64_VALID: V = 29;
+/// Protected mode: the instructions executed (`cpu::RETIRED_INSNS`).
+pub const RETIRED: V = 30;
 /// The CPU struct pointer (the function's parameter). Never written.
 pub const CPU: V = 31;
 /// mm0..mm7 (MMX), as i64.
@@ -162,6 +164,7 @@ pub fn state_home(v: V) -> Option<(u32, Ty)> {
         MXCSR => (cpu::MXCSR, Ty::I32),
         FPU_TAG => (cpu::FPU_TAG, Ty::I32),
         FPU_I64_VALID => (cpu::FPU_I64_VALID, Ty::I32),
+        RETIRED => (cpu::RETIRED_INSNS, Ty::I32),
         XMM0..=27 => (cpu::XMM + (v - XMM0) * 16, Ty::V128),
         MM0..=39 => (cpu::MMX + (v - MM0) * 8, Ty::I64),
         _ => return None,
@@ -187,7 +190,7 @@ pub fn state_name(v: V) -> Option<&'static str> {
     const NAMES: [&str; 32] = [
         "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "fk", "fr", "fa", "fb", "fc", "df",
         "fsbase", "gsbase", "ftop", "fcw", "fsw", "mxcsr", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4",
-        "xmm5", "xmm6", "xmm7", "ftag", "fexact", "s30", "cpu",
+        "xmm5", "xmm6", "xmm7", "ftag", "fexact", "retired", "cpu",
     ];
     const NAMES64: [&str; 16] = [
         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm8", "xmm9", "xmm10", "xmm11",
@@ -797,6 +800,11 @@ pub enum Op {
     Vec(VecOp, Vec<V>),
     /// Leave the compiled stack if the completed instruction changed translated code.
     SmcBarrier(V),
+    /// Protected mode: faults unless the page tables let the instruction at
+    /// `Inst::eip` be executed, which has `size` bytes.
+    CheckFetch {
+        size: u8,
+    },
     /// Raises a fault when `cond` is non-zero, after writing back registers.
     FaultIf {
         cond: V,
@@ -811,7 +819,7 @@ impl Op {
     /// the fixed-arity operations (the passes call this per instruction).
     pub fn uses(&self) -> Uses {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags => Uses::new(&[]),
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => Uses::new(&[]),
             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => Uses::new(&[*a]),
             Op::Bin(_, a, b) => Uses::new(&[*a, *b]),
             Op::Select { cond, t, f } => Uses::new(&[*cond, *t, *f]),
@@ -840,7 +848,7 @@ impl Op {
     /// Registers read by the operation.
     pub fn uses_vec(&self) -> Vec<V> {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => vec![],
             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![*a],
             Op::Bin(_, a, b) => vec![*a, *b],
             Op::Select { cond, t, f } => vec![*cond, *t, *f],
@@ -870,7 +878,7 @@ impl Op {
 
     pub fn uses_mut(&mut self) -> Vec<&mut V> {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags => vec![],
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => vec![],
             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![a],
             Op::Bin(_, a, b) => vec![a, b],
             Op::Select { cond, t, f } => vec![cond, t, f],
@@ -908,6 +916,7 @@ impl Op {
             | Op::MemCopy { .. }
             | Op::MemFill { .. }
             | Op::SmcBarrier(_)
+            | Op::CheckFetch { .. }
             | Op::MemFillPattern { .. }
             | Op::FaultIf { .. } => true,
             // Checked guest loads can fault; atomic loads order memory.
@@ -920,7 +929,7 @@ impl Op {
     /// Operations that may raise a guest fault.
     pub fn may_fault(&self) -> bool {
         match self {
-            Op::FaultIf { .. } | Op::SmcBarrier(_) => true,
+            Op::FaultIf { .. } | Op::SmcBarrier(_) | Op::CheckFetch { .. } => true,
             Op::Load { mem, .. }
             | Op::Store { mem, .. }
             | Op::StoreIf { mem, .. }
@@ -1115,6 +1124,9 @@ pub struct Function {
     /// (`CodegenConfig::mem_traps`), which leaves the registers as last
     /// written back: no state has to be current at them.
     pub trapping_mem: bool,
+    /// Made for protected mode (`CodegenConfig::protected`): a fault shows the
+    /// whole state, the flags included.
+    pub protected: bool,
 }
 
 /// What a function may assume about the machine state across its calls and
@@ -1228,6 +1240,7 @@ impl Function {
             vtypes,
             abi: CallAbi::default(),
             trapping_mem: false,
+            protected: false,
         }
     }
 
@@ -1251,6 +1264,16 @@ impl Function {
                     && self.vtypes[*addr as usize] == Ty::I32 =>
             {
                 false
+            }
+            // They all go through the store map, which can send them to the
+            // address check.
+            Op::Store { mem, .. }
+            | Op::StoreIf { mem, .. }
+            | Op::AtomicRmw { mem, .. }
+            | Op::AtomicCmpxchg { mem, .. }
+                if self.protected =>
+            {
+                mem.space != Space::Native
             }
             _ => op.may_fault(),
         }
@@ -1476,6 +1499,7 @@ impl fmt::Display for Op {
                 VName(*val),
             ),
             Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
+            Op::CheckFetch { size } => write!(f, "check_fetch {size}"),
             Op::FaultIf { cond, code, info } => {
                 write!(
                     f,

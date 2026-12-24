@@ -410,6 +410,7 @@ impl Registers {
                 vregs: &mut *vregs,
                 unclaimed: &mut *unclaimed,
                 first: b.first as usize,
+                strict: f.protected,
             };
             for user in (b.first as usize..=b.last as usize).rev() {
                 if stack.steps[user].role & DEFERRED == 0 {
@@ -444,6 +445,10 @@ struct Stackifier<'a> {
     unclaimed: &'a mut Vec<Reads>,
     /// The block's first step.
     first: usize,
+    /// What an expression that has to be pure is made of is pure as well. In
+    /// protected mode a load inside a store's value would otherwise come after
+    /// the store's page check, and use the same scratch locals.
+    strict: bool,
 }
 
 /// A run of `Registers::reads`.
@@ -460,7 +465,7 @@ impl Stackifier<'_> {
     fn claim(&mut self, user: usize) {
         // The first of the instructions claimed so far.
         let mut cursor = user;
-        self.operands_of(user);
+        self.operands_of(user, PURE | EFFECTS);
         while let Some(reads) = self.unclaimed.last_mut() {
             if reads.start == reads.end || cursor == self.first {
                 self.unclaimed.pop();
@@ -479,13 +484,19 @@ impl Stackifier<'_> {
             producer.role |= DEFERRED;
             reads.end -= 1;
             cursor -= 1;
+            let accepts = if self.strict {
+                reads.accepts
+            } else {
+                PURE | EFFECTS
+            };
             self.vregs[v as usize].deferred = (cursor - self.first) as u32;
-            self.operands_of(cursor);
+            self.operands_of(cursor, accepts);
         }
     }
 
-    /// Adds the operands of `user` that its emission reads in order.
-    fn operands_of(&mut self, user: usize) {
+    /// Adds the operands of `user` that its emission reads in order, if
+    /// producers of the kinds `allowed` can be emitted there.
+    fn operands_of(&mut self, user: usize, allowed: u8) {
         let Step { end, role, .. } = self.steps[user];
         let (start, accepts) = if role & IN_ORDER != 0 {
             (self.steps[user - 1].end, PURE | EFFECTS)
@@ -497,7 +508,7 @@ impl Stackifier<'_> {
         self.unclaimed.push(Reads {
             start,
             end,
-            accepts,
+            accepts: accepts & allowed,
         });
     }
 }
@@ -591,7 +602,7 @@ fn operands<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> (&'a [V], u8) {
             (3, 0)
         }
         Op::CallHelper(_, args) | Op::Vec(_, args) => return (args, 0),
-        Op::Cond(_) | Op::Eflags => (0, 0),
+        Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => (0, 0),
     };
     (&buf[..n], role)
 }
@@ -667,6 +678,7 @@ mod tests {
                 value: 101,
             },
             Op::SmcBarrier(100),
+            Op::CheckFetch { size: 5 },
             Op::FaultIf {
                 cond: 100,
                 code: 0,

@@ -15,7 +15,7 @@ use crate::ir::*;
 use super::cfg::Cfg;
 use super::copies::each;
 use super::operands::reads;
-use super::{call_preserved, reset, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
+use super::{call_preserved, fault_sync, reset, StateMask, ALL_STATE, STATE_BITS};
 
 const ALL: u32 = u32::MAX;
 
@@ -402,7 +402,7 @@ fn walk(f: &Function, cfg: &Cfg, defs: &[u8], x: &mut Demand, at: usize, visit: 
         }
         if f.faults_precisely(&inst.op) {
             let smc = matches!(inst.op, Op::SmcBarrier(_));
-            st.read_whole(if smc { ALL_STATE } else { FAULT_SYNC });
+            st.read_whole(if smc { ALL_STATE } else { fault_sync(f) });
         }
     }
     if !st.same(&x.state[b as usize]) {

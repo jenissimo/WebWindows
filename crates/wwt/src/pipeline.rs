@@ -44,8 +44,8 @@ use crate::lift::{lift_planned, plan_region, Region};
 use crate::opt;
 use crate::parallel::{self, Threads};
 use crate::translate::{
-    flag_reading_slots, import_stub, reachable_from_outside, source_ranges, through_stubs, Config,
-    ImageMeta, Meta, PePhase, PeProgress, Report, Stubs, Translation,
+    flag_reading_slots, import_stub, reachable_from_outside, smc_pages, source_ranges,
+    through_stubs, Config, ImageMeta, Meta, PePhase, PeProgress, Report, Stubs, Translation,
 };
 
 mod flow;
@@ -84,6 +84,9 @@ pub(crate) fn translate(
     let n = units.len();
     let entries: Vec<u64> = units.iter().map(|u| u.entry).collect();
     let mut module = Module::new(src, d, cfg, names, tried, units);
+    if !cfg.keeps_import_stubs(meta.is_some()) {
+        module.find_stubs();
+    }
     let reading_slots = flag_reading_slots(meta);
     let mut summaries: Vec<Summary> = (0..n).map(|_| Summary::default()).collect();
     parallel::for_each(
@@ -112,6 +115,9 @@ pub(crate) fn translate(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src);
+    if cfg.page_local {
+        gen = gen.without_direct_calls();
+    }
     let mut inlining = Inlining::new(&module, summaries);
     let mut done: Vec<Option<Finished>> = (0..n).map(|_| None).collect();
     let likely: Vec<usize> = (0..n).filter(|&i| inlining.likely[i]).collect();
@@ -160,13 +166,16 @@ pub(crate) fn translate(
     if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
         gen = gen.with_smc_ranges(source_ranges(src, d));
     }
+    if let Some(pages) = smc_pages(src, d, cfg, meta) {
+        gen = gen.with_smc_pages(pages);
+    }
     drop(inlining);
     drop(module);
     if !cfg.keep_ir {
         d.forget_code();
     }
     let meta_json = serde_json::to_string(&Meta {
-        abi_version: abi::ABI_VERSION,
+        abi_version: abi::abi_version(cfg.protected()),
         guest_limit: cfg.codegen.guest_limit,
         image: meta,
         report: &report,
@@ -250,6 +259,10 @@ fn plan(
                 }
                 region
             });
+            let whole = |r: &Region| !cfg.page_local || r.on_one_page(src, d);
+            if !region.as_ref().is_none_or(whole) {
+                continue;
+            }
             units.push(Unit { entry, region });
             if units.len() % 64 == 0 {
                 progress(units.len());
@@ -316,7 +329,7 @@ impl<'a> Module<'a> {
         units: Vec<Unit>,
     ) -> Module<'a> {
         let index = units.iter().zip(0..).map(|(u, i)| (u.entry, i)).collect();
-        let mut module = Module {
+        Module {
             src,
             d,
             cfg,
@@ -328,12 +341,15 @@ impl<'a> Module<'a> {
             index,
             stubs: Stubs::new(),
             flags: None,
-        };
+        }
+    }
+
+    /// Has calls of import stubs go around those (see `through_stubs`).
+    fn find_stubs(&mut self) {
         let one_block = |u: &&Unit| u.region.as_ref().is_none_or(|r| r.blocks.len() == 1);
-        let candidates = module.units.iter().filter(one_block);
-        let stubs = candidates.filter_map(|u| import_stub(&module.translated(u).0));
-        module.stubs = stubs.collect();
-        module
+        let candidates = self.units.iter().filter(one_block);
+        let stubs = candidates.filter_map(|u| import_stub(&self.translated(u).0));
+        self.stubs = stubs.collect();
     }
 
     /// The function as it is in the image, or our own.

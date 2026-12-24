@@ -8,18 +8,18 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use serde::Serialize;
 
 use crate::abi;
-use crate::codegen::{CodegenConfig, FunctionCode, ModuleGen, Scratch};
+use crate::codegen::{CodegenConfig, FunctionCode, ModuleGen, Protected, Scratch};
 use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
 use crate::inline::{Caller, Plan};
 use crate::ir::{
     BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
     Term, Ty,
 };
-use crate::lift::{lift_function, LiftConfig};
+use crate::lift::{lift_function, lift_planned, plan_region, LiftConfig};
 use crate::opt;
 use crate::parallel::{self, OneThread, Threads};
 use crate::pe::{ExportTarget, PeFile};
@@ -59,6 +59,12 @@ pub struct Config {
     pub keep_ir: bool,
     /// Translate function by function (see `pipeline`).
     pub by_function: bool,
+    /// In protected mode, for a PE whose pages the guest may replace one at a
+    /// time: only functions within one page, which reach others through the
+    /// lookup. Otherwise the module lists the pages it was made from
+    /// (`abi::SMC_PAGES_SECTION`), and the host drops all of it when one of
+    /// them changes.
+    pub page_local: bool,
 }
 
 impl Default for Config {
@@ -77,6 +83,7 @@ impl Default for Config {
             native_strings: false,
             keep_ir: false,
             by_function: true,
+            page_local: false,
         }
     }
 }
@@ -101,6 +108,48 @@ impl Config {
         self.lift.mem64 = mem64;
         self.codegen.mem64 = mem64;
         self
+    }
+
+    /// Translates for protected mode (see `CodegenConfig::protected`), with
+    /// what it needs of the other settings.
+    pub fn with_protected(mut self, protected: Protected) -> Config {
+        self.lift.protected = Some(protected);
+        self.codegen.protected = Some(protected);
+        self.lift.mem_checks = true;
+        self.codegen.mem_checks = true;
+        self.codegen.mem_traps = false;
+        self.lift.smc_checks = true;
+        self.codegen.smc_checks = true;
+        self.lift.smc_deopt = true;
+        self.codegen.smc_deopt = true;
+        self.lift.smc_record = false;
+        self.codegen.smc_record = false;
+        self.codegen.report_source_ranges = false;
+        self.lift.rep_fill_limit = None;
+        self
+    }
+
+    pub fn protected(&self) -> bool {
+        self.codegen.protected.is_some()
+    }
+
+    /// Whether calls of import stubs go through those, as the host's checks
+    /// and counts do for a protected image.
+    pub(crate) fn keeps_import_stubs(&self, image: bool) -> bool {
+        self.protected() && image
+    }
+
+    /// Refuses settings the translator has no code for.
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.lift.protected == self.codegen.protected,
+            "lifting and code generation differ in the mode"
+        );
+        ensure!(
+            !self.protected() || self.mode() == Mode::X86 && !self.codegen.mem64,
+            "protected mode is for 32-bit x86 on a 32-bit memory"
+        );
+        Ok(())
     }
 
     pub fn mode(&self) -> Mode {
@@ -404,6 +453,15 @@ pub fn translate_pe_on(
         low.fold_below_4gb()?;
         return translate_pe_on(threads, &low, &cfg, profile, progress);
     }
+    if cfg.protected() {
+        // The host works on the exact state at every call and return, and none
+        // of its own functions may stand in for the image's code.
+        cfg.c_abi = Some(false);
+        cfg.builtins = false;
+        cfg.native_heap = false;
+        cfg.native_strings = false;
+        cfg.inline &= !cfg.page_local;
+    }
     match cfg.c_abi {
         Some(true) => cfg.lift.abi = CallAbi::c(),
         None if pe.is_wine_builtin() => cfg.lift.abi = CallAbi::c(),
@@ -579,6 +637,10 @@ pub fn translate_discovered_on(
     tried: &HashMap<u64, (&'static str, Vec<u32>)>,
     mut progress: Option<&mut PeProgress<'_>>,
 ) -> Result<Translation> {
+    cfg.check()?;
+    if cfg.page_local {
+        d.jump_tables.retain(|&pc, table| table.on_page(pc >> 12));
+    }
     if cfg.by_function {
         return crate::pipeline::translate(threads, src, d, cfg, meta, names, tried, progress);
     }
@@ -622,23 +684,22 @@ pub fn translate_discovered_on(
                 (Some(n), _) => crate::builtin::native_body(entry, n, cfg.lift.mem64),
                 (None, Some(b)) => crate::builtin::body(entry, b, cfg.lift.mem64),
                 (None, None) => {
-                    let lifted = crate::lift::lift_region(
-                        src,
-                        d,
-                        entry,
-                        &cfg.lift,
-                        covered.as_mut(),
-                        joined.as_mut(),
-                    );
-                    report.unsupported.extend(lifted.unsupported);
-                    for e in lifted.extra_entries {
+                    let (covered, joined) = (covered.as_mut(), joined.as_mut());
+                    let (region, extra) = plan_region(src, d, entry, &cfg.lift, covered, joined);
+                    for e in extra {
                         d.add_function_seed(e, SeedKind::Call);
                     }
+                    if cfg.page_local && !region.on_one_page(src, d) {
+                        continue;
+                    }
+                    let (mut f, unsupported) = lift_planned(src, d, &region, &cfg.lift);
+                    // Lifting grows the lists as it goes; until the optimizer
+                    // gets to the function, all others are lifted.
+                    f.shrink_to_fit();
+                    report.unsupported.extend(unsupported);
                     match tried.get(&entry) {
-                        Some((n, args)) => {
-                            crate::builtin::with_native_try(lifted.func, n, args.clone())
-                        }
-                        None => lifted.func,
+                        Some((n, args)) => crate::builtin::with_native_try(f, n, args.clone()),
+                        None => f,
                     }
                 }
             };
@@ -654,13 +715,16 @@ pub fn translate_discovered_on(
     } else {
         vec![]
     };
+    let pages = smc_pages(src, d, cfg, meta);
     if !cfg.keep_ir {
         d.forget_code();
     }
     let total = funcs.len();
     progress(PePhase::Lift, total, 0);
     progress(PePhase::Optimize, 0, total);
-    call_through_import_stubs(&mut funcs);
+    if !cfg.keeps_import_stubs(meta.is_some()) {
+        call_through_import_stubs(&mut funcs);
+    }
     if cfg.prove_flags_abi {
         let reading = flag_reading_slots(meta);
         // Condition reads name the flag operands they use once lowered
@@ -703,18 +767,24 @@ pub fn translate_discovered_on(
     report.unsupported.dedup();
     let entries: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
     let meta_json = serde_json::to_string(&Meta {
-        abi_version: abi::ABI_VERSION,
+        abi_version: abi::abi_version(cfg.protected()),
         guest_limit: cfg.codegen.guest_limit,
         image: meta,
         report: &report,
     })?;
     // The code width follows the mode even with no functions (a DLL that
     // only forwards its exports).
-    let gen = ModuleGen::new(&cfg.codegen, &funcs)
+    let mut gen = ModuleGen::new(&cfg.codegen, &funcs)
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src)
         .with_smc_ranges(sources);
+    if let Some(pages) = pages {
+        gen = gen.with_smc_pages(pages);
+    }
+    if cfg.page_local {
+        gen = gen.without_direct_calls();
+    }
     progress(PePhase::Emit, 0, total);
     let mut code: Vec<_> = funcs.into_iter().map(|f| (Some(f), None)).collect();
     parallel::for_each_with(
@@ -839,6 +909,20 @@ pub(crate) fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u3
         }
     }
     ranges
+}
+
+/// The pages a protected PE that is not `Config::page_local` lists.
+pub(crate) fn smc_pages(
+    src: &dyn CodeSource,
+    d: &Discovery,
+    cfg: &Config,
+    meta: Option<&ImageMeta>,
+) -> Option<Vec<u32>> {
+    (cfg.protected() && meta.is_some() && !cfg.page_local).then(|| {
+        let ranges = source_ranges(src, d).into_iter();
+        let pages: BTreeSet<u32> = ranges.flat_map(|(s, e)| s >> 12..=(e - 1) >> 12).collect();
+        pages.into_iter().collect()
+    })
 }
 
 /// A direct call to an import stub (`jmp [slot]`, how MinGW programs
@@ -1171,6 +1255,7 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
     d.add_function_seed(base, SeedKind::Profile);
     d.explore(&src);
     let lifted = lift_function(&src, &d, base, &cfg.lift);
+    cfg.check().expect("settings for snippets");
     let mut f = lifted.func;
     f.trapping_mem = cfg.trapping_mem();
     opt::optimize(&mut f, cfg.opt_level);

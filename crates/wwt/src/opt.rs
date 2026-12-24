@@ -348,6 +348,16 @@ pub fn state_bit(v: V) -> StateMask {
 pub const FAULT_SYNC: StateMask =
     !(1u64 << FK | 1u64 << FR | 1u64 << FA | 1u64 << FB | 1u64 << FC | 1u64 << CPU);
 pub const ALL_STATE: StateMask = !(1u64 << CPU);
+
+/// State written back when an operation of `f` faults.
+pub fn fault_sync(f: &Function) -> StateMask {
+    if f.protected {
+        ALL_STATE
+    } else {
+        FAULT_SYNC
+    }
+}
+
 /// The bits a state vreg can have.
 const STATE_BITS: StateMask = (1u64 << NUM_STATE) - 1;
 

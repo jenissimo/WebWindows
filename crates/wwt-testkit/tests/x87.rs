@@ -37,7 +37,17 @@ fn run(
     traps.codegen.mem_traps = true;
     let exec = Executor::new().unwrap();
     let mut results = vec![];
-    for cfg in [wwt::Config::default(), traps, wwt::Config::fast()] {
+    let protected = wwt::codegen::Protected {
+        mmio: true,
+        flat: false,
+    };
+    let protected = wwt::Config::default().with_protected(protected);
+    for cfg in [
+        wwt::Config::default(),
+        traps,
+        protected,
+        wwt::Config::fast(),
+    ] {
         let cases = std::slice::from_ref(&case);
         let Some(Run::Ok(out)) = exec.run_as(cases, &cfg, &translate).unwrap().pop() else {
             panic!("unsupported");
@@ -52,7 +62,7 @@ fn run(
         results.push(after);
     }
     let after = results.pop().unwrap();
-    assert_eq!(results, [after.clone(), after.clone()]);
+    assert!(results.iter().all(|other| *other == after), "{results:x?}");
     after
 }
 

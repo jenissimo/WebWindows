@@ -67,6 +67,20 @@ pub mod cpu {
     pub const SMC_WRITTEN: u32 = 380;
     /// Scratch space for the host and kernel.
     pub const SCRATCH: u32 = 384;
+    // Protected mode only (`CodegenConfig::protected`), up to `PAGE_TLB`.
+    /// Physical address of the guest's page directory, or zero for flat memory.
+    pub const PAGE_DIRECTORY: u32 = 416;
+    /// Guest RAM size under paging. The runtime's native memory follows it.
+    pub const PAGE_RAM_SIZE: u32 = 420;
+    /// Non-zero if the host has an MMIO aperture to service non-identity data.
+    pub const PAGE_HAS_MMIO: u32 = 424;
+    /// Instructions the thread has executed, modulo 2^32. `PREEMPT_AT` is in
+    /// the same units.
+    pub const RETIRED_INSNS: u32 = 428;
+    /// Up to 16 bytes transferred by one MMIO access.
+    pub const MMIO_DATA: u32 = 432;
+    /// Address of the page permission cache (see [`super::page_tlb`]), or zero.
+    pub const PAGE_TLB: u32 = 448;
     pub const FPU_I64: u32 = 512;
     pub const FPU_I64_VALID: u32 = 576;
     /// Half-open range of translated pages touched by the current instruction.
@@ -101,6 +115,20 @@ pub mod cpu {
     pub const fn gpr(i: u32) -> u32 {
         GPR + i * 4
     }
+}
+
+/// The cache of pages a walk of the guest's tables admitted: one byte per page
+/// of the 4 GB address space, for pages mapped to themselves.
+pub mod page_tlb {
+    pub const BYTES: u32 = 1 << 20;
+    /// The host allocates it in slots of eight bytes.
+    pub const SLOTS: u32 = BYTES / 8;
+    /// The page can be read and executed.
+    pub const READ: i32 = 1;
+    pub const WRITE: i32 = 2;
+    /// A page directory and its 1024 page tables, which follow it. Writes to
+    /// them always walk, so that they can empty the cache.
+    pub const TABLE_BYTES: u32 = 0x401000;
 }
 
 /// The x86-64 CPU struct. It keeps every field of [`cpu`] that does not
@@ -223,6 +251,9 @@ pub mod fault {
     /// Not a Windows code: a general protection fault (far transfers and
     /// selector loads); the host raises ACCESS_VIOLATION [0, 0xffffffff].
     pub const GENERAL_PROTECTION: u32 = 0xE057_0005;
+    /// Protected mode: `out dx, eax`, which `hle_out32` did not complete. The
+    /// information is 0 when it was not asked, else -1.
+    pub const PORT_OUT32: u32 = 0xE057_0006;
     /// A guest store completed. Unwind and resume at the next guest instruction.
     pub const SMC_RESUME: u32 = 0xE057_0008;
 }
@@ -245,6 +276,15 @@ pub mod trap {
 pub mod addr {
     /// Lowest valid guest address; everything below is the null region.
     pub const NULL_LIMIT: u32 = 0x0001_0000;
+    /// The same, given the mode: in protected mode the page tables decide
+    /// whether the first pages can be accessed.
+    pub const fn null_limit(protected: bool) -> u32 {
+        if protected {
+            0
+        } else {
+            NULL_LIMIT
+        }
+    }
     /// Returning to this address stops the dispatcher loop (used as the
     /// return address of thread entry points).
     pub const STOP: u32 = 0xFFFF_FFF0;
@@ -313,6 +353,12 @@ pub mod imports {
     /// points at an empty second-level table.
     pub const CODE_PAGES: &str = "code_pages";
     pub const FAULT: &str = "fault";
+    /// Protected mode: `mmio(cpu, linear, size, write) -> failing linear
+    /// address, or -1`. The data is in `cpu::MMIO_DATA`.
+    pub const MMIO: &str = "mmio";
+    /// Protected mode: `hle_out32(config, cpu) -> done?`, for `out dx, eax`.
+    pub const HLE_OUT32: &str = "hle_out32";
+    pub const HLE_OUT32_CONFIG: &str = "hle_out32_config";
     pub const MATH: &str = "math";
     pub const SIN: &str = "sin";
     pub const COS: &str = "cos";
@@ -339,8 +385,21 @@ pub const RESIDUE_SECTION: &str = "wwt.residue";
 /// instruction (the position engines give for a trap there), its x86
 /// address, flags (`trap`) and the x86 memory operand's displacement.
 pub const TRAPS_SECTION: &str = "wwt.traps";
+/// Protected mode: custom section with the pages a linked PE has code or jump
+/// tables on, as little-endian u32s.
+pub const SMC_PAGES_SECTION: &str = "wwt.smc_pages";
 /// Bumped whenever generated code changes incompatibly, to invalidate caches.
 pub const ABI_VERSION: u32 = 11;
+/// The same for protected mode, whose modules need other imports.
+pub const PROTECTED_ABI_VERSION: u32 = 12;
+
+pub const fn abi_version(protected: bool) -> u32 {
+    if protected {
+        PROTECTED_ABI_VERSION
+    } else {
+        ABI_VERSION
+    }
+}
 /// Every translated module exports its lazy-flags evaluator under this
 /// name: `(fk, fr, fa, fb, fc) -> eflags` (the arithmetic flags).
 pub const EFLAGS_EXPORT: &str = "eflags";
@@ -367,6 +426,30 @@ struct AbiJson {
 
 /// The ABI as JSON for the JavaScript runtime.
 pub fn abi_json() -> String {
+    serde_json::to_string_pretty(&abi()).unwrap()
+}
+
+/// The ABI of modules made in protected mode.
+pub fn protected_abi_json() -> String {
+    let mut abi = abi();
+    abi.version = PROTECTED_ABI_VERSION;
+    abi.null_limit = addr::null_limit(true);
+    // The host tells the modes apart by which of these there are.
+    abi.cpu.remove("SMC_WRITTEN");
+    abi.cpu.extend([
+        ("RETIRED_INSNS", cpu::RETIRED_INSNS),
+        ("PAGE_DIRECTORY", cpu::PAGE_DIRECTORY),
+        ("PAGE_RAM_SIZE", cpu::PAGE_RAM_SIZE),
+        ("PAGE_HAS_MMIO", cpu::PAGE_HAS_MMIO),
+        ("MMIO_DATA", cpu::MMIO_DATA),
+        ("PAGE_TLB", cpu::PAGE_TLB),
+        ("PAGE_TLB_SLOTS", page_tlb::SLOTS),
+    ]);
+    abi.fault.insert("PORT_OUT32", fault::PORT_OUT32);
+    serde_json::to_string_pretty(&abi).unwrap()
+}
+
+fn abi() -> AbiJson {
     use cpu::*;
     let cpu = [
         ("GPR", GPR),
@@ -461,7 +544,7 @@ pub fn abi_json() -> String {
     ]
     .into_iter()
     .collect();
-    serde_json::to_string_pretty(&AbiJson {
+    AbiJson {
         version: ABI_VERSION,
         cpu,
         cpu64,
@@ -493,6 +576,5 @@ pub fn abi_json() -> String {
         ]
         .into_iter()
         .collect(),
-    })
-    .unwrap()
+    }
 }
