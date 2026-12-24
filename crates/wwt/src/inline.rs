@@ -467,7 +467,9 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
             term,
         });
     }
-    // Returns: continue inline at the expected address, else leave.
+    // Returns: continue inline at the expected address, else leave. A return of
+    // `f` is no place for flags that only callers of `g` read.
+    let keeps_flags = !g.abi.flags_dead_at_ret && f.abi.flags_dead_at_ret;
     for k in base..f.blocks.len() as BlockId {
         let Term::Ret(v) = f.blocks[k as usize].term else {
             continue;
@@ -481,7 +483,10 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
         let leave = f.new_block(addr);
         // Hardly ever: the caller finds an address it did not expect, and has
         // the runtime continue there.
-        f.blocks[leave as usize].term = Term::Ret(v);
+        f.blocks[leave as usize].term = match keeps_flags {
+            true => Term::JmpInd(v, JumpTo::Anywhere),
+            false => Term::Ret(v),
+        };
         let blk = &mut f.blocks[k as usize];
         blk.insts.push(Inst {
             dst: Some(kc),
@@ -628,6 +633,29 @@ mod tests {
         };
         assert!(matches!(f.blocks[leave as usize].term, Term::Ret(_)));
         assert!(size(f) <= MEDIUM + 3);
+    }
+
+    #[test]
+    fn an_unexpected_return_keeps_the_flags_callers_read() {
+        let leave = |caller_dead: bool, callee_dead: bool| {
+            let (mut f, mut g) = caller_and_callee();
+            f.abi.flags_dead_at_ret = caller_dead;
+            g.abi.flags_dead_at_ret = callee_dead;
+            let mut funcs = vec![f, g];
+            assert_eq!(inline_calls(&mut funcs), vec![0]);
+            let f = &funcs[0];
+            let leaves = f.blocks.iter().find_map(|b| match b.term {
+                Term::Branch { f: leave, .. } => Some(leave),
+                _ => None,
+            });
+            f.blocks[leaves.unwrap() as usize].term.clone()
+        };
+        for (caller, callee) in [(false, false), (false, true), (true, true)] {
+            assert!(matches!(leave(caller, callee), Term::Ret(_)));
+        }
+        let Term::JmpInd(_, JumpTo::Anywhere) = leave(true, false) else {
+            panic!()
+        };
     }
 
     #[test]
