@@ -2,9 +2,9 @@
 source: crates/wwt/tests/snapshots.rs
 expression: "format!(\"functions: {}\\nblocks: {}\\nx86 instructions: {}\\njump tables: {}\\nseeds: {:?}\\nunsupported: {}\",\nr.functions, r.blocks, r.x86_instructions, r.jump_tables, r.seeds,\nr.unsupported.len())"
 ---
-functions: 113
-blocks: 1797
-x86 instructions: 7492
+functions: 112
+blocks: 1795
+x86 instructions: 7490
 jump tables: 1
-seeds: {"Call": 92, "Entry": 1, "Relocation": 19, "TlsCallback": 2}
+seeds: {"Call": 92, "Entry": 1, "Relocation": 17, "TlsCallback": 2}
 unsupported: 0

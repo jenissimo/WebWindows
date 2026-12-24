@@ -21,16 +21,19 @@ use wasm_encoder::{
     NameMap, NameSection, RefType, Section, SectionId, TableType, TypeSection, ValType,
 };
 
-use crate::abi::{self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layout, store_map};
+use crate::abi::{
+    self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layout, page_tlb, store_map,
+};
 use crate::discover::CodeSource;
 use crate::flags::{self, E};
 use crate::ir::*;
 use crate::opt::cfg::{Cfg, UNREACHED};
-use crate::opt::{self, Liveness, StateMask, ALL_STATE, FAULT_SYNC};
+use crate::opt::{self, Liveness, StateMask, ALL_STATE};
 use crate::osr;
 use crate::reducible;
 
 mod encode;
+mod page_walk;
 mod registers;
 mod store_spans;
 
@@ -56,8 +59,26 @@ enum Event {
     PreemptPoll,
 }
 
+/// Protected mode's settings for lifting and for code generation, which have
+/// to agree (see `Config::with_protected`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protected {
+    /// Data accesses to pages mapped outside RAM go to the host
+    /// (`imports::MMIO`).
+    pub mmio: bool,
+    /// The guest has no page tables, only a limit, which its stack accesses
+    /// are held to as well.
+    pub flat: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CodegenConfig {
+    /// Makes modules for the protected machine (`abi::protected_abi_json`)
+    /// instead of the fast one: accesses and instruction fetches follow the
+    /// guest's page tables, faults show the exact machine state, instructions
+    /// are counted, and a store that reaches code leaves the translation at
+    /// once. For 32-bit x86 on a 32-bit memory.
+    pub protected: Option<Protected>,
     pub mem_checks: bool,
     /// Fast mode: plain guest loads and stores have no explicit check and
     /// rely on the engine's bounds trap instead (see `Fun::trap_access`).
@@ -100,6 +121,7 @@ pub struct CodegenConfig {
 impl Default for CodegenConfig {
     fn default() -> Self {
         CodegenConfig {
+            protected: None,
             mem_checks: true,
             mem_traps: false,
             smc_checks: true,
@@ -125,9 +147,10 @@ const T_F64_F64: u32 = 3;
 const T_PREEMPT: u32 = 4;
 const T_FIRST_HELPER: u32 = 5;
 
-// Imported function indices. Native implementations (`Term::Native`,
-// `Term::NativeTry`) follow, one import each, in the order of
-// `ModuleGen::natives`.
+// Imported function indices. Those of protected mode follow (see
+// `Needs::mmio` and `Needs::port_out32`), then native implementations
+// (`Term::Native`, `Term::NativeTry`), one import each, in the order of
+// `Needs::natives`.
 const F_FAULT: u32 = 0;
 const F_MATH: u32 = 1;
 /// Math.sin and Math.cos themselves, which engines call without going
@@ -135,7 +158,7 @@ const F_MATH: u32 = 1;
 const F_SIN: u32 = 2;
 const F_COS: u32 = 3;
 const F_PREEMPT: u32 = 4;
-const F_FIRST_NATIVE: u32 = 5;
+const F_FIRST_OPTIONAL: u32 = 5;
 
 // Imported global indices.
 const G_TABLE_BASE: u32 = 0;
@@ -146,6 +169,8 @@ const G_ZERO_L2: u32 = 4;
 const G_TICK: u32 = 5;
 /// 64-bit code only.
 const G_CODE_PAGES: u32 = 6;
+/// Protected mode, with `Needs::port_out32`.
+const G_HLE_OUT32_CONFIG: u32 = 6;
 
 /// Translated calls nested in WebAssembly calls before one returns to the
 /// dispatch loop instead (`call_depth_enter`). Browsers give a worker
@@ -211,6 +236,7 @@ pub struct ModuleGen<'a> {
     /// `wwt.traps`.
     code: Option<&'a dyn CodeSource>,
     smc_ranges: Vec<(u32, u32)>,
+    smc_pages: Option<Vec<u32>>,
 }
 
 /// What functions need of their module, each in the order of its first use.
@@ -222,6 +248,13 @@ struct Needs {
     /// try, with the number of constant arguments they take after the CPU
     /// state.
     natives: Vec<(&'static str, usize)>,
+    /// `out dx, eax` is tried with the import (`imports::HLE_OUT32`).
+    port_out32: bool,
+    // The same for all functions of a module in protected mode.
+    /// The import for device accesses (`imports::MMIO`).
+    mmio: bool,
+    /// The function that walks the page tables.
+    page_walk: bool,
 }
 
 impl Needs {
@@ -231,6 +264,7 @@ impl Needs {
             match &b.term {
                 Term::Native(n) => needs.native((*n, 0)),
                 Term::NativeTry { name, args, .. } => needs.native((*name, args.len())),
+                Term::Fault { code, .. } => needs.port_out32 |= *code == fault::PORT_OUT32,
                 _ => {}
             }
             for (i, inst) in b.insts.iter().enumerate() {
@@ -266,6 +300,9 @@ impl Needs {
             all.lazy_conditions |= needs.lazy_conditions;
             needs.helpers.iter().for_each(|&h| all.helper(h));
             needs.natives.iter().for_each(|&n| all.native(n));
+            all.port_out32 |= needs.port_out32;
+            all.mmio |= needs.mmio;
+            all.page_walk |= needs.page_walk;
         }
         all
     }
@@ -291,23 +328,36 @@ impl Needs {
     }
 
     // The numbers functions have in a module that needs this: natives, which
-    // are its last imports, then helpers, then the translated functions.
+    // are its last imports, then helpers, the page walk and the translated
+    // functions.
+
+    fn port_out32_index(&self) -> u32 {
+        F_FIRST_OPTIONAL + u32::from(self.mmio)
+    }
+
+    fn first_native(&self) -> u32 {
+        self.port_out32_index() + u32::from(self.port_out32)
+    }
 
     fn native_index(&self, name: &str) -> u32 {
-        F_FIRST_NATIVE + self.native_position(name)
+        self.first_native() + self.native_position(name)
     }
 
     fn first_helper(&self) -> u32 {
-        F_FIRST_NATIVE + self.natives.len() as u32
+        self.first_native() + self.natives.len() as u32
     }
 
     fn helper_index(&self, h: Helper) -> u32 {
         self.first_helper() + self.helper_position(h)
     }
 
+    fn page_walk_index(&self) -> u32 {
+        self.first_helper() + self.helpers.len() as u32
+    }
+
     /// Of the translated function at position `i` of the table.
     fn function_index(&self, i: u32) -> u32 {
-        self.first_helper() + self.helpers.len() as u32 + i
+        self.page_walk_index() + u32::from(self.page_walk) + i
     }
 }
 
@@ -318,6 +368,7 @@ enum Callee {
     /// By position in the `Needs` of the function that calls it.
     Helper(u32),
     Native(u32),
+    PageWalk,
     /// By position in the table.
     Function(u32),
 }
@@ -351,6 +402,7 @@ impl<'a> ModuleGen<'a> {
             names: None,
             code: None,
             smc_ranges: Vec::new(),
+            smc_pages: None,
         }
     }
 
@@ -406,6 +458,21 @@ impl<'a> ModuleGen<'a> {
     pub fn with_smc_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
         self.smc_ranges = ranges;
         self
+    }
+
+    /// The pages of `abi::SMC_PAGES_SECTION`.
+    pub fn with_smc_pages(mut self, pages: Vec<u32>) -> Self {
+        self.smc_pages = Some(pages);
+        self
+    }
+
+    /// Whether the module has the import for device accesses.
+    fn has_mmio(&self) -> bool {
+        self.cfg.protected.is_some_and(|p| p.mmio)
+    }
+
+    fn walks_pages(&self) -> bool {
+        self.cfg.protected.is_some_and(|p| !p.flat)
     }
 
     /// Generates the module of `funcs`.
@@ -501,7 +568,22 @@ impl<'a> ModuleGen<'a> {
             imports::PREEMPT,
             EntityType::Function(T_PREEMPT),
         );
-        // Native implementations follow (F_FIRST_NATIVE on).
+        if needs.mmio {
+            // mmio(cpu, address, size, write) has the type of `fault`.
+            imp.import(
+                imports::MODULE,
+                imports::MMIO,
+                EntityType::Function(T_FAULT),
+            );
+        }
+        if needs.port_out32 {
+            // hle_out32(config, cpu) has the type of `preempt`.
+            imp.import(
+                imports::MODULE,
+                imports::HLE_OUT32,
+                EntityType::Function(T_PREEMPT),
+            );
+        }
         for (&(n, _), &t) in needs.natives.iter().zip(&native_type_idx) {
             imp.import(imports::MODULE, n, EntityType::Function(t));
         }
@@ -538,6 +620,9 @@ impl<'a> ModuleGen<'a> {
         if self.code64 {
             globals.push(imports::CODE_PAGES);
         }
+        if needs.port_out32 {
+            globals.push(imports::HLE_OUT32_CONFIG);
+        }
         for name in globals {
             imp.import(
                 imports::MODULE,
@@ -559,6 +644,9 @@ impl<'a> ModuleGen<'a> {
         let mut fsec = FunctionSection::new();
         for &t in &helper_type_idx {
             fsec.function(t);
+        }
+        if needs.page_walk {
+            fsec.function(T_FAULT);
         }
         for _ in entries {
             fsec.function(T_FN);
@@ -608,12 +696,20 @@ impl<'a> ModuleGen<'a> {
                 helpers.extend_from_slice(body);
             });
         }
+        if needs.page_walk {
+            let body = page_walk::generate().into_raw_body();
+            encode::index(&mut helpers, body.len() as u32);
+            helpers.extend_from_slice(&body);
+        }
 
         // Names, for profilers and debuggers: `symbol@address` or
         // `x86_address`.
         let mut fnames = NameMap::new();
         for (i, h) in needs.helpers.iter().enumerate() {
             fnames.append(needs.first_helper() + i as u32, &format!("helper_{h:?}"));
+        }
+        if needs.page_walk {
+            fnames.append(needs.page_walk_index(), "page_walk");
         }
         for (i, entry) in entries.iter().enumerate() {
             let name = match self.names.and_then(|names| names.get(entry)) {
@@ -652,6 +748,10 @@ impl<'a> ModuleGen<'a> {
             }
             custom_section(&mut end, "wwt.smc_ranges", &data);
         }
+        if let Some(pages) = &self.smc_pages {
+            let data: Vec<u8> = pages.iter().flat_map(|page| page.to_le_bytes()).collect();
+            custom_section(&mut end, abi::SMC_PAGES_SECTION, &data);
+        }
         // Per function, in table order (see `Residue`).
         let residue: Vec<Residue> = bodies.iter().map(|b| b.residue).collect();
         let residue = serde_json::to_vec(&residue).unwrap();
@@ -662,15 +762,18 @@ impl<'a> ModuleGen<'a> {
             end.extend_from_slice(&((traps / TRAP_ROW) as u32).to_le_bytes());
         }
 
+        let hints = branch_hints(&bodies, &needs);
+
         // The module may be large: it is allocated once, with four bytes to
         // spare, so that a host can put the length in front without a copy.
-        let count = needs.helpers.len() + entries.len();
+        let count = needs.helpers.len() + usize::from(needs.page_walk) + entries.len();
         let sizes: Vec<usize> = bodies.iter().map(|b| b.size(&needs)).collect();
         let entry_bytes: usize = sizes.iter().map(|&size| leb_len(size) + size).sum();
         let code = leb_len(count) + helpers.len() + entry_bytes;
-        let size = start.len() + 1 + leb_len(code) + code + end.len() + traps;
+        let size = start.len() + hints.len() + 1 + leb_len(code) + code + end.len() + traps;
         let mut out = Vec::with_capacity(size + 4);
         out.extend_from_slice(&start);
+        out.extend_from_slice(&hints);
         out.push(SectionId::Code as u8);
         code.encode(&mut out);
         count.encode(&mut out);
@@ -722,6 +825,11 @@ impl<'a> ModuleGen<'a> {
             self.code64,
             "function and module code width differ"
         );
+        assert_eq!(
+            f.protected,
+            self.cfg.protected.is_some(),
+            "function and module protection differ"
+        );
         let Scratch {
             cfg,
             next_cfg,
@@ -737,7 +845,11 @@ impl<'a> ModuleGen<'a> {
             blocks: f.blocks.len(),
             preempt: cfg.preempt.clone(),
             irreducible: !cfg.reducible,
-            needs: Needs::of(&f),
+            needs: Needs {
+                mmio: self.has_mmio(),
+                page_walk: self.walks_pages(),
+                ..Needs::of(&f)
+            },
         };
         if lifted.irreducible {
             let f = f.to_mut();
@@ -776,6 +888,37 @@ fn custom_section(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// The section that tells the engine which branches are hardly ever taken, so
+/// that it keeps their code, and what registers it spills around their calls,
+/// off the common path. It has to come before the code.
+fn branch_hints(bodies: &[FunctionCode], needs: &Needs) -> Vec<u8> {
+    let mut data = vec![];
+    let hinted = bodies.iter().filter(|b| !b.unlikely.is_empty()).count();
+    encode::index(&mut data, hinted as u32);
+    for (i, body) in bodies.iter().enumerate() {
+        if body.unlikely.is_empty() {
+            continue;
+        }
+        encode::index(&mut data, needs.function_index(i as u32));
+        encode::index(&mut data, body.unlikely.len() as u32);
+        // The numbers put in before a branch moved it.
+        let mut numbers = body.numbers(needs).peekable();
+        let mut moved = 0;
+        for &at in &body.unlikely {
+            while let Some((_, n)) = numbers.next_if(|&(place, _)| place <= at as usize) {
+                moved += leb_len(n as usize);
+            }
+            encode::index(&mut data, at + moved as u32);
+            data.extend_from_slice(&[1, 0]);
+        }
+    }
+    let mut out = vec![];
+    if hinted != 0 {
+        custom_section(&mut out, "metadata.code.branch_hint", &data);
+    }
+    out
+}
+
 /// Everything before the `len` bytes of data of a custom section.
 fn custom_section_header(out: &mut Vec<u8>, name: &str, len: usize) {
     out.push(SectionId::Custom as u8);
@@ -791,6 +934,8 @@ pub struct FunctionCode {
     code_len: usize,
     /// In the order of their places.
     calls: Box<[Call]>,
+    /// The places of branches the engine should take for unlikely.
+    unlikely: Box<[u32]>,
     needs: Needs,
     residue: Residue,
 }
@@ -814,6 +959,7 @@ impl FunctionCode {
             let number = match call.callee {
                 Callee::Helper(i) => module.helper_index(self.needs.helpers[i as usize]),
                 Callee::Native(i) => module.native_index(self.needs.natives[i as usize].0),
+                Callee::PageWalk => module.page_walk_index(),
                 Callee::Function(i) => module.function_index(i),
             };
             (call.at as usize, number)
@@ -862,6 +1008,25 @@ struct TrapSite {
     /// The x86 instruction it belongs to.
     eip: u64,
     write: bool,
+}
+
+/// Bytes to look up in the page tables.
+#[derive(Clone, Copy)]
+enum Span {
+    /// The instruction.
+    Code {
+        size: u8,
+    },
+    Access {
+        addr: V,
+        offset: u32,
+        size: u8,
+    },
+    /// `len` can be 0.
+    Range {
+        addr: V,
+        len: V,
+    },
 }
 
 /// The memory operand of the 32-bit instruction at `eip`, for `wwt.traps`
@@ -1012,6 +1177,8 @@ struct Tables {
     steps: Vec<BodyStep>,
     calls: Vec<Call>,
     trap_sites: Vec<TrapSite>,
+    /// Where the `if`s start that are hardly ever taken (see `if_unlikely`).
+    unlikely: Vec<u32>,
     /// Shared fault blocks: (state mask, fault code), in creation order.
     fault_blocks: Vec<(StateMask, u32)>,
     /// What is left of the expression being emitted, last part first.
@@ -1058,6 +1225,8 @@ struct FnGen<'g, 'a> {
     open_labels: u32,
     /// The faulting instruction's address, for the shared fault blocks.
     fault_eip: u32,
+    /// State a preemption check reloads after the host's answer.
+    reload_after: StateMask,
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
     smc_pending: u32,
@@ -1066,6 +1235,12 @@ struct FnGen<'g, 'a> {
     /// The entry in `StoreSpans` of the current store.
     record_span: Option<(i32, i32)>,
     tmp_i32b: u32,
+    /// Protected mode: the page cache.
+    page_tlb: u32,
+    /// Protected mode, for accesses the host may have to serve: whether it
+    /// does, and the address.
+    mmio_access: u32,
+    mmio_address: u32,
     tmp_i64: u32,
     tmp_i64b: u32,
     /// Scratch address in the memory's address type.
@@ -1106,6 +1281,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         t.out.clear();
         t.calls.clear();
         t.trap_sites.clear();
+        t.unlikely.clear();
         t.fault_blocks.clear();
         t.facts.clear();
         t.alias.clear();
@@ -1127,6 +1303,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
             smc_record: m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64,
             record_span: None,
             tmp_i32b: 0,
+            reload_after: 0,
+            page_tlb: UNASSIGNED,
+            mmio_access: UNASSIGNED,
+            mmio_address: UNASSIGNED,
             tmp_i64: 0,
             tmp_i64b: UNASSIGNED,
             tmp_ma: UNASSIGNED,
@@ -1155,6 +1335,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             g.smc_pending = g.new_local(ValType::I32);
         }
         g.tmp_i32b = g.new_local(ValType::I32);
+        if m.walks_pages() {
+            g.page_tlb = g.new_local(ValType::I32);
+        }
+        if m.has_mmio() {
+            g.mmio_access = g.new_local(ValType::I32);
+            g.mmio_address = g.new_local(ValType::I32);
+        }
         g.tmp_i64 = g.new_local(ValType::I64);
         // Scratch for 64-bit addresses, only in code that has them (keeps
         // 32-bit output unchanged).
@@ -1190,6 +1377,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             fault_blocks,
             calls,
             trap_sites,
+            unlikely,
             ..
         } = self.t;
         debug_assert!(trap_sites.last().is_none_or(|s| s.at < len));
@@ -1211,6 +1399,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         for call in &mut *calls {
             call.at += body as u32;
         }
+        for at in &mut *unlikely {
+            *at += body as u32;
+        }
         for s in &*trap_sites {
             let (operand, disp) = match self.m.code.and_then(|c| mem_operand(c, s.eip)) {
                 Some((o, d)) => (abi::trap::OPERAND | o, d),
@@ -1225,6 +1416,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             bytes,
             code_len,
             calls: calls.as_slice().into(),
+            unlikely: unlikely.as_slice().into(),
             needs: self.lifted.needs,
             residue: self.residue,
         }
@@ -1301,6 +1493,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
         encode::put(&mut self.t.out, &i);
         // Dropping it would first find out that there is nothing to free.
         std::mem::forget(i);
+    }
+
+    /// An `if` whose code hardly ever runs: checks that fail, calls to the
+    /// host.
+    fn if_unlikely(&mut self) {
+        self.t.unlikely.push(self.t.out.len() as u32);
+        self.emit(W::If(BlockType::Empty));
     }
 
     /// Emits a call or, with `tail`, a tail call.
@@ -1549,12 +1748,38 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalGet(0));
         self.emit(W::LocalGet(self.fault_eip));
         self.store_eip();
+        let info = if code == fault::PORT_OUT32 {
+            self.port_out32()
+        } else {
+            self.fault_info()
+        };
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(code as i32));
         self.emit(W::LocalGet(self.fault_eip));
-        self.emit(W::LocalGet(self.fault_info()));
+        self.emit(W::LocalGet(info));
         self.emit(W::Call(F_FAULT));
         self.emit(W::Return);
+    }
+
+    /// At `out dx, eax`: has the host's WebAssembly function complete it, and
+    /// goes on after it. Returns the local with the fault information for when
+    /// that declined, which changed nothing.
+    fn port_out32(&mut self) -> u32 {
+        let answer = self.tmp_i32;
+        self.emit(W::GlobalGet(G_HLE_OUT32_CONFIG));
+        self.emit(W::LocalGet(0));
+        self.emit(W::Call(F_FIRST_OPTIONAL + u32::from(self.m.has_mmio())));
+        self.emit(W::LocalTee(answer));
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Eq);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(self.fault_eip));
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Add);
+        self.emit(W::LocalSet(self.tmp_i32b));
+        self.call_lookup(self.tmp_i32b, true);
+        self.emit(W::End);
+        answer
     }
 
     // ---- Lookup --------------------------------------------------------------
@@ -1659,7 +1884,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(d));
         self.emit(W::I32Const(MAX_CALL_DEPTH as i32));
         self.emit(W::I32GeU);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         match target {
             CallTarget::Direct(addr) => self.code_const(*addr),
             CallTarget::Indirect(v) => self.get_code(*v),
@@ -1710,7 +1935,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let f = self.f;
         self.find_labels();
         self.count(Event::Entry, 1);
-        self.smc_poll(f.entry);
+        if f.protected {
+            // Code can go round through functions without a loop in any.
+            self.preempt_at(f.entry, 0);
+        } else {
+            self.smc_poll(f.entry);
+        }
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
         self.reload(live);
@@ -1845,17 +2075,38 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let Some(resume) = self.resume_addr(src, tgt) else {
             return;
         };
-        self.preempt_at(resume, self.a.dirty_end(src));
+        // The thread resumes at `tgt`, so flags dead there need no write-back.
+        let read = opt::fault_sync(self.f) | self.a.state_live_in(tgt);
+        let dirty = self.a.dirty_end(src) & read;
+        self.reload_after = self.a.state_live_in(tgt) & ALL_STATE;
+        self.preempt_at(resume, dirty);
+        self.reload_after = 0;
     }
 
     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
         self.count(Event::PreemptPoll, 1);
-        self.emit(W::GlobalGet(G_TICK));
-        self.emit(W::I32Load(memarg(0, 2)));
-        self.emit(W::LocalGet(0));
-        self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
-        self.emit(W::I32GeU);
-        self.emit(W::If(BlockType::Empty));
+        if self.f.protected {
+            // The slice is a number of instructions. Their count can wrap
+            // around within one.
+            if dirty & opt::state_bit(RETIRED) != 0 {
+                self.get(RETIRED);
+            } else {
+                self.emit(W::LocalGet(0));
+                self.emit(W::I32Load(memarg(cpu::RETIRED_INSNS, 2)));
+            }
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
+            self.emit(W::I32Sub);
+            self.emit(W::I32Const(0));
+            self.emit(W::I32GeS);
+        } else {
+            self.emit(W::GlobalGet(G_TICK));
+            self.emit(W::I32Load(memarg(0, 2)));
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
+            self.emit(W::I32GeU);
+        }
+        self.if_unlikely();
         self.sync(dirty);
         self.emit(W::LocalGet(0));
         self.code_const(resume);
@@ -1868,6 +2119,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         });
         self.emit(W::Return);
         self.emit(W::End);
+        self.reload(self.reload_after);
         self.emit(W::End);
     }
 
@@ -2063,11 +2315,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(t));
                 self.code_const(ret);
                 self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
-                self.emit(W::If(BlockType::Empty));
+                self.if_unlikely();
                 self.emit(W::LocalGet(t));
                 self.emit(W::Return);
                 self.emit(W::End);
-                self.smc_poll(ret);
+                if !f.protected {
+                    self.smc_poll(ret);
+                }
                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
                 self.reload(live);
                 self.do_branch(x, cont);
@@ -2076,7 +2330,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let addr = *addr;
                 // Demand translation can split a loop across modules at a
                 // known code entry. Its backward exit is still a back edge.
-                if addr <= blk.addr {
+                // (In protected mode every function's entry checks.)
+                if addr <= blk.addr && !f.protected {
                     self.preempt_at(addr, dirty);
                 }
                 self.sync(dirty);
@@ -2099,7 +2354,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get_code(*v);
                 self.emit(W::Return);
             }
-            Term::JmpInd(v) => {
+            Term::JmpInd(v, _) => {
                 self.sync(dirty);
                 self.get_code(*v);
                 let t = self.tmp_code();
@@ -2543,11 +2798,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
         vreg.fact = self.t.facts.len() as u32;
     }
 
-    /// Pushes the largest valid `address - NULL_LIMIT` for an access of up
+    fn null_limit(&self) -> u32 {
+        abi::addr::null_limit(self.f.protected)
+    }
+
+    /// Pushes the largest valid `address - null limit` for an access of up
     /// to 16 bytes.
     fn guest_check_value(&mut self) {
+        let below = self.null_limit() + 16;
         match self.m.cfg.guest_limit {
-            Some(l) => self.emit(W::I32Const(l.wrapping_sub(NULL_LIMIT + 16) as i32)),
+            Some(l) => self.emit(W::I32Const(l.wrapping_sub(below) as i32)),
             None => self.emit(W::GlobalGet(G_GUEST_CHECK)),
         }
     }
@@ -2588,10 +2848,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Pushes the guest-check global as an i64.
     fn guest_check_i64(&mut self) {
+        let below = self.null_limit() + 16;
         match self.m.cfg.guest_limit {
-            Some(l) if !self.mem64() => {
-                self.emit(W::I64Const(l.wrapping_sub(NULL_LIMIT + 16) as i64))
-            }
+            Some(l) if !self.mem64() => self.emit(W::I64Const(l.wrapping_sub(below) as i64)),
             _ => {
                 self.emit(W::GlobalGet(G_GUEST_CHECK));
                 if !self.mem64() {
@@ -2614,6 +2873,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::I32Const(size as i32 - 1));
         self.emit(W::I32And);
+    }
+
+    fn fault_sync(&self) -> StateMask {
+        opt::fault_sync(self.f)
     }
 
     /// The access violation code for a read or a write.
@@ -2648,11 +2911,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I64Sub);
             self.guest_check_i64();
             self.emit(W::I64GtU);
-            self.emit(W::If(BlockType::Empty));
+            self.if_unlikely();
             self.emit(W::LocalGet(self.tmp_i64b));
             self.emit(W::I32WrapI64);
             self.emit(W::LocalSet(self.tmp_i32b));
-            self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+            self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
             self.emit(W::End);
             return;
         }
@@ -2662,12 +2925,219 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I32Add);
         }
         self.emit(W::LocalTee(self.tmp_i32b));
-        self.emit(W::I32Const(NULL_LIMIT as i32));
-        self.emit(W::I32Sub);
+        if self.null_limit() != 0 {
+            self.emit(W::I32Const(self.null_limit() as i32));
+            self.emit(W::I32Sub);
+        }
         self.guest_check_value();
         self.emit(W::I32GtU);
+        self.if_unlikely();
+        self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
+        self.emit(W::End);
+    }
+
+    /// Protected mode: checks the page tables for all bytes of `span`, unless
+    /// the guest has none. With `mmio`, sets `mmio_access` and `mmio_address`:
+    /// pages the host serves will do. Faults with `code` at the first byte
+    /// that cannot be accessed.
+    fn check_pages(&mut self, span: Span, code: u32, mmio: bool, dirty: StateMask, eip: u64) {
+        if !self.m.walks_pages() {
+            return;
+        }
+        let (first, last) = (self.tmp_i32b, self.tmp_i32);
+        let write = code == fault::ACCESS_VIOLATION_WRITE;
+        if mmio {
+            self.emit(W::I32Const(0));
+            self.emit(W::LocalSet(self.mmio_access));
+        }
+        match span {
+            Span::Code { .. } => self.emit(W::I32Const(eip as i32)),
+            Span::Access { addr, offset, .. } => self.address(addr, offset),
+            Span::Range { addr, .. } => self.get(addr),
+        }
+        if mmio {
+            self.emit(W::LocalTee(self.mmio_address));
+        }
+        self.emit(W::LocalSet(first));
+        if let Span::Range { len, .. } = span {
+            self.get(len);
+            self.emit(W::If(BlockType::Empty));
+        }
+        self.emit(W::LocalGet(first));
+        match span {
+            Span::Code { size: 1 } | Span::Access { size: 1, .. } => {}
+            Span::Code { size } | Span::Access { size, .. } => {
+                self.emit(W::I32Const(size as i32 - 1));
+                self.emit(W::I32Add);
+            }
+            Span::Range { len, .. } => {
+                self.get(len);
+                self.emit(W::I32Const(1));
+                self.emit(W::I32Sub);
+                self.emit(W::I32Add);
+            }
+        }
+        self.emit(W::LocalSet(last));
+        self.emit(W::Block(BlockType::Empty));
+        if let Span::Code { size } | Span::Access { size, .. } = span {
+            self.probe_page_tlb(first, last, size, write);
+        }
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_DIRECTORY, 2)));
         self.emit(W::If(BlockType::Empty));
-        self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+        self.walk_pages(first, last, write, mmio, code, dirty, eip);
+        self.emit(W::End);
+        self.emit(W::End);
+        if let Span::Range { .. } = span {
+            self.emit(W::End);
+        }
+    }
+
+    /// Leaves the block around it if the page cache has the page of the
+    /// `size` bytes from `first` to `last`.
+    fn probe_page_tlb(&mut self, first: u32, last: u32, size: u8, write: bool) {
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::PAGE_TLB, 2)));
+        self.emit(W::LocalTee(self.page_tlb));
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(self.page_tlb));
+        self.emit(W::LocalGet(first));
+        self.emit(W::I32Const(12));
+        self.emit(W::I32ShrU);
+        self.emit(W::I32Add);
+        self.emit(W::I32Load8U(memarg(0, 0)));
+        self.emit(W::I32Const(if write {
+            page_tlb::WRITE
+        } else {
+            page_tlb::READ
+        }));
+        self.emit(W::I32And);
+        if size > 1 {
+            // Bytes on two pages are left to the walk.
+            if write {
+                self.emit(W::I32Const(page_tlb::WRITE.trailing_zeros() as i32));
+                self.emit(W::I32ShrU);
+            }
+            self.emit(W::LocalGet(first));
+            self.emit(W::LocalGet(last));
+            self.emit(W::I32Xor);
+            self.emit(W::I32Const(0x1000));
+            self.emit(W::I32LtU);
+            self.emit(W::I32And);
+        }
+        self.emit(W::BrIf(1));
+        self.emit(W::End);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_pages(
+        &mut self,
+        first: u32,
+        last: u32,
+        write: bool,
+        mmio: bool,
+        code: u32,
+        dirty: StateMask,
+        eip: u64,
+    ) {
+        let route = self.tmp_map;
+        let permissions = if write {
+            page_walk::WRITE
+        } else {
+            page_walk::READ
+        };
+        let allowed = if mmio { page_walk::ALLOW_MMIO } else { 0 };
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(first));
+        self.emit(W::LocalGet(last));
+        self.emit(W::I32Const(permissions | allowed));
+        self.call(Callee::PageWalk, false);
+        self.emit(W::LocalTee(route));
+        self.emit(W::I32Const(0));
+        self.emit(W::I32LtS);
+        self.emit(W::If(BlockType::Empty));
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::FAULT_ADDR, 2)));
+        self.emit(W::LocalSet(self.fault_info()));
+        self.raise(dirty & self.fault_sync(), code, eip);
+        self.emit(W::End);
+        if mmio {
+            self.emit(W::LocalGet(route));
+            self.emit(W::LocalSet(self.mmio_access));
+        }
+    }
+
+    /// Pushes `addr + offset`, an i32 address.
+    fn address(&mut self, addr: V, offset: u32) {
+        self.get(addr);
+        if offset != 0 {
+            self.emit(W::I32Const(offset as i32));
+            self.emit(W::I32Add);
+        }
+    }
+
+    /// Whether the host may have to serve this access.
+    fn may_be_mmio(&self, mem: &Mem) -> bool {
+        self.m.has_mmio() && self.needs_check(mem) && !mem.atomic
+    }
+
+    /// Has the host load `cpu.MMIO_DATA` from the device register at
+    /// `mmio_address` or store it there.
+    fn mmio_transfer(&mut self, size: u8, write: bool, dirty: StateMask, eip: u64) {
+        // The host's clock is the instruction counter.
+        self.sync(dirty & opt::state_bit(RETIRED));
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(self.mmio_address));
+        self.emit(W::I32Const(size as i32));
+        self.emit(W::I32Const(i32::from(write)));
+        self.emit(W::Call(F_FIRST_OPTIONAL));
+        self.emit(W::LocalTee(self.tmp_i32b));
+        self.emit(W::I32Const(-1));
+        self.emit(W::I32Ne);
+        self.emit(W::If(BlockType::Empty));
+        self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
+        self.emit(W::End);
+    }
+
+    /// Pushes the address of `cpu.MMIO_DATA`.
+    fn mmio_data(&mut self) {
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Const(cpu::MMIO_DATA as i32));
+        self.emit(W::I32Add);
+    }
+
+    /// A load the host may serve: it goes through `cpu.MMIO_DATA` then.
+    fn mmio_load(&mut self, inst: &Inst, addr: V, mem: &Mem, dirty: StateMask) {
+        self.emit(W::LocalGet(self.mmio_access));
+        self.emit(W::If(BlockType::Result(ValType::I32)));
+        self.mmio_transfer(mem.size, false, dirty, inst.eip);
+        self.mmio_data();
+        self.emit(W::Else);
+        if !self.check_covered(addr, mem.offset) {
+            self.check_addr(addr, mem.offset, false, dirty, inst.eip);
+            self.checked(addr, mem.offset);
+        }
+        self.address(addr, mem.offset);
+        self.emit(W::End);
+        let ty = self.f.ty(inst.dst.unwrap());
+        self.emit(load_instr(ty, &Mem { offset: 0, ..*mem }, false));
+    }
+
+    fn mmio_store(&mut self, eip: u64, addr: V, val: V, mem: &Mem, dirty: StateMask) {
+        self.emit(W::LocalGet(self.mmio_access));
+        self.emit(W::If(BlockType::Result(ValType::I32)));
+        self.mmio_data();
+        self.emit(W::Else);
+        self.check_store(addr, mem.offset, mem.size, false, dirty, eip);
+        self.checked(addr, mem.offset);
+        self.address(addr, mem.offset);
+        self.emit(W::End);
+        self.get(val);
+        let ty = self.f.ty(val);
+        self.emit(store_instr(ty, &Mem { offset: 0, ..*mem }, false));
+        self.emit(W::LocalGet(self.mmio_access));
+        self.emit(W::If(BlockType::Empty));
+        self.mmio_transfer(mem.size, true, dirty, eip);
         self.emit(W::End);
     }
 
@@ -2773,8 +3243,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(self.tmp_map));
         self.emit(W::I32Const(store_map::CODE as i32));
         self.emit(W::I32And);
-        self.emit(W::If(BlockType::Empty));
-        if self.smc_pending != UNASSIGNED {
+        self.if_unlikely();
+        if self.smc_pending != UNASSIGNED && !self.f.protected {
             self.smc_note_page(a);
             self.emit(W::End);
             return;
@@ -2801,6 +3271,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Const(!(store_map::CODE as i32)));
         self.emit(W::I32And);
         self.emit(W::I32Store8(memarg(o, 0)));
+        if self.f.protected {
+            self.smc_note_page(a);
+        }
         self.emit(W::End);
     }
 
@@ -2834,8 +3307,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.check_code_write(la, off);
             return;
         }
+        if self.f.protected {
+            // Any page may be written and run.
+            self.check_store_map(v, off, size, dirty, eip);
+            return;
+        }
         self.code_writable();
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         self.check_store_map(v, off, size, dirty, eip);
         if plain {
             self.emit(W::Else);
@@ -2858,7 +3336,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(map));
         self.emit(W::I32Const((store_map::CODE | store_map::CODE_NEXT) as i32));
         self.emit(W::I32And);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         // The next page's code matters only to a store that crosses into it.
         self.emit(W::LocalGet(map));
         self.emit(W::I32Const(store_map::CODE as i32));
@@ -2908,7 +3386,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::SMC_WRITTEN, 2)));
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
         self.code_const(resume);
@@ -2942,7 +3420,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::LocalSet(a));
         self.store_map_byte(a);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         if mem {
             self.check_addr(v, off, true, dirty, eip);
             // It runs only on the slow path: not a check.
@@ -2969,9 +3447,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn note_nonstandard_code_store(&mut self, addr: u32, off: u32, size: u8) {
-        if self.smc_pending != UNASSIGNED {
+        if self.smc_pending != UNASSIGNED && !self.f.protected {
             self.code_writable();
-            self.emit(W::If(BlockType::Empty));
+            self.if_unlikely();
             self.note_code_store(addr, off, size);
             self.emit(W::End);
         }
@@ -3057,6 +3535,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let la = self.addr_local(addr);
         self.record_code_write(la, mem.offset);
         if mem.space == Space::Trusted {
+            if self.f.protected {
+                self.check_store_map(addr, mem.offset, mem.size, dirty, eip);
+            }
             self.note_nonstandard_code_store(la, mem.offset, mem.size);
         }
         let vty = self.f.ty(val);
@@ -3083,6 +3564,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// going to its local (a stackified value, emitted at its use).
     fn inst_value(&mut self, inst: &Inst, dirty: StateMask, keep: bool) {
         let ty = inst.dst.map(|d| self.f.ty(d));
+        if self.f.protected {
+            self.check_inst_pages(inst, dirty);
+        }
         match &inst.op {
             Op::Const(c) => {
                 let c = *c;
@@ -3109,6 +3593,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get(*cond);
                 self.operation(&inst.op);
             }
+            Op::Load { addr, mem } if self.may_be_mmio(mem) => {
+                self.mmio_load(inst, *addr, mem, dirty);
+            }
             Op::Load { addr, mem } => {
                 let checks = self.needs_check(mem) && !self.check_covered(*addr, mem.offset);
                 if checks && self.trap_access(*addr, mem) {
@@ -3120,6 +3607,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 } else {
                     self.load(inst, *addr, mem, checks, dirty);
                 }
+            }
+            Op::Store { addr, val, mem } if self.may_be_mmio(mem) => {
+                self.mmio_store(inst.eip, *addr, *val, mem, dirty);
             }
             Op::Store { addr, val, mem } => {
                 let covered = mem.space == Space::Guest && self.check_covered(*addr, mem.offset);
@@ -3137,9 +3627,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
             Op::AtomicRmw { op, addr, val, mem } => {
-                if mem.space == Space::Guest && self.m.cfg.mem_checks {
-                    self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
-                }
+                self.check_atomic(*addr, mem, dirty, inst.eip);
                 let mut la = self.addr_local(*addr);
                 self.record_code_write(la, mem.offset);
                 if mem.space != Space::Native {
@@ -3212,7 +3700,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.emit(W::Drop);
                     }
                     self.code_writable();
-                    self.emit(W::If(BlockType::Empty));
+                    self.if_unlikely();
                     self.check_code_write(la, mem.offset);
                     self.emit(W::End);
                     return;
@@ -3224,9 +3712,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 new,
                 mem,
             } => {
-                if mem.space == Space::Guest && self.m.cfg.mem_checks {
-                    self.check_addr(*addr, mem.offset, true, dirty, inst.eip);
-                }
+                self.check_atomic(*addr, mem, dirty, inst.eip);
                 let la = self.addr_local(*addr);
                 self.record_code_write(la, mem.offset);
                 if mem.space != Space::Native {
@@ -3357,6 +3843,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(vec_instr(op));
                 }
             }
+            Op::CheckFetch { .. } => {}
+            Op::SmcBarrier(next) if self.f.protected => {
+                self.emit(W::LocalGet(self.smc_pending));
+                self.emit(W::If(BlockType::Empty));
+                self.sync(dirty);
+                self.emit(W::LocalGet(0));
+                self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
+                self.get_code(*next);
+                self.emit(W::I32Const(0));
+                self.emit(W::Call(F_FAULT));
+                self.emit(W::Return);
+                self.emit(W::End);
+            }
             Op::SmcBarrier(next) => {
                 self.emit(W::LocalGet(self.smc_pending));
                 self.emit(W::If(BlockType::Empty));
@@ -3407,7 +3906,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get(*info);
                 let t = self.f.ty(*info);
                 self.set_fault_info(t);
-                self.raise(dirty & FAULT_SYNC, *code, inst.eip);
+                self.raise(dirty & self.fault_sync(), *code, inst.eip);
                 self.emit(W::End);
             }
             Op::Cond(_) | Op::Eflags => panic!("flag reads must be lowered before codegen"),
@@ -3420,6 +3919,58 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(W::Drop);
                 }
             }
+        }
+    }
+
+    /// The page checks of an instruction, which come before all others.
+    fn check_inst_pages(&mut self, inst: &Inst, dirty: StateMask) {
+        let eip = inst.eip;
+        match inst.op {
+            Op::CheckFetch { size } => {
+                let code = fault::ACCESS_VIOLATION_EXECUTE;
+                self.check_pages(Span::Code { size }, code, false, dirty, eip);
+            }
+            Op::Load { addr, mem }
+            | Op::Store { addr, mem, .. }
+            | Op::AtomicRmw { addr, mem, .. }
+            | Op::AtomicCmpxchg { addr, mem, .. }
+                if self.needs_check(&mem) =>
+            {
+                let span = Span::Access {
+                    addr,
+                    offset: mem.offset,
+                    size: mem.size,
+                };
+                let code = Self::av_code(!matches!(inst.op, Op::Load { .. }));
+                let plain = matches!(inst.op, Op::Load { .. } | Op::Store { .. });
+                let mmio = plain && self.may_be_mmio(&mem);
+                self.check_pages(span, code, mmio, dirty, eip);
+            }
+            Op::MemCopy { dst, src, len } => {
+                let (from, to) = (
+                    Span::Range { addr: src, len },
+                    Span::Range { addr: dst, len },
+                );
+                self.check_pages(from, Self::av_code(false), false, dirty, eip);
+                self.check_pages(to, Self::av_code(true), false, dirty, eip);
+            }
+            Op::MemFill { dst, len, .. } => {
+                let span = Span::Range { addr: dst, len };
+                self.check_pages(span, Self::av_code(true), false, dirty, eip);
+            }
+            _ => {}
+        }
+    }
+
+    /// The checks before an atomic access. In protected mode those for code
+    /// come before the write, too.
+    fn check_atomic(&mut self, addr: V, mem: &Mem, dirty: StateMask, eip: u64) {
+        let checks = self.m.cfg.mem_checks;
+        if checks && (mem.space == Space::Guest || self.f.protected && mem.space != Space::Native) {
+            self.check_addr(addr, mem.offset, true, dirty, eip);
+        }
+        if self.f.protected && mem.space != Space::Native {
+            self.check_store_map(addr, mem.offset, mem.size, dirty, eip);
         }
     }
 
@@ -3450,7 +4001,22 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I64GtU);
             self.emit(W::I32Or);
             self.emit(W::If(BlockType::Empty));
-            self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+            self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
+            self.emit(W::End);
+            return;
+        }
+        if self.f.protected {
+            // The sum can pass 4 GB.
+            self.get(addr);
+            self.emit(W::LocalTee(self.tmp_i32b));
+            self.emit(W::I64ExtendI32U);
+            self.get(len);
+            self.emit(W::I64ExtendI32U);
+            self.emit(W::I64Add);
+            self.guest_check_i64();
+            self.emit(W::I64GtU);
+            self.emit(W::If(BlockType::Empty));
+            self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
             self.emit(W::End);
             return;
         }
@@ -3469,7 +4035,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32GtU);
         self.emit(W::I32Or);
         self.emit(W::If(BlockType::Empty));
-        self.raise(dirty & FAULT_SYNC, Self::av_code(write), eip);
+        self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
         self.emit(W::End);
     }
 
@@ -4293,7 +4859,7 @@ mod tests {
         let needs = super::Needs::of_module(std::iter::empty());
         assert_eq!(
             needs.helper_index(crate::ir::Helper::Eflags),
-            super::F_FIRST_NATIVE
+            super::F_FIRST_OPTIONAL
         );
     }
 

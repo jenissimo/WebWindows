@@ -2,9 +2,9 @@ name: BottleShip WWT
 
 on:
   pull_request:
-    branches: [bottleship/fast]
+    branches: [bottleship/fast, bottleship/one]
   push:
-    branches: [bottleship/fast]
+    branches: [bottleship/fast, bottleship/one]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   fast:
-    name: Fast i386 provider
+    name: i386 provider
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -34,14 +34,14 @@ jobs:
         run: |
           cargo test --locked -p wwt -p wwt-wasm
           cargo test --locked -p wwt --features call-samples --test event_counters
-          cargo test --locked -p wwt-testkit --test mem_forward --test instructions --test x87
+          cargo test --locked -p wwt-testkit --test mem_forward --test instructions --test protected --test x87
       - name: Build the BottleShip provider
         run: cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm
       - name: Check out the pinned BottleShip host
         uses: actions/checkout@v7
         with:
           repository: jenissimo/bottleship
-          ref: 7163a83e804adfbb1b2f2fb27a1084abdeb7c967
+          ref: a1a80f9b351d2e2e5306d1f174265176141a84ee
           path: bottleship
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
@@ -52,10 +52,18 @@ jobs:
         run: |
           install -m 644 "$GITHUB_WORKSPACE/target/wasm32-unknown-unknown/release-wasm/wwt_wasm.wasm" public/wwt-provider/wwt_abi11.wasm
           bun install --frozen-lockfile
-          cp ../.github/rep-fill.test.ts tools/tests/wwt-rep-fill.test.ts
-          bun test tools/tests/wwt-rep-fill.test.ts
           bun test tools/tests/pe-aot-native-progress.test.ts \
             tools/tests/wwt-abi11-default.test.ts \
+            tools/tests/wwt-cpu.test.ts \
             tools/tests/wwt-fast-smc.test.ts \
+            tools/tests/wwt-hot-smc.test.ts \
             tools/tests/wwt-instruction-coverage.test.ts \
-            tools/tests/wwt-x87-guard.test.ts
+            tools/tests/wwt-maskmov.test.ts \
+            tools/tests/wwt-port-io.test.ts \
+            tools/tests/wwt-rep-fill.test.ts \
+            tools/tests/wwt-x87-bcd.test.ts \
+            tools/tests/wwt-x87-block-edges.test.ts \
+            tools/tests/wwt-x87-compare-branch.test.ts \
+            tools/tests/wwt-x87-guard.test.ts \
+            tools/tests/wwt-x87-locals.test.ts \
+            tools/tests/wwt-x87-qword-copy.test.ts

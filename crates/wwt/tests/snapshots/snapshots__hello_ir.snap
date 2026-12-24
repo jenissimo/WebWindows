@@ -153,12 +153,6 @@ function 0x401000:
     v226 = I32Add ebp, v225
     edx = v226
     edi = v226
-    v230 = I32Sub ebp, v223
-    fk = const 0x203
-    fr = v230
-    fa = ebp
-    fb = v223
-    fc = const 0x0
     v732 = I32Ne ebp, v223
     br v732 ? b4 : b3
   b10 @0x401075:
@@ -223,12 +217,6 @@ function 0x401000:
     v309 = const 0xffffffff
     v310 = I32Add edi, v309
     ebx = v310
-    v313 = I32Sub edi, v307
-    fk = const 0x203
-    fr = v313
-    fa = edi
-    fb = v307
-    fc = const 0x0
     v736 = I32Ne edi, v307
     br v736 ? b7 : b6
   b15 @0x4010a0:
@@ -277,12 +265,6 @@ function 0x401000:
     v370 = I32Add esi, edx
     esi = v370
     v371 = const 0x1
-    v373 = I32Sub ebx, v371
-    fk = const 0x203
-    fr = v373
-    fa = ebx
-    fb = const 0x1
-    fc = const 0x0
     v738 = I32GtU ebx, v371
     br v738 ? b10 : b20
   b19 @0x4010cf:
@@ -308,12 +290,6 @@ function 0x401000:
     v400 = I32Add v390, v397
     esi = v400
     v401 = const 0x1
-    v403 = I32Sub edi, v401
-    fk = const 0x203
-    fr = v403
-    fa = edi
-    fb = const 0x1
-    fc = const 0x0
     v740 = I32GtU edi, v401
     br v740 ? b5 : b13
   b21 @0x401295:
@@ -351,12 +327,6 @@ function 0x401000:
     v444 = I32Add edx, ebp
     edx = v444
     v445 = const 0x1
-    v447 = I32Sub esi, v445
-    fk = const 0x203
-    fr = v447
-    fa = esi
-    fb = const 0x1
-    fc = const 0x0
     v741 = I32GtU esi, v445
     br v741 ? b15 : b25
   b24 @0x4010f6:
@@ -414,12 +384,6 @@ function 0x401000:
     v509 = I32Add esi, ecx
     esi = v509
     v510 = const 0x1
-    v512 = I32Sub ebx, v510
-    fk = const 0x203
-    fr = v512
-    fa = ebx
-    fb = const 0x1
-    fc = const 0x0
     v743 = I32GtU ebx, v510
     br v743 ? b19 : b30
   b29 @0x401127:
@@ -483,12 +447,6 @@ function 0x401000:
     v581 = I32Add esi, eax
     esi = v581
     v582 = const 0x1
-    v584 = I32Sub ebp, v582
-    fk = const 0x203
-    fr = v584
-    fa = ebp
-    fb = const 0x1
-    fc = const 0x0
     v745 = I32GtU ebp, v582
     br v745 ? b24 : b35
   b34 @0x401157:
@@ -540,12 +498,6 @@ function 0x401000:
     v634 = I32Sub v633, v632
     store4.trusted [v631], v634
     v635 = const 0x1
-    v637 = I32Sub v624, v635
-    fk = const 0x203
-    fr = v637
-    fa = v624
-    fb = const 0x1
-    fc = const 0x0
     v747 = I32Ne v624, v635
     br v747 ? b29 : b40
   b39 @0x40116a:
@@ -588,12 +540,6 @@ function 0x401000:
     v675 = I32Add v668, eax
     edx = v675
     v676 = const 0x1
-    v678 = I32Sub edi, v676
-    fk = const 0x203
-    fr = v678
-    fa = edi
-    fb = const 0x1
-    fc = const 0x0
     v748 = I32GtU edi, v676
     br v748 ? b39 : b42
   b42 @0x40118c:
@@ -619,12 +565,6 @@ function 0x401000:
     v707 = I32Add esp, v706
     store4.trusted [v707], v703
     v708 = const 0x1
-    v710 = I32Sub v689, v708
-    fk = const 0x203
-    fr = v710
-    fa = v689
-    fb = const 0x1
-    fc = const 0x0
     v749 = I32Ne v689, v708
     br v749 ? b34 : b43
   b43 @0x4011ab:
@@ -734,16 +674,8 @@ function 0x401320:
     v175 = I32Add v149, v165
     v178 = load1+0x39 [v175]
     eax = v178
-    v181 = const 0xff
-    v182 = I32And v178, v181
-    v183 = I32And v182, v178
     v184 = const 0xff
-    v185 = I32And v183, v184
-    fk = const 0x5
-    fr = v185
-    fa = v182
-    fb = const 0x0
-    fc = const 0x0
+    v185 = I32And v178, v184
     v357 = const 0x0
     v358 = I32Ne v185, v357
     br v358 ? b3 : b4
@@ -792,12 +724,6 @@ function 0x401320:
     eax = esi
     esi = v218
     v242 = const 0x9
-    v244 = I32Sub eax, v242
-    fk = const 0x203
-    fr = v244
-    fa = eax
-    fb = const 0x9
-    fc = const 0x0
     v359 = I32GtU eax, v242
     br v359 ? b6 : b7
   b7 @0x401418:
@@ -836,12 +762,6 @@ function 0x401320:
     v281 = const 0x1
     v283 = I32Sub ecx, v281
     ecx = v283
-    v286 = I32Sub edx, v271
-    fk = const 0x203
-    fr = v286
-    fa = edx
-    fb = v271
-    fc = const 0x0
     v360 = I32Ne edx, v271
     br v360 ? b8 : b9
   b9 @0x401446:

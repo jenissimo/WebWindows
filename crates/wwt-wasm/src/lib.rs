@@ -13,13 +13,15 @@
 //! * `wwt_kernel() -> ptr` — the runtime kernel module, same format;
 //!   `wwt_kernel64()` for a 64-bit (memory64) memory and
 //!   `wwt_kernel_code64()` for x86-64 code on one (64-bit code addresses).
-//! * `wwt_abi() -> ptr` — the ABI JSON, same format.
+//! * `wwt_abi() -> ptr` — the ABI JSON, same format; `wwt_abi_protected()`
+//!   for modules made with `FLAG_PROTECTED`.
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod heap;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod threads;
 
+use wwt::codegen::Protected;
 use wwt::discover::FlatCode;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
@@ -28,6 +30,13 @@ use wwt::discover::FlatCode;
 /// `CodegenConfig::mem_traps`); bit 5: 32-bit x86 the guest can write
 /// (`CodegenConfig::smc_deopt`); bit 6: report the source ranges; bit 7:
 /// 32-bit x86 that only records code writes (`CodegenConfig::smc_record`).
+///
+/// Bit 8: protected mode (`Config::with_protected`), which overrides bits 0,
+/// 1, 4, 5, 6 and 7. Only with it, bit 9: data accesses go to device
+/// registers, too (`Protected::mmio`); bit 10: the guest has no page tables
+/// (`Protected::flat`); bit 11: `Config::page_local`, for PE files.
+///
+/// Bit 13: `LiftConfig::port_out32`.
 const FLAG_NO_MEM_CHECKS: u32 = 1;
 const FLAG_NO_SMC_CHECKS: u32 = 2;
 const FLAG_X64: u32 = 4;
@@ -36,6 +45,13 @@ const FLAG_MEM_TRAPS: u32 = 16;
 const FLAG_SMC_DEOPT: u32 = 32;
 const FLAG_SOURCE_RANGES: u32 = 64;
 const FLAG_SMC_RECORD: u32 = 128;
+const FLAG_PROTECTED: u32 = 1 << 8;
+const FLAG_MMIO: u32 = 1 << 9;
+const FLAG_FLAT: u32 = 1 << 10;
+const FLAG_PAGE_LOCAL: u32 = 1 << 11;
+/// `CodegenConfig::atomics`: guest threads run in parallel.
+const FLAG_ATOMICS: u32 = 1 << 12;
+const FLAG_PORT_OUT32: u32 = 1 << 13;
 
 fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let mut cfg = cfg;
@@ -54,6 +70,19 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     cfg.lift.smc_deopt = deopt;
     cfg.codegen.smc_deopt = deopt;
     cfg.codegen.report_source_ranges = deopt || flags & FLAG_SOURCE_RANGES != 0;
+    if flags & FLAG_PROTECTED != 0 {
+        cfg = cfg.with_protected(Protected {
+            mmio: flags & FLAG_MMIO != 0,
+            flat: flags & FLAG_FLAT != 0,
+        });
+        cfg.page_local = flags & FLAG_PAGE_LOCAL != 0;
+    }
+    cfg.lift.port_out32 = flags & FLAG_PORT_OUT32 != 0;
+    cfg.codegen.guest_limit = guest_limit(flags);
+    cfg.codegen.atomics = flags & FLAG_ATOMICS != 0;
+    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS | FLAG_PROTECTED) == 0 {
+        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
+    }
     let mode = if flags & FLAG_X64 != 0 {
         wwt::ir::Mode::X64
     } else {
@@ -120,7 +149,7 @@ pub unsafe extern "C" fn wwt_translate(
     } else {
         std::slice::from_raw_parts(known, n_known).to_vec()
     };
-    let mut cfg = apply_flags(
+    let cfg = apply_flags(
         if opt_level == 0 {
             wwt::Config::fast()
         } else {
@@ -128,10 +157,6 @@ pub unsafe extern "C" fn wwt_translate(
         },
         flags,
     );
-    cfg.codegen.guest_limit = guest_limit(flags);
-    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS) == 0 {
-        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
-    }
     let src = FlatCode { base, bytes: code };
     match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
         Ok(t) => result(t.wasm),
@@ -263,10 +288,6 @@ unsafe fn translate_pe_impl(
         },
         flags,
     );
-    cfg.codegen.guest_limit = guest_limit(flags);
-    if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS) == 0 {
-        cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
-    }
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };
@@ -307,4 +328,9 @@ pub extern "C" fn wwt_kernel_code64() -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn wwt_abi() -> *mut u8 {
     result(wwt::abi::abi_json().into_bytes())
+}
+
+#[no_mangle]
+pub extern "C" fn wwt_abi_protected() -> *mut u8 {
+    result(wwt::abi::protected_abi_json().into_bytes())
 }

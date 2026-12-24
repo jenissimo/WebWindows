@@ -15,9 +15,12 @@ use crate::ir::*;
 use super::cfg::Cfg;
 use super::copies::each;
 use super::operands::reads;
-use super::{call_preserved, reset, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
+use super::{call_preserved, fault_sync, reset, StateMask, ALL_STATE, STATE_BITS};
 
 const ALL: u32 = u32::MAX;
+/// In Demand::found: no bit of the result is read, not even by a loop's
+/// next round.
+const NOTHING: V = V::MAX;
 
 /// Every bit up to the highest of `d`: what an add, subtract or multiply
 /// needs of its operands for those bits of its result.
@@ -105,6 +108,8 @@ fn facts(f: &Function, cfg: &Cfg, defs: &[u8], out: &mut Demand) -> bool {
                 Op::Bin(BinOp::I32Or | BinOp::I32Xor, a, b) => {
                     reducible |= p(a) != ALL || p(b) != ALL
                 }
+                // inc and dec keep the carry: in a loop its value feeds only itself.
+                Op::CallHelper(..) => reducible = true,
                 _ => {}
             }
             let Some(d) = i.dst.filter(|&d| d >= NUM_STATE) else {
@@ -314,7 +319,7 @@ fn term_demand(f: &Function, cfg: &Cfg, b: BlockId, state: &[StateDemand]) -> St
     if term.syncs() {
         out.read_whole(cfg.sync(f, b));
     } else if cfg.preempt[b as usize] {
-        out.read_whole(ALL_STATE);
+        out.read_whole(fault_sync(f));
     }
     for &s in cfg.succs(b) {
         out.add(&state[s as usize], pass);
@@ -378,10 +383,13 @@ fn walk(f: &Function, cfg: &Cfg, defs: &[u8], x: &mut Demand, at: usize, visit: 
             Some(v) => temp[v as usize],
             None => ALL,
         };
+        let i32_result = inst.dst.is_some_and(|v| f.vtypes[v as usize] == Ty::I32);
         if pure && d == 0 {
+            if i32_result && !matches!(inst.op, Op::Const(_)) {
+                found.push((visit, b, k as u32, NOTHING));
+            }
             continue;
         }
-        let i32_result = inst.dst.is_some_and(|v| f.vtypes[v as usize] == Ty::I32);
         if inst.dst.is_some() && !i32_result && d != 0 {
             d = ALL;
         }
@@ -402,7 +410,7 @@ fn walk(f: &Function, cfg: &Cfg, defs: &[u8], x: &mut Demand, at: usize, visit: 
         }
         if f.faults_precisely(&inst.op) {
             let smc = matches!(inst.op, Op::SmcBarrier(_));
-            st.read_whole(if smc { ALL_STATE } else { FAULT_SYNC });
+            st.read_whole(if smc { ALL_STATE } else { fault_sync(f) });
         }
     }
     if !st.same(&x.state[b as usize]) {
@@ -443,7 +451,10 @@ pub(super) fn demanded_bits(f: &mut Function, cfg: &Cfg, defs: &[u8], x: &mut De
     // Nothing a block depends on changed after its last visit.
     for &(visit, b, k, a) in &x.found {
         if x.visit[b as usize] == visit {
-            f.blocks[b as usize].insts[k as usize].op = Op::Copy(a);
+            f.blocks[b as usize].insts[k as usize].op = match a {
+                NOTHING => Op::Const(0),
+                a => Op::Copy(a),
+            };
         }
     }
 }

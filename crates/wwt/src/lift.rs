@@ -14,7 +14,11 @@ use std::collections::{HashSet, VecDeque};
 
 use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
-use crate::abi::{addr::NULL_LIMIT, fault, flags as fl};
+use crate::abi::{
+    addr::{null_limit, NULL_LIMIT},
+    cpu, fault, flags as fl,
+};
+use crate::codegen::Protected;
 use crate::discover::{CodeSource, Discovery, SeedKind};
 use crate::hash::IntMap;
 use crate::ir::*;
@@ -56,13 +60,27 @@ mod legacy;
 mod simd;
 
 /// The CPUID feature words `lift_cpuid` reports, and so the instruction set
-/// the translator decodes: a Pentium 4-class CPU with SSE2.
+/// the translator decodes: a CPU with SSE2.
 const CPUID1_EDX: u32 = 0x0781_a3bf & !(1 << 9) & !(1 << 22);
 const CPUID1_ECX: u32 = 0;
 /// Leaf 0x8000_0001 ECX: no ABM (LZCNT, bit 5).
 const CPUID_80000001_ECX: u32 = 0;
-/// Leaf 7 EBX is not reported (the highest basic leaf is 1): no BMI1 (TZCNT, bit 3).
+/// Leaf 7 EBX is not reported (the highest basic leaf is 4): no BMI1 (TZCNT, bit 3).
 const CPUID7_EBX: u32 = 0;
+/// Leaf 1 EAX, unless the host names another processor: a Pentium 4.
+const CPUID1_EAX: u32 = 0x0f29;
+/// Leaf 1 EDX: the package has more than one logical processor, which EBX
+/// counts.
+const CPUID1_EDX_HTT: u32 = 1 << 28;
+/// Leaf 2: the caches of leaf 4, and TLBs, as descriptor bytes.
+const CPUID2: [u32; 4] = [0x05b0_b101, 0x0056_57f0, 0, 0x2cb4_3049];
+/// Leaf 4: caches with 64-byte lines, as [EAX, EBX, ECX, EDX] by subleaf.
+/// 32 KB of data and of code for each core, 4 MB for all.
+const CPUID4: [[u32; 4]; 3] = [
+    [0x0000_0121, 0x01c0_003f, 63, 1],
+    [0x0000_0122, 0x01c0_003f, 63, 1],
+    [0x0000_0143, 0x03c0_003f, 4095, 1],
+];
 const REP_FILL_MAX_BYTES: u32 = 4096;
 const HAS_LZCNT: bool = CPUID_80000001_ECX & (1 << 5) != 0;
 const HAS_TZCNT: bool = CPUID7_EBX & (1 << 3) != 0;
@@ -79,6 +97,11 @@ fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
 
 #[derive(Debug, Clone)]
 pub struct LiftConfig {
+    /// See `CodegenConfig::protected`.
+    pub protected: Option<Protected>,
+    /// The host may complete 32-bit code's `out dx, eax` itself
+    /// (`imports::HLE_OUT32`). Always so in protected mode.
+    pub port_out32: bool,
     pub rep_fill_limit: Option<u32>,
     /// Emit null-region/guest-limit checks on accesses the translator cannot
     /// prove valid.
@@ -112,6 +135,8 @@ pub struct LiftConfig {
 impl Default for LiftConfig {
     fn default() -> Self {
         LiftConfig {
+            protected: None,
+            port_out32: false,
             rep_fill_limit: None,
             mem_checks: true,
             smc_checks: true,
@@ -171,9 +196,9 @@ struct Lifter<'a> {
     entry: u64,
     eip: u64,
     next: u64,
-    /// For each GPR, the address vreg it was last loaded from in the current
-    /// x86 block (used to lower jump tables reached through a register).
-    loaded_from: [Option<V>; 16],
+    /// For each GPR, where it was last loaded from in the current x86 block
+    /// (used for jumps through a register).
+    loaded_from: [Option<Loaded>; 16],
     unsupported: Vec<(u64, String)>,
 }
 
@@ -196,6 +221,29 @@ fn gpr_index64(r: Register) -> u32 {
     GPRS64[n]
 }
 
+#[derive(Clone, Copy)]
+struct Loaded {
+    /// The address, for lowering jump tables.
+    addr: V,
+    /// See `is_field`.
+    field: bool,
+}
+
+/// Whether the instruction's memory operand is a variable, a parameter or, as
+/// `[reg + n]` with a small n, the field of an object, and not an element of a
+/// table. (Nothing was passed below the top of the stack.)
+fn is_field(i: &Instruction) -> bool {
+    let base = i.memory_base();
+    let n = i.memory_displacement64() as i64;
+    let n = if base.is_gpr32() { n as i32 as i64 } else { n };
+    let field = match base {
+        Register::None | Register::RIP => true,
+        Register::ESP | Register::RSP => (0..0x10000).contains(&n),
+        _ => base.is_gpr() && n.unsigned_abs() < 0x10000,
+    };
+    field && i.memory_index() == Register::None && !i.has_segment_prefix()
+}
+
 /// Slot in `loaded_from` for a GPR vreg.
 fn gpr_slot(v: V) -> usize {
     if v >= R8 {
@@ -213,6 +261,34 @@ pub(crate) fn branch_target(i: &Instruction, n: u32) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// Whether the instruction neither faults, branches nor accesses memory
+/// (knows only the most common ones).
+fn only_computes(i: &Instruction) -> bool {
+    use Mnemonic as M;
+    matches!(
+        i.mnemonic(),
+        M::Mov
+            | M::Add
+            | M::Sub
+            | M::And
+            | M::Or
+            | M::Xor
+            | M::Test
+            | M::Cmp
+            | M::Inc
+            | M::Dec
+            | M::Nop
+    ) && (0..i.op_count()).all(|n| match i.op_kind(n) {
+        OpKind::Register => i.op_register(n).is_gpr(),
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32 => true,
+        _ => false,
+    })
 }
 
 fn is_high8(r: Register) -> bool {
@@ -254,22 +330,8 @@ pub fn lift_function(
     entry: u64,
     cfg: &LiftConfig,
 ) -> Lifted {
-    lift_region(src, disc, entry, cfg, None, None)
-}
-
-pub(crate) fn lift_region(
-    src: &dyn CodeSource,
-    disc: &Discovery,
-    entry: u64,
-    cfg: &LiftConfig,
-    covered: Option<&mut HashSet<u64>>,
-    joined: Option<&mut HashSet<u64>>,
-) -> Lifted {
-    let (region, extra_entries) = plan_region(src, disc, entry, cfg, covered, joined);
-    let (mut func, unsupported) = lift_planned(src, disc, &region, cfg);
-    // Lifting grows the lists as it goes; until the optimizer gets to the
-    // function, all others are lifted.
-    func.shrink_to_fit();
+    let (region, extra_entries) = plan_region(src, disc, entry, cfg, None, None);
+    let (func, unsupported) = lift_planned(src, disc, &region, cfg);
     Lifted {
         func,
         extra_entries,
@@ -285,6 +347,17 @@ pub(crate) struct Region {
     /// For functions of up to `X87_CARRY_MAX_BLOCKS` blocks: the index of the
     /// only block that leads to each, or `SEVERAL`.
     predecessors: Vec<u32>,
+}
+
+impl Region {
+    /// Whether all bytes of its instructions are on the entry's 4 KB page.
+    pub fn on_one_page(&self, src: &dyn CodeSource, disc: &Discovery) -> bool {
+        let page = self.entry >> 12;
+        self.blocks.iter().all(|&b| {
+            let mut insts = disc.block(src, b);
+            insts.all(|i| i.ip() >> 12 == page && (i.next_ip() - 1) >> 12 == page)
+        })
+    }
 }
 
 /// The entry has none, which is no different.
@@ -396,6 +469,7 @@ pub(crate) fn lift_planned(
     let entry = region.entry;
     let mut f = Function::new_in(entry, cfg.mode, cfg.mem64);
     f.abi = cfg.abi.clone();
+    f.protected = cfg.protected.is_some();
     let mut blocks = IntMap::with_capacity_and_hasher(region.blocks.len(), Default::default());
     for &b in &region.blocks {
         let id = f.new_block(b);
@@ -954,7 +1028,7 @@ impl<'a> Lifter<'a> {
     /// Space for a constant address: trusted when it lies in the image's
     /// data, checked otherwise.
     fn static_space(&self, addr: u64) -> Space {
-        if addr >= crate::abi::addr::NULL_LIMIT as u64
+        if addr >= null_limit(self.f.protected) as u64
             && !self.src.bytes(addr).is_empty()
             && !self.src.is_code(addr)
         {
@@ -965,6 +1039,10 @@ impl<'a> Lifter<'a> {
     }
 
     fn mem(&self, size: u32, space: Space) -> Mem {
+        let space = match (space, self.cfg.protected) {
+            (Space::Trusted, Some(Protected { flat: true, .. })) => Space::Guest,
+            _ => space,
+        };
         Mem {
             size: size as u8,
             signed: false,
@@ -1294,16 +1372,39 @@ impl<'a> Lifter<'a> {
         self.next = start;
         self.loaded_from = [None; 16];
         let mut x86 = self.disc.block(self.src, start);
+        // Protected mode: the last page checked, and the instructions not
+        // counted yet.
+        let mut fetched = None;
+        let mut uncounted = 0;
         for i in x86.by_ref() {
             let i = &i;
             self.eip = i.ip();
             self.next = i.next_ip();
+            if self.f.protected {
+                let (page, last) = (i.ip() >> 12, (i.ip() + i.len() as u64 - 1) >> 12);
+                let fetch = fetched != Some(page) || page != last;
+                // What can fault or branch has to see how many came before.
+                if fetch || !only_computes(i) {
+                    self.retire(std::mem::take(&mut uncounted));
+                }
+                if fetch {
+                    let size = i.len() as u8;
+                    self.effect(Op::CheckFetch { size });
+                    fetched = Some(last);
+                }
+            }
             let block = self.cur as usize;
             let first_op = self.f.blocks[block].insts.len();
             let first_new_block = self.f.blocks.len();
             if !self.lift_inst(i) {
+                // One that faults did not complete, and `lift_call` counts.
+                let faults = matches!(self.f.blocks[self.cur as usize].term, Term::Fault { .. });
+                if self.f.protected && !faults && i.mnemonic() != Mnemonic::Call {
+                    self.retire(uncounted + 1);
+                }
                 return;
             }
+            uncounted += 1;
             if self.cfg.smc_deopt {
                 let writes = |inst: &Inst| match inst.op {
                     Op::Store { mem, .. }
@@ -1318,10 +1419,16 @@ impl<'a> Lifter<'a> {
                         .iter()
                         .any(|b| b.insts.iter().any(writes))
                 {
+                    if self.f.protected {
+                        self.retire(std::mem::take(&mut uncounted));
+                    }
                     let resume = self.ac(i.next_ip());
                     self.effect(Op::SmcBarrier(resume));
                 }
             }
+        }
+        if self.f.protected {
+            self.retire(uncounted);
         }
         match x86.fall {
             Some(n) => {
@@ -1335,10 +1442,29 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /// Protected mode: counts `n` instructions as executed.
+    fn retire(&mut self, n: u32) {
+        if n != 0 {
+            let n = self.c32(n);
+            self.emit_to(RETIRED, Op::Bin(BinOp::I32Add, RETIRED, n));
+        }
+    }
+
     /// Lifts one instruction. Returns false when it terminated the block.
     fn lift_inst(&mut self, i: &Instruction) -> bool {
         use Mnemonic as M;
         let m = i.mnemonic();
+        let port_out32 = m == M::Out
+            && i.len() == 1
+            && i.op0_register() == Register::DX
+            && i.op1_register() == Register::EAX;
+        if port_out32 && !self.x64() && (self.f.protected || self.cfg.port_out32) {
+            self.terminate(Term::Fault {
+                code: fault::PORT_OUT32,
+                eip: self.eip,
+            });
+            return false;
+        }
         if i.is_privileged() && !matches!(m, M::Hlt) {
             self.terminate(Term::Fault {
                 code: fault::PRIVILEGED_INSTRUCTION,
@@ -1408,7 +1534,8 @@ impl<'a> Lifter<'a> {
                 if let (Loc::Reg(r), Loc::Mem { addr, .. }, true) = (d, src, self.x64()) {
                     if sw == 32 {
                         let slot = gpr_slot(self.gpr(r));
-                        self.loaded_from[slot] = Some(addr);
+                        let field = is_field(i);
+                        self.loaded_from[slot] = Some(Loaded { addr, field });
                     }
                 }
             }
@@ -1944,7 +2071,8 @@ impl<'a> Lifter<'a> {
         if let (Loc::Reg(r), Loc::Mem { addr, .. }) = (d, s) {
             if w >= 32 {
                 let slot = gpr_slot(self.gpr(r));
-                self.loaded_from[slot] = Some(addr);
+                let field = is_field(i);
+                self.loaded_from[slot] = Some(Loaded { addr, field });
             }
         }
     }
@@ -2137,7 +2265,8 @@ impl<'a> Lifter<'a> {
             self.write(d, r, w);
             if let (Some(k), Loc::Reg(r)) = (keep, d) {
                 let slot = gpr_slot(self.gpr(r));
-                self.loaded_from[slot] = Some(k);
+                let field = false;
+                self.loaded_from[slot] = Some(Loaded { field, ..k });
             }
         }
         let bb = if kind == fl::LOGIC { None } else { Some(b) };
@@ -3347,66 +3476,79 @@ impl<'a> Lifter<'a> {
         self.set_flags_explicit(e);
     }
 
+    /// Leaves 0, 1, 2 and 4; in 64-bit code (long mode, NX and syscall) also
+    /// 0x8000_0000 and 0x8000_0001. The rest is zero.
     fn lift_cpuid(&mut self) {
-        if self.x64() {
-            return self.lift_cpuid64();
-        }
-        // A Pentium 4-class CPU with SSE2.
-        let leaf = self.copy(EAX);
-        let is0 = self.bini(BinOp::I32Eq, leaf, 0);
-        let is1 = self.bini(BinOp::I32Eq, leaf, 1);
-        let pick = |l: &mut Self, v0: u32, v1: u32| {
-            let a = l.c32(v0);
-            let b = l.c32(v1);
-            let z = l.c32(0);
-            let t = l.select(is1, b, z);
-            l.select(is0, a, t)
-        };
-        // "GenuineIntel"
-        let eax = pick(self, 1, 0x0000_0f29);
-        let ebx = pick(self, 0x756e_6547, 0x0001_0800);
-        let ecx = pick(self, 0x6c65_746e, CPUID1_ECX);
-        let edx = pick(self, 0x4965_6e69, CPUID1_EDX);
-        self.set_gpr(EAX, eax);
-        self.set_gpr(EBX, ebx);
-        self.set_gpr(ECX, ecx);
-        self.set_gpr(EDX, edx);
-    }
-
-    /// An x86-64 CPU with SSE2 (the baseline every x86-64 has), long mode,
-    /// NX and syscall; extended leaves 0x8000_0000 and 0x8000_0001.
-    fn lift_cpuid64(&mut self) {
         let leaf = self.r32(EAX);
-        let is0 = self.bini(BinOp::I32Eq, leaf, 0);
-        let is1 = self.bini(BinOp::I32Eq, leaf, 1);
-        let e0 = self.bini(BinOp::I32Eq, leaf, 0x8000_0000);
-        let e1 = self.bini(BinOp::I32Eq, leaf, 0x8000_0001);
-        let pick = |l: &mut Self, v: [u32; 4]| {
-            let k: Vec<V> = v.iter().map(|&x| l.c32(x)).collect();
-            let z = l.c32(0);
-            let t = l.select(e1, k[3], z);
-            let t = l.select(e0, k[2], t);
-            let t = l.select(is1, k[1], t);
-            l.select(is0, k[0], t)
-        };
-        let eax = pick(self, [1, 0x0000_0f29, 0x8000_0001, 0]);
-        let ebx = pick(self, [0x756e_6547, 0x0001_0800, 0, 0]);
-        let ecx = pick(self, [0x6c65_746e, CPUID1_ECX, 0, CPUID_80000001_ECX]);
-        let edx = pick(
-            self,
-            [
-                0x4965_6e69,
-                CPUID1_EDX,
-                0,
-                (1 << 29) | (1 << 20) | (1 << 11),
-            ],
-        );
-        self.set_gpr(EAX, eax);
-        self.set_gpr(EBX, ebx);
-        self.set_gpr(ECX, ecx);
-        self.set_gpr(EDX, edx);
-    }
+        let subleaf = self.r32(ECX);
+        // The topology the host gave. Every processor is a core of one package.
+        let count = self.load_native(Ty::I32, 4, crate::abi::cpu::CPU_COUNT);
+        let zero = self.c32(0);
+        let several = self.bini(BinOp::I32GtU, count, 1);
+        let one = self.c32(1);
+        let count = self.select(several, count, one);
+        let last = self.bini(BinOp::I32Sub, count, 1);
+        let number = self.load_native(Ty::I32, 4, crate::abi::cpu::CPU_NUMBER);
+        let signature = self.load_native(Ty::I32, 4, crate::abi::cpu::CPU_SIGNATURE);
+        let default = self.c32(CPUID1_EAX);
+        let signature = self.select(signature, signature, default);
 
+        // CLFLUSH lines of 64 bytes.
+        let logical = self.bini(BinOp::I32Shl, count, 16);
+        let id = self.bini(BinOp::I32Shl, number, 24);
+        let ebx1 = self.bin(BinOp::I32Or, logical, id);
+        let ebx1 = self.bini(BinOp::I32Or, ebx1, 0x0800);
+        let ecx1 = self.c32(CPUID1_ECX);
+        let htt = self.c32(CPUID1_EDX_HTT);
+        let htt = self.select(several, htt, zero);
+        let edx1 = self.bini(BinOp::I32Or, htt, CPUID1_EDX);
+
+        let mut leaf4 = [zero; 4];
+        for (k, cache) in CPUID4.iter().enumerate() {
+            let is = self.bini(BinOp::I32Eq, subleaf, k as u32);
+            for (out, &v) in leaf4.iter_mut().zip(cache) {
+                let v = self.c32(v);
+                *out = self.select(is, v, *out);
+            }
+        }
+        // EAX also has the highest number of a core, and of a processor that
+        // shares the cache: the last one is everyone's.
+        let cores = self.bini(BinOp::I32Shl, last, 26);
+        let sharing = self.bini(BinOp::I32Shl, last, 14);
+        let shared = self.bini(BinOp::I32Eq, subleaf, CPUID4.len() as u32 - 1);
+        let sharing = self.select(shared, sharing, zero);
+        let topology = self.bin(BinOp::I32Or, cores, sharing);
+        let topology = self.select(leaf4[0], topology, zero);
+        leaf4[0] = self.bin(BinOp::I32Or, leaf4[0], topology);
+
+        // "GenuineIntel"
+        let leaf0 = [4, 0x756e_6547, 0x6c65_746e, 0x4965_6e69].map(|v| self.c32(v));
+        let leaf2 = CPUID2.map(|v| self.c32(v));
+        let mut leaves = vec![
+            (0, leaf0),
+            (1, [signature, ebx1, ecx1, edx1]),
+            (2, leaf2),
+            (4, leaf4),
+        ];
+        if self.x64() {
+            let features = (1 << 29) | (1 << 20) | (1 << 11);
+            leaves.push((0x8000_0000, [0x8000_0001, 0, 0, 0].map(|v| self.c32(v))));
+            leaves.push((
+                0x8000_0001,
+                [0, 0, CPUID_80000001_ECX, features].map(|v| self.c32(v)),
+            ));
+        }
+        let mut out = [zero; 4];
+        for (number, values) in leaves {
+            let is = self.bini(BinOp::I32Eq, leaf, number);
+            for (out, v) in out.iter_mut().zip(values) {
+                *out = self.select(is, v, *out);
+            }
+        }
+        for (r, v) in [EAX, EBX, ECX, EDX].into_iter().zip(out) {
+            self.set_gpr(r, v);
+        }
+    }
     // ---- String instructions ---------------------------------------------
 
     fn lift_string(&mut self, i: &Instruction) -> bool {
@@ -3523,6 +3665,13 @@ impl<'a> Lifter<'a> {
             } else {
                 ok
             };
+            let ok = if self.f.protected {
+                let copies = matches!(m, M::Movsb | M::Movsw | M::Movsd | M::Movsq);
+                let whole = self.rep_reaches_whole(size, copies);
+                self.bin(BinOp::I32And, ok, whole)
+            } else {
+                ok
+            };
             let pattern_limit = self.cfg.rep_fill_limit.filter(|&limit| {
                 !self.x64()
                     && !self.cfg.strict_ordering
@@ -3609,6 +3758,33 @@ impl<'a> Lifter<'a> {
         let _ = w;
         self.switch_to(done);
         true
+    }
+
+    /// Protected mode: whether `rep movs` or `rep stos` can be done at once,
+    /// which has no partial progress. Under paging, one that leaves a page or
+    /// may reach a device register goes element by element.
+    fn rep_reaches_whole(&mut self, size: u32, copies: bool) -> V {
+        let mut fits = self.rep_fits_page(EDI, size);
+        if copies {
+            let source = self.rep_fits_page(ESI, size);
+            fits = self.bin(BinOp::I32And, fits, source);
+        }
+        let has_mmio = self.load_native(Ty::I32, 4, cpu::PAGE_HAS_MMIO);
+        let no_mmio = self.is_zero(has_mmio);
+        let paged = self.bin(BinOp::I32And, fits, no_mmio);
+        let directory = self.load_native(Ty::I32, 4, cpu::PAGE_DIRECTORY);
+        let flat = self.is_zero(directory);
+        self.bin(BinOp::I32Or, flat, paged)
+    }
+
+    /// Whether ECX elements of `size` bytes from the address in `start` on are
+    /// on its page.
+    fn rep_fits_page(&mut self, start: V, size: u32) -> V {
+        let offset = self.bini(BinOp::I32And, start, 0xfff);
+        let page = self.c32(0x1000);
+        let room = self.bin(BinOp::I32Sub, page, offset);
+        let count = self.bini(BinOp::I32ShrU, room, size.trailing_zeros());
+        self.bin(BinOp::I32LeU, ECX, count)
     }
 
     fn rep_fill_pattern(
@@ -3782,11 +3958,12 @@ impl<'a> Lifter<'a> {
             }
             OpKind::Register | OpKind::Memory => {
                 // Indirect jump: through a jump table when one was found.
-                let (target, from_addr) = match i.op0_kind() {
+                let (target, from) = match i.op0_kind() {
                     OpKind::Memory => {
                         let (a, sp) = self.ea(i);
                         let w = self.word();
-                        (self.load(a, w, sp), Some(a))
+                        let field = is_field(i);
+                        (self.load(a, w, sp), Some(Loaded { addr: a, field }))
                     }
                     _ => {
                         let r = i.op0_register();
@@ -3794,8 +3971,8 @@ impl<'a> Lifter<'a> {
                         (self.read_reg(r), self.loaded_from[idx])
                     }
                 };
-                match (self.disc.jump_tables.get(&self.eip), from_addr) {
-                    (Some(jt), Some(addr)) => {
+                match (self.disc.jump_tables.get(&self.eip), from) {
+                    (Some(jt), Some(Loaded { addr, .. })) => {
                         let jt = jt.clone();
                         // index = (addr - base) / 4, valid when aligned and
                         // in range; otherwise leave through the dispatcher.
@@ -3811,20 +3988,46 @@ impl<'a> Lifter<'a> {
                         // Misaligned offsets become out-of-range indexes.
                         let bad = self.c32(u32::MAX);
                         let index = self.select(low, bad, ix);
-                        let targets: Vec<BlockId> =
+                        let mut targets: Vec<BlockId> =
                             jt.targets.iter().map(|&t| self.target_block(t)).collect();
+                        if jt.writable {
+                            self.check_cases(&jt.targets, &mut targets, target);
+                        }
                         self.terminate(Term::Switch {
                             index,
                             targets,
                             fallback: target,
                         });
                     }
-                    _ => self.terminate(Term::JmpInd(target)),
+                    (None, Some(Loaded { field: true, .. })) => {
+                        self.terminate(Term::JmpInd(target, JumpTo::Function))
+                    }
+                    _ => self.terminate(Term::JmpInd(target, JumpTo::Anywhere)),
                 }
             }
             _ => self.gp_fault(),
         }
         false
+    }
+
+    /// Has the blocks `cases` of a switch for the addresses `addrs` be reached
+    /// only when `target`, the address loaded from the table, is the case's.
+    fn check_cases(&mut self, addrs: &[u64], cases: &mut [BlockId], target: V) {
+        let leave = self.new_block();
+        self.f.blocks[leave as usize].term = Term::JmpInd(target, JumpTo::Anywhere);
+        let before = self.cur;
+        let mut checks: IntMap<u64, BlockId> = IntMap::default();
+        for (&addr, case) in addrs.iter().zip(cases) {
+            *case = *checks.entry(addr).or_insert_with(|| {
+                let check = self.new_block();
+                self.switch_to(check);
+                let cond = self.bini(BinOp::I32Eq, target, addr as u32);
+                let (t, f) = (*case, leave);
+                self.terminate(Term::Branch { cond, t, f });
+                check
+            });
+        }
+        self.switch_to(before);
     }
 
     fn lift_call(&mut self, i: &Instruction) -> bool {
@@ -3835,6 +4038,9 @@ impl<'a> Lifter<'a> {
                 let t = branch_target(i, 0).unwrap();
                 let r = self.ac(ret);
                 self.push_val(r, ws);
+                if self.f.protected {
+                    self.retire(1);
+                }
                 if self.cfg.smc_deopt {
                     let target = self.ac(t);
                     self.effect(Op::SmcBarrier(target));
@@ -3858,6 +4064,9 @@ impl<'a> Lifter<'a> {
                 let target = self.read_op(i, 0);
                 let r = self.ac(ret);
                 self.push_val(r, ws);
+                if self.f.protected {
+                    self.retire(1);
+                }
                 if self.cfg.smc_deopt {
                     self.effect(Op::SmcBarrier(target));
                 }

@@ -11,10 +11,6 @@ fn counts_bits(case: &Case) -> bool {
     case.form.starts_with("Lzcnt_") || case.form.starts_with("Tzcnt_")
 }
 
-fn run_group(group: &str) {
-    run_group_with(group, &[]);
-}
-
 /// Runs a group optimized and in fast mode, plus the `extra` configurations.
 fn run_group_with(group: &str, extra: &[(&str, wwt::Config)]) {
     let mut fixtures = read_fixtures(&fixture_path(group)).unwrap();
@@ -33,7 +29,30 @@ fn run_group_with(group: &str, extra: &[(&str, wwt::Config)]) {
 }
 
 mod i386 {
-    use super::run_group;
+    use super::run_group_with;
+    use wwt::codegen::Protected;
+    use wwt::Config;
+
+    /// In protected mode, too: with page tables and possible device accesses,
+    /// and with neither.
+    fn run_group(group: &str) {
+        let (paged, flat) = (
+            Protected {
+                mmio: true,
+                flat: false,
+            },
+            Protected {
+                mmio: false,
+                flat: true,
+            },
+        );
+        let configs = [
+            ("protected", Config::default().with_protected(paged)),
+            ("protected, fast", Config::fast().with_protected(paged)),
+            ("protected, flat", Config::default().with_protected(flat)),
+        ];
+        run_group_with(group, &configs);
+    }
 
     #[test]
     fn integer() {

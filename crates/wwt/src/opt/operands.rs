@@ -8,7 +8,7 @@ use crate::ir::*;
 #[inline(always)]
 pub(crate) fn reads<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> &'a [V] {
     let n = match op {
-        Op::Const(_) | Op::Cond(_) | Op::Eflags => 0,
+        Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => 0,
         Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) | Op::Load { addr: a, .. } => {
             buf[0] = *a;
             1
@@ -77,7 +77,7 @@ pub(crate) fn reads<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> &'a [V] {
 #[inline(always)]
 pub(crate) fn change_reads(op: &mut Op, mut change: impl FnMut(&mut V)) {
     match op {
-        Op::Const(_) | Op::Cond(_) | Op::Eflags => {}
+        Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => {}
         Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) | Op::Load { addr: a, .. } => change(a),
         Op::Bin(_, a, b)
         | Op::Store {
@@ -147,7 +147,7 @@ pub(crate) fn change_term_reads(term: &mut Term, mut change: impl FnMut(&mut V))
             ..
         }
         | Term::Ret(v)
-        | Term::JmpInd(v) => change(v),
+        | Term::JmpInd(v, _) => change(v),
         Term::Switch {
             index, fallback, ..
         } => {

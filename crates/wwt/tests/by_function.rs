@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use wwt::codegen::Protected;
 use wwt::discover::{Discovery, FlatCode, SeedKind};
 use wwt::parallel::NativeThreads;
 use wwt::pe::PeFile;
@@ -110,7 +111,6 @@ fn translate(
         d.add_function_seed(src.base + (i * ROOM) as u64, kind);
     }
     d.explore(src);
-    d.address_taken = (0..9).map(|i| src.base + (i * 5 * ROOM) as u64).collect();
     let (threads, names, tried) = (
         NativeThreads(threads),
         Default::default(),
@@ -192,6 +192,23 @@ fn of_code_without_an_image() {
         ..Config::default()
     };
     compare(&not_inlined, None, 33);
+}
+
+#[test]
+fn of_protected_code() {
+    let protected = Protected {
+        mmio: true,
+        flat: false,
+    };
+    let fast = Config::fast().with_protected(protected);
+    compare(&fast, None, 51);
+    let linked = whole_image().with_protected(protected);
+    compare(&linked, Some(&image()), 52);
+    let page_local = Config {
+        page_local: true,
+        ..linked
+    };
+    compare(&page_local, Some(&image()), 53);
 }
 
 #[test]

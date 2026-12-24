@@ -46,8 +46,9 @@ fn main() {
         );
     }
     println!(
-        "total {end:.2}s, {} functions, {} wasm bytes",
+        "total {end:.2}s, {} functions, {} return without flags, {} wasm bytes",
         t.entries.len(),
+        t.report.flag_free_returns,
         t.wasm.len()
     );
     drop(t);

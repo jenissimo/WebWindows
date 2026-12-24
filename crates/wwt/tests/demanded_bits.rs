@@ -79,3 +79,23 @@ fn a_byte_merge_whose_register_is_returned_is_merged() {
     let f = translate(BYTE_TESTED_AND_RETURNED, false);
     assert_eq!(with_const(&f, 0x401000, BinOp::I32And, 0xffff_ff00), 1);
 }
+
+/// again: mov [ecx], eax; add ecx, 4; dec edx; jnz again; xor eax, eax; ret
+const COUNTED_LOOP: &[u8] = &[
+    0x89, 0x01, 0x83, 0xc1, 0x04, 0x4a, 0x75, 0xf8, 0x31, 0xc0, 0xc3,
+];
+
+/// `dec` keeps the carry, so what the flags hold goes around the loop, but only
+/// the check of the time slice at its end could read it.
+#[test]
+fn flags_a_loop_only_carries_around_are_not_computed() {
+    let f = translate(COUNTED_LOOP, true);
+    let flags_written = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i.dst, Some(FK | FR | FA | FB | FC)) && !matches!(i.op, Op::Const(_)))
+        .count();
+    // Those of `xor eax, eax` alone.
+    assert_eq!(flags_written, 1, "{f}");
+}

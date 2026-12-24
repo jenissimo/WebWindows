@@ -5,7 +5,7 @@ use wasmtime::{
     Caller, Config, Engine, Extern, Func, Global, GlobalType, Instance, MemoryTypeBuilder, Module,
     Mutability, Ref, RefType, SharedMemory, Store, Table, TableType, Val, ValType,
 };
-use wwt::abi::{addr::NULL_LIMIT, cpu, cpu64, fault, flags as fl, store_map};
+use wwt::abi::{addr::null_limit, cpu, cpu64, fault, flags as fl, page_tlb, store_map};
 
 use crate::case::{hex, mem_diff, Case, Outcome};
 use crate::layout::*;
@@ -89,6 +89,28 @@ fn read_bytes(m: &SharedMemory, addr: u32, n: usize) -> Vec<u8> {
     let mut v = vec![0u8; n];
     unsafe { std::ptr::copy_nonoverlapping(mem_ptr(m).add(addr as usize), v.as_mut_ptr(), n) }
     v
+}
+
+/// Maps all memory below `NATIVE_BASE` where it is, for protected mode, and
+/// caches the pages of the test cases.
+fn map_pages(m: &SharedMemory, cpu_base: u32) {
+    const PRESENT_WRITABLE: u32 = 3;
+    let tables = PAGE_DIRECTORY + 0x1000;
+    for i in 0..NATIVE_BASE >> 22 {
+        w32(
+            m,
+            PAGE_DIRECTORY + i * 4,
+            tables + (i << 12) | PRESENT_WRITABLE,
+        );
+    }
+    for page in 0..NATIVE_BASE >> 12 {
+        w32(m, tables + page * 4, page << 12 | PRESENT_WRITABLE);
+    }
+    let cached = [(page_tlb::READ | page_tlb::WRITE) as u8; 2];
+    write_bytes(m, PAGE_TLB + (MEM_BASE >> 12), &cached);
+    w32(m, cpu_base + cpu::PAGE_DIRECTORY, PAGE_DIRECTORY);
+    w32(m, cpu_base + cpu::PAGE_RAM_SIZE, NATIVE_BASE);
+    w32(m, cpu_base + cpu::PAGE_TLB, PAGE_TLB);
 }
 
 impl Executor {
@@ -229,6 +251,21 @@ impl Executor {
         let cos = Func::wrap(&mut store, |a: f64| -> f64 { a.cos() });
         // One thread: a loop's slice deadline never passes (PREEMPT_AT is
         // u32::MAX against a tick that stays 0), and nothing switches.
+        // (In protected mode it is the largest count of instructions.)
+        let protected = cfg.codegen.protected;
+        let deadline = if protected.is_some() {
+            i32::MAX as u32
+        } else {
+            u32::MAX
+        };
+        // No case accesses a device or the port.
+        let mmio = Func::wrap(
+            &mut store,
+            |_: i32, _: i32, _: i32, _: i32| -> Result<i32> { Err(anyhow!("device access")) },
+        );
+        let hle_out32 = Func::wrap(&mut store, |_: i32, _: i32| -> Result<i32> {
+            Err(anyhow!("port access"))
+        });
         let preempt = match (mem64, code64) {
             (_, true) => Func::wrap(&mut store, |_cpu: i64, _eip: i64| -> i32 { 0 }),
             (true, false) => Func::wrap(&mut store, |_cpu: i64, _eip: i32| -> i32 { 0 }),
@@ -253,7 +290,8 @@ impl Executor {
         }
         // Stores to the null region and from the last guest page up take
         // the precise check.
-        let edge = |p: u32| !(NULL_LIMIT >> 12..(NATIVE_BASE >> 12) - 1).contains(&p);
+        let first = null_limit(protected.is_some()) >> 12;
+        let edge = |p: u32| !(first..(NATIVE_BASE >> 12) - 1).contains(&p);
         let map: Vec<u8> = (0..1u32 << 20)
             .map(|p| if edge(p) { store_map::EDGE } else { 0 })
             .collect();
@@ -276,6 +314,9 @@ impl Executor {
                     "cos" => cos.into(),
                     "preempt" => preempt.into(),
                     "tick" => g(&mut store, nat.zero_l2, mem64)?.into(),
+                    "mmio" => mmio.into(),
+                    "hle_out32" => hle_out32.into(),
+                    "hle_out32_config" => g(&mut store, 0, false)?.into(),
                     n => return Err(anyhow!("unexpected import {n}")),
                 })
             })
@@ -304,7 +345,10 @@ impl Executor {
             }
             w32(&memory, cpu_base + cpu::DF, c.eflags >> 10 & 1);
             w32(&memory, cpu_base + cpu::EFLAGS_SYS, 0x200);
-            w32(&memory, cpu_base + cpu::PREEMPT_AT, u32::MAX);
+            w32(&memory, cpu_base + cpu::PREEMPT_AT, deadline);
+            if protected.is_some_and(|p| !p.flat) {
+                map_pages(&memory, cpu_base);
+            }
             let fx = c.fx_bytes();
             load_fx(&memory, cpu_base, &fx, x64);
             let simd = is_simd_case(c);

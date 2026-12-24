@@ -227,7 +227,9 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         // When the counter runs out: look at the deadline, and re-enter
         // every PERIOD back edges.
         let slow = f.new_block(addr);
-        latches.push(slow);
+        // Protected mode counts instructions, not time, and leaves the loop
+        // at the first back edge past the deadline.
+        latches.push(if f.protected { latch } else { slow });
         let v: Vec<V> = (0..4).map(|_| f.new_vreg(Ty::I32)).collect();
         let inst = |dst: V, op: Op| Inst {
             dst: Some(dst),

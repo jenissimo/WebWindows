@@ -119,3 +119,72 @@ fn native_try() {
     );
     assert!(text.contains("i32.const 4660") && text.contains("i32.const 22136"));
 }
+
+/// Every branch hint of a module names an `if` of the function it is for.
+#[test]
+fn branch_hints_name_the_checks() {
+    use wasmparser::{KnownCustom, Operator, Parser, Payload};
+    let mut cfg = wwt::Config::default();
+    for traps in [false, true] {
+        cfg.codegen.mem_traps = traps;
+        // again: mov [ecx], eax; call $+0x1000; dec edx; jnz again; ret
+        let code = [
+            0x89, 0x01, 0xe8, 0xfb, 0x0f, 0x00, 0x00, 0x4a, 0x75, 0xf6, 0xc3,
+        ];
+        let functions: Vec<_> = [0x401000, 0x402000]
+            .map(|at| translate_snippet(&code, at, &cfg).0)
+            .into();
+        let wasm = build_module(&functions, &cfg);
+        let (mut imported, mut bodies, mut hints) = (0, vec![], vec![]);
+        for payload in Parser::new(0).parse_all(&wasm) {
+            match payload.unwrap() {
+                Payload::ImportSection(imports) => {
+                    imported = imports
+                        .into_imports()
+                        .filter(|i| matches!(i.as_ref().unwrap().ty, wasmparser::TypeRef::Func(_)))
+                        .count();
+                }
+                Payload::CustomSection(section) => {
+                    if let KnownCustom::BranchHints(reader) = section.as_known() {
+                        assert!(bodies.is_empty(), "the hints come before the code");
+                        for function in reader {
+                            let function = function.unwrap();
+                            for hint in function.hints {
+                                let hint = hint.unwrap();
+                                assert!(!hint.taken);
+                                hints.push((function.func, u64::from(hint.func_offset)));
+                            }
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => bodies.push(body),
+                _ => {}
+            }
+        }
+        for own in [bodies.len() - 2, bodies.len() - 1] {
+            let count = hints
+                .iter()
+                .filter(|h| h.0 as usize == imported + own)
+                .count();
+            assert!(
+                count >= 3,
+                "a slice check, a call depth and a return: {count}"
+            );
+        }
+        for (function, offset) in hints {
+            let body = &bodies[function as usize - imported];
+            let at = body.range().start + offset;
+            let operators = body
+                .get_operators_reader()
+                .unwrap()
+                .into_iter_with_offsets();
+            let found = operators
+                .map(Result::unwrap)
+                .find(|&(_, place)| place == at);
+            assert!(
+                matches!(found, Some((Operator::If { .. }, _))),
+                "function {function} offset {offset}: {found:?}"
+            );
+        }
+    }
+}
