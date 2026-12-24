@@ -28,9 +28,11 @@ pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 
 const DIR_EXPORT: usize = 0;
 const DIR_IMPORT: usize = 1;
+const DIR_RESOURCE: usize = 2;
 const DIR_EXCEPTION: usize = 3;
 const DIR_BASERELOC: usize = 5;
 const DIR_TLS: usize = 9;
+const DIR_LOAD_CONFIG: usize = 10;
 
 /// Relocation types.
 pub const REL_HIGHLOW: u8 = 3;
@@ -154,6 +156,9 @@ pub struct PeFile {
     /// x86-64: every `.pdata` entry's [begin, end) RVAs, chained ones
     /// included, sorted by begin.
     pub pdata_ranges: Vec<(u32, u32)>,
+    /// [begin, end) RVAs of tables that hold RVAs, some of which look like
+    /// addresses of code when the image is large.
+    pub rva_tables: Vec<(u32, u32)>,
 }
 
 fn rd_u64(d: &[u8], off: usize) -> Result<u64> {
@@ -283,6 +288,7 @@ impl PeFile {
             tls: None,
             pdata: vec![],
             pdata_ranges: vec![],
+            rva_tables: vec![],
         };
         if dirs[DIR_IMPORT].0 != 0 {
             pe.imports = pe.parse_imports(dirs[DIR_IMPORT].0).context("imports")?;
@@ -316,6 +322,13 @@ impl PeFile {
             (pe.pdata, pe.pdata_ranges) = pe
                 .parse_pdata(dirs[DIR_EXCEPTION].0, dirs[DIR_EXCEPTION].1)
                 .context("pdata")?;
+        }
+        for (rva, size) in [dirs[DIR_EXPORT], dirs[DIR_RESOURCE]] {
+            pe.rva_tables.push((rva, rva.saturating_add(size)));
+        }
+        if !wide && dirs[DIR_LOAD_CONFIG].0 != 0 {
+            let table = pe.safe_handlers(dirs[DIR_LOAD_CONFIG].0);
+            pe.rva_tables.extend(table);
         }
         Ok(pe)
     }
@@ -441,6 +454,21 @@ impl PeFile {
         out.dedup();
         ranges.sort_unstable();
         Ok((out, ranges))
+    }
+
+    /// The table of exception handlers (`/SAFESEH`) the 32-bit load
+    /// configuration names. Programs run with a damaged one, so that is no
+    /// error.
+    fn safe_handlers(&self, config_rva: u32) -> Option<(u32, u32)> {
+        const HANDLER_TABLE: u32 = 0x40;
+        const HANDLER_COUNT: u32 = 0x44;
+        if self.u32_at_rva(config_rva).ok()? < HANDLER_COUNT + 4 {
+            return None;
+        }
+        let table = self.u32_at_rva(config_rva + HANDLER_TABLE).ok()?;
+        let table = table.checked_sub(self.preferred_base as u32)?;
+        let count = self.u32_at_rva(config_rva + HANDLER_COUNT).ok()?;
+        Some((table, table.checked_add(count.checked_mul(4)?)?))
     }
 
     pub fn is_dll(&self) -> bool {

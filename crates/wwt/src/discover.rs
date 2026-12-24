@@ -5,7 +5,7 @@
 //! instructions with `iced-x86`, records basic-block leaders and function
 //! entries, and recovers jump tables behind indirect jumps.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use iced_x86::{
     Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind,
@@ -89,6 +89,9 @@ pub struct JumpTable {
     /// Bytes per entry: 4, or 8 for x86-64 tables of absolute addresses.
     /// The jump's table load reads entry `(load address - base) / size`.
     pub entry_size: u32,
+    /// Whether the program may write it: then the jump checks that the entry
+    /// it loaded is still the one read here.
+    pub writable: bool,
 }
 
 impl JumpTable {
@@ -122,14 +125,13 @@ pub struct Discovery {
     /// Function entries translated elsewhere (fast mode): treated as
     /// functions but not decoded or translated again.
     pub external: BTreeSet<u64>,
+    /// The code addresses found in the image's data and in instructions: all
+    /// that a pointer may hold. `None` when they are not looked for.
+    pub pointers: Option<AddrSet>,
     /// Data addresses the decoded code refers to (RIP-relative and absolute
     /// memory operands, `lea`): a table without a known bound ends where
     /// code refers to the next thing.
     pub data_refs: AddrSet,
-    /// Code addresses stored in the image's data (relocation targets,
-    /// pointers found by a scan): code reachable through pointers, from
-    /// this module or another.
-    pub address_taken: HashSet<u64>,
     /// Leaders whose code was followed, and those of them where it ended in
     /// an indirect jump.
     explored: AddrSet,
@@ -232,6 +234,69 @@ impl Discovery {
         self.seed_kinds.entry(va).or_insert(kind);
     }
 
+    /// Adds the functions `pointers` lead to and all those reach.
+    ///
+    /// Without relocations some only look like pointers (three letters and a
+    /// zero, for one), and would add code that starts in the middle of an
+    /// instruction. Those that lead to what looks like the start of a function
+    /// come first, so that the others can be told from it.
+    pub fn add_pointers(
+        &mut self,
+        src: &dyn CodeSource,
+        pointers: BTreeSet<(u64, SeedKind)>,
+        progress: &mut Option<&mut dyn FnMut(usize)>,
+    ) {
+        if let Some(known) = &mut self.pointers {
+            pointers.iter().for_each(|(va, _)| _ = known.insert(*va));
+        }
+        // Known instructions are reached some other way.
+        let (likely, others): (Vec<_>, Vec<_>) = pointers
+            .into_iter()
+            .filter(|(va, _)| !self.insts.contains(va))
+            .partition(|&(va, _)| follows_code_end(src, va));
+        let text = |va: u64| {
+            let bytes = va.to_le_bytes();
+            bytes[..3].iter().all(u8::is_ascii_alphanumeric) && va >> 24 == 0
+        };
+        let mut added = AddrSet::default();
+        for (likely, pointers) in [(true, likely), (false, others)] {
+            for (va, kind) in pointers {
+                let doubtful = kind == SeedKind::DataScan
+                    && (self.insts.contains(&va)
+                        || self.inside_inst(src, va)
+                        || !likely && text(va));
+                if !doubtful {
+                    self.add_function_seed(va, kind);
+                    added.insert(va);
+                }
+            }
+            self.explore_reporting(src, progress);
+        }
+        // Many of the pointers are entries of jump tables. Their cases are no
+        // functions: each would hold a copy of the code after the switch.
+        let mut wrong = AddrSet::default();
+        for (jump, table) in &self.jump_tables {
+            for case in table.targets.iter().filter(|case| *case > jump) {
+                wrong.insert(*case);
+            }
+        }
+        for va in added
+            .iter()
+            .filter(|va| self.seed_kinds[va] == SeedKind::DataScan)
+        {
+            if self.inside_inst(src, va) {
+                wrong.insert(va);
+            }
+        }
+        let is_function =
+            |va: &u64| !wrong.contains(va) || !added.contains(va) || self.called.contains(va);
+        let functions = std::mem::take(&mut self.functions);
+        for va in functions.iter().filter(is_function) {
+            self.functions.insert(va);
+        }
+        self.seed_kinds.retain(|va, _| is_function(va));
+    }
+
     /// Frees what only lifting needs: the decoded code and what is known
     /// of its structure within functions.
     pub(crate) fn forget_code(&mut self) {
@@ -316,8 +381,17 @@ impl Discovery {
         self.insts.iter().filter_map(move |va| reader.decode(va))
     }
 
-    fn add_data_refs(&mut self, i: &Instruction) {
+    fn add_refs(&mut self, src: &dyn CodeSource, i: &Instruction) {
         for k in 0..i.op_count() {
+            if let Some(pointers) = &mut self.pointers {
+                let immediate = matches!(
+                    i.op_kind(k),
+                    OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
+                );
+                if immediate && src.is_code(i.immediate(k)) {
+                    pointers.insert(i.immediate(k));
+                }
+            }
             // RIP-relative, or absolute (32-bit tables: `[table + i*4]`).
             if i.op_kind(k) == OpKind::Memory
                 && (i.memory_base() == Register::None
@@ -432,7 +506,7 @@ impl Discovery {
                 return None;
             };
             if self.insts.insert(va) {
-                self.add_data_refs(&inst);
+                self.add_refs(reader.src, &inst);
                 if let Some(report) = progress {
                     let decoded = self.insts.len();
                     if decoded % 4096 == 0 {
@@ -698,9 +772,7 @@ fn find_jump_table(
         return None;
     }
     let base = base as u64;
-    if !src.is_readonly(base) && !src.is_code(base) {
-        return None;
-    }
+    let writable = !src.is_readonly(base) && !src.is_code(base);
     let index = match &rest[0] {
         Sym::Mul(r, 4) => match **r {
             Sym::Reg(r) => Some(r),
@@ -709,7 +781,7 @@ fn find_jump_table(
         _ => None,
     };
     let bound = find_bound(&insts).or_else(|| guard_bound(d, src, &insts, jidx, index?));
-    if bound.is_none() && !unbounded {
+    if bound.is_none() && (!unbounded || writable) {
         return None;
     }
     let extent = if bound.is_none() {
@@ -748,6 +820,7 @@ fn find_jump_table(
         base,
         targets,
         entry_size: 4,
+        writable,
     })
 }
 
@@ -875,6 +948,7 @@ fn find_jump_table64(
             base,
             targets,
             entry_size: 8,
+            writable: false,
         });
     }
     if jmp.op0_kind() != OpKind::Register {
@@ -933,6 +1007,7 @@ fn find_jump_table64(
             base,
             targets,
             entry_size: 4,
+            writable: false,
         });
     }
     None
@@ -1095,7 +1170,35 @@ pub fn scan_data_for_code_pointers_in(
     out
 }
 
-fn plausible_function_start(src: &dyn CodeSource, va: u64, mode: Mode) -> bool {
+/// Whether the code before `va` ends there: a jump or return, perhaps with
+/// padding.
+fn follows_code_end(src: &dyn CodeSource, va: u64) -> bool {
+    let before = src.bytes(va.wrapping_sub(6)).get(..6);
+    before.is_none_or(|b| {
+        matches!(
+            b,
+            [.., 0xc3 | 0xcc | 0x90]
+                | [.., 0xc2, _, _]
+                | [_, 0xe9, ..]
+                | [.., 0xeb, _]
+                | [0xff, 0x25, ..]
+                // mov eax, eax; mov edi, edi; lea eax, [eax]; lea ecx, [ecx]
+                | [.., 0x8b, 0xc0 | 0xff]
+                | [.., 0x8d, 0x40 | 0x49, 0]
+        )
+    })
+}
+
+/// Whether a pointer to `va` may be one to a function. Code sections also
+/// hold data (jump tables, Delphi's class data), which has pointers too.
+pub(crate) fn plausible_function_start(src: &dyn CodeSource, va: u64, mode: Mode) -> bool {
+    let points_to_code = |at: u64| src.read_u32(at).is_some_and(|v| src.is_code(v as u64));
+    if mode == Mode::X86
+        && points_to_code(va)
+        && (points_to_code(va + 4) || points_to_code(va.wrapping_sub(4)))
+    {
+        return false;
+    }
     let mut a = va;
     for _ in 0..4 {
         let Some(i) = decode_one_in(src, a, mode) else {

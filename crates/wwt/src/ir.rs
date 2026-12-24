@@ -955,6 +955,18 @@ pub enum CallTarget {
     Indirect(V),
 }
 
+/// What is known of the address an indirect jump goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpTo {
+    /// It may be in the same function, as with a jump table that was not
+    /// recognized, and rely on any state.
+    Anywhere,
+    /// A function's entry, taken from a field of an object (`jmp [reg + n]`):
+    /// a call at the end of a function, which compilers make a jump. It relies
+    /// on what a called function may rely on.
+    Function,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Term {
     Jump(BlockId),
@@ -984,7 +996,7 @@ pub enum Term {
     /// caller, which continues inline when it matches the expected address.
     Ret(V),
     /// Indirect `jmp`: leave the function, continuing at a computed address.
-    JmpInd(V),
+    JmpInd(V, JumpTo),
     /// Raise a fault at `eip`.
     Fault {
         code: u32,
@@ -1057,7 +1069,7 @@ impl Term {
                 target: CallTarget::Indirect(v),
                 ..
             } => Uses::new(&[*v]),
-            Term::Ret(v) | Term::JmpInd(v) => Uses::new(&[*v]),
+            Term::Ret(v) | Term::JmpInd(v, _) => Uses::new(&[*v]),
             _ => Uses::new(&[]),
         }
     }
@@ -1072,7 +1084,7 @@ impl Term {
                 target: CallTarget::Indirect(v),
                 ..
             } => vec![v],
-            Term::Ret(v) | Term::JmpInd(v) => vec![v],
+            Term::Ret(v) | Term::JmpInd(v, _) => vec![v],
             _ => vec![],
         }
     }
@@ -1085,7 +1097,7 @@ impl Term {
             Term::Call { .. }
                 | Term::Exit(_)
                 | Term::Ret(_)
-                | Term::JmpInd(_)
+                | Term::JmpInd(..)
                 | Term::Fault { .. }
                 | Term::Switch { .. }
                 | Term::Native(_)
@@ -1167,9 +1179,8 @@ pub enum FlagFreeCallees {
 pub struct FlagFree {
     /// The module's function entries.
     pub entries: std::collections::HashSet<u64>,
-    /// Those that need the flags on entry (grows while it is computed, see
-    /// `translate::prove_flags_abi`).
-    pub needing: std::sync::RwLock<std::collections::HashSet<u64>>,
+    /// Those that need the flags on entry.
+    pub needing: std::collections::HashSet<u64>,
     /// Import address table slots of functions that read the flags
     /// (`call [slot]`).
     pub reading_slots: std::collections::HashSet<u64>,
@@ -1191,7 +1202,7 @@ impl CallAbi {
             FlagFreeCallees::None => true,
             FlagFreeCallees::All => false,
             FlagFreeCallees::Known(k) => {
-                !k.entries.contains(&target) || k.needing.read().unwrap().contains(&target)
+                !k.entries.contains(&target) || k.needing.contains(&target)
             }
         }
     }
@@ -1548,7 +1559,8 @@ impl fmt::Display for Function {
                 },
                 Term::Exit(a) => format!("exit {a:#x}"),
                 Term::Ret(v) => format!("ret {}", VName(*v)),
-                Term::JmpInd(v) => format!("jmp {}", VName(*v)),
+                Term::JmpInd(v, JumpTo::Anywhere) => format!("jmp {}", VName(*v)),
+                Term::JmpInd(v, JumpTo::Function) => format!("jmp function {}", VName(*v)),
                 Term::Fault { code, eip } => format!("fault {code:#x} at {eip:#x}"),
                 Term::Native(n) => format!("native {n}"),
                 Term::NativeTry {

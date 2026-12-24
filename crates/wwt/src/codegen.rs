@@ -2354,7 +2354,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get_code(*v);
                 self.emit(W::Return);
             }
-            Term::JmpInd(v) => {
+            Term::JmpInd(v, _) => {
                 self.sync(dirty);
                 self.get_code(*v);
                 let t = self.tmp_code();

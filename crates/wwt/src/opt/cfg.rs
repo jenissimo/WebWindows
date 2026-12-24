@@ -106,7 +106,7 @@ impl Cfg {
         self.sync.clear();
         self.sync
             .extend(f.blocks.iter().enumerate().map(|(b, blk)| match blk.term {
-                Term::JmpInd(_)
+                Term::JmpInd(..)
                 | Term::Call {
                     target: CallTarget::Indirect(_),
                     ..
@@ -297,7 +297,7 @@ impl Cfg {
     /// instructions, so it is looked up each time.
     pub fn sync(&self, f: &Function, b: BlockId) -> StateMask {
         match f.blocks[b as usize].term {
-            Term::JmpInd(_)
+            Term::JmpInd(..)
             | Term::Call {
                 target: CallTarget::Indirect(_),
                 ..

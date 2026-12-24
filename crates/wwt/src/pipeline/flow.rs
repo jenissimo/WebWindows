@@ -16,14 +16,27 @@ use crate::opt;
 const FLAGS: usize = FLAG_STATE.len();
 const ALL_FLAGS: u32 = (1 << FLAGS) - 1;
 
-fn flags_of(uses: Uses) -> u32 {
-    uses.into_iter().map(flag).sum()
-}
-
-/// The bit of a lazy flag vreg, none for other vregs.
-fn flag(v: V) -> u32 {
-    let k = FLAG_STATE.iter().position(|&f| f == v);
-    k.map_or(0, |k| 1 << k)
+/// By vreg that is not state: whether a block uses it that did not compute it.
+fn shared_values(f: &Function) -> Vec<bool> {
+    let first = NUM_STATE as usize;
+    let mut shared = vec![false; f.vtypes.len() - first];
+    let mut computed_in = vec![BlockId::MAX; shared.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        let mut uses = |uses: Uses, computed_in: &[BlockId]| {
+            for v in uses.into_iter().filter(|&v| v >= NUM_STATE) {
+                let t = v as usize - first;
+                shared[t] |= computed_in[t] != b as BlockId;
+            }
+        };
+        for inst in &block.insts {
+            uses(inst.op.uses(), &computed_in);
+            if let Some(v) = inst.dst.filter(|&v| v >= NUM_STATE) {
+                computed_in[v as usize - first] = b as BlockId;
+            }
+        }
+        uses(block.term.uses(), &computed_in);
+    }
+    shared
 }
 
 /// How the flags pass through the blocks of a function (lifted, with its
@@ -47,7 +60,9 @@ pub struct Flow {
     calls: Vec<(BlockId, Option<u32>)>,
     /// The functions left for.
     exits: Vec<u32>,
-    /// Whether an indirect jump that is no import stub leaves the function.
+    /// Whether an indirect jump that is no import stub leaves the function,
+    /// and whether one does that is not known to call another.
+    jumps: bool,
     jumps_anywhere: bool,
 }
 
@@ -58,6 +73,10 @@ enum Leave {
     Quiet,
     /// To code that may read them.
     Reader,
+    /// To code that may read the flags the function set, but not those a
+    /// callee returned: an address that may be in the function, or outside
+    /// the module.
+    Unknown,
     Return,
     /// To this function of the module.
     To(u32),
@@ -68,38 +87,50 @@ impl Flow {
     /// import slots of functions that read the flags.
     pub fn new(f: &Function, index: &IntMap<u64, u32>, reading_slots: &HashSet<u64>) -> Flow {
         let mut flow = Flow::default();
-        // From the end: the flag an instruction sets, whether it reads its
-        // operands even if that flag is not needed, and the flags it reads.
-        let mut steps: Vec<(u32, bool, u32)> = vec![];
+        // Needs are sets as well: bit 0 for what is needed whatever comes
+        // after the block, bit k + 1 for what is needed when its end needs
+        // flag k. A value computed from the flags, such as the carry `inc`
+        // keeps, is needed as far as what is computed from it.
+        let shared = shared_values(f);
+        let value = |v: V| v.checked_sub(NUM_STATE).map(|t| t as usize);
+        let mut values = vec![0u8; shared.len()];
         for (b, block) in f.blocks.iter().enumerate() {
-            steps.clear();
+            let mut flags: [u8; FLAGS] = std::array::from_fn(|k| 2 << k);
+            let need = |v: V, by: u8, flags: &mut [u8; FLAGS], values: &mut [u8]| {
+                if let Some(k) = FLAG_STATE.iter().position(|&f| f == v) {
+                    flags[k] |= by;
+                } else if let Some(t) = value(v) {
+                    values[t] |= by;
+                }
+            };
+            for v in block.term.uses() {
+                need(v, 1, &mut flags, &mut values);
+            }
             for inst in block.insts.iter().rev() {
-                let sets = inst.dst.map_or(0, flag);
-                let reads = match inst.op {
-                    // These name the flag state implicitly.
-                    Op::Cond(_) | Op::Eflags => ALL_FLAGS,
-                    _ => flags_of(inst.op.uses()),
+                let result = match inst.dst {
+                    None => 1,
+                    Some(v) => match (FLAG_STATE.iter().position(|&f| f == v), value(v)) {
+                        (Some(k), _) => std::mem::take(&mut flags[k]),
+                        (_, Some(t)) => std::mem::take(&mut values[t]) | shared[t] as u8,
+                        _ => 1,
+                    },
                 };
-                if sets | reads != 0 {
-                    let always = sets == 0 || inst.op.has_side_effects() || inst.op.may_fault();
-                    steps.push((sets, always, reads));
+                let by = result | (inst.op.has_side_effects() || inst.op.may_fault()) as u8;
+                if by == 0 {
+                    continue;
+                }
+                if matches!(inst.op, Op::Cond(_) | Op::Eflags) {
+                    // These name the flag state implicitly.
+                    flags.iter_mut().for_each(|flag| *flag |= by);
+                }
+                for v in inst.op.uses() {
+                    need(v, by, &mut flags, &mut values);
                 }
             }
-            let at_end = flags_of(block.term.uses());
-            let start_needs = |needed: u32| {
-                let step = |needed: u32, &(sets, always, reads): &(u32, bool, u32)| {
-                    let reads = if always || needed & sets != 0 {
-                        reads
-                    } else {
-                        0
-                    };
-                    needed & !sets | reads
-                };
-                steps.iter().fold(needed | at_end, step)
-            };
-            let each = (0..FLAGS).map(|k| start_needs(1 << k) << (FLAGS * (k + 1)));
-            flow.through
-                .push(each.fold(start_needs(0), |all, one| all | one));
+            let bits = flags.iter().enumerate().flat_map(|(k, by)| {
+                (0..=FLAGS).map(move |c| ((by >> c & 1) as u32) << (FLAGS * c + k))
+            });
+            flow.through.push(bits.sum());
 
             flow.starts.push(flow.successors.len() as u32);
             if !matches!(block.term, Term::Call { .. }) {
@@ -143,7 +174,7 @@ impl Flow {
                 if callee.is_some() {
                     self.calls.push((cont, callee));
                 }
-                callee.map_or(Leave::Reader, Leave::To)
+                callee.map_or(Leave::Unknown, Leave::To)
             }
             Term::Call {
                 target: CallTarget::Indirect(v),
@@ -163,23 +194,30 @@ impl Flow {
                     _ => Leave::Reader,
                 }
             }
-            Term::JmpInd(v) => match opt::slot_of(f, b, v) {
+            Term::JmpInd(v, to) => match opt::slot_of(f, b, v) {
                 Some(slot) => import(slot),
                 None => {
-                    self.jumps_anywhere = true;
-                    Leave::Reader
+                    self.jumps = true;
+                    self.jumps_anywhere |= to == JumpTo::Anywhere;
+                    match to {
+                        JumpTo::Anywhere => Leave::Unknown,
+                        JumpTo::Function => Leave::Quiet,
+                    }
                 }
             },
             // The flags are not precise at faults.
             Term::Fault { .. } => Leave::Quiet,
+            // Past the end of the table.
+            Term::Switch { .. } => Leave::Unknown,
             ref term if term.syncs() => Leave::Reader,
             _ => Leave::Quiet,
         }
     }
 
     /// The flags needed at the start of each block, when the functions
-    /// `needing` need them on entry and unless `dead_at_ret` returns do too.
-    fn needed(&self, needing: &[bool], dead_at_ret: bool) -> Vec<u8> {
+    /// `needing` need them on entry, with `unknown` code that is not known does
+    /// too, and so do returns unless `dead_at_ret`.
+    fn needed(&self, needing: &[bool], dead_at_ret: bool, unknown: bool) -> Vec<u8> {
         let mut needed = vec![0u8; self.through.len()];
         let mut changed = true;
         while changed {
@@ -189,6 +227,7 @@ impl Flow {
                 let read = match self.leaves[b] {
                     Leave::Quiet => false,
                     Leave::Reader => true,
+                    Leave::Unknown => unknown,
                     Leave::Return => !dead_at_ret,
                     Leave::To(i) => needing[i as usize],
                 };
@@ -209,89 +248,156 @@ impl Flow {
     }
 }
 
-/// By function: whether it needs the flags on entry, and whether nobody
-/// reads those it returns with, so that it need not write them back.
+/// Who may call a module's functions besides the code in it that names them.
+#[derive(Default)]
+pub struct Callers {
+    /// Of a DLL, the entries that other modules know and may read the flags of.
+    pub outside: Option<HashSet<u64>>,
+    /// The entries a pointer may hold, any when `None`.
+    pub pointed: Option<HashSet<u64>>,
+}
+
+/// By function (their `entries`): whether it needs the flags on entry, and
+/// whether nobody reads those it returns with, so that it need not write them
+/// back.
+///
+/// Code that is not known, at an address the program computes, does not read
+/// the flags a callee returned with: a function called or left for expects none
+/// (see `CallAbi`), and a jump table comes after the comparison it is for.
 ///
 /// A program's functions are called by the program itself or by system
 /// code, which never reads the flags after a call. A DLL's are also called
-/// by other modules, whose reads are not seen here: `outside` tells which
-/// functions those can reach. They keep the flags they return with, as do
-/// functions the module never calls itself.
+/// by other modules, whose reads are not seen here. Those that others know
+/// keep the flags they return with. That includes those a callee of theirs
+/// returned with, but where the callee is not known (a method of an object,
+/// say), other modules do not expect any.
 ///
 /// Functions that need the flags are found from the optimistic start (none)
 /// by adding those that do until nothing changes, so one that needs them
 /// only through its own callees is found as well; returns likewise, from all
 /// of them unread, until no caller reads the flags after a call to a
 /// function assumed not to write them back.
-pub fn prove(flows: &[Flow], outside: Option<&[bool]>) -> (Vec<bool>, Vec<bool>) {
-    let n = flows.len();
-    let mut callers: Vec<Vec<u32>> = vec![vec![]; n];
-    for (i, flow) in flows.iter().enumerate() {
-        let called = flow.calls.iter().filter_map(|&(_, callee)| callee);
-        for callee in called.chain(flow.exits.iter().copied()) {
-            callers[callee as usize].push(i as u32);
+pub fn prove(
+    flows: &[Flow],
+    entries: impl Iterator<Item = u64>,
+    callers: &Callers,
+) -> (Vec<bool>, Vec<bool>) {
+    let (mut outside, mut pointed) = (vec![], vec![]);
+    for (i, entry) in entries.enumerate() {
+        if callers.outside.as_ref().is_some_and(|o| o.contains(&entry)) {
+            outside.push(i);
+        }
+        if callers.pointed.as_ref().is_none_or(|p| p.contains(&entry)) {
+            pointed.push(i);
         }
     }
-    let mut needing = vec![false; n];
-    let mut dead_at_ret = vec![true; n];
-    let mut needed: Vec<Vec<u8>> = vec![vec![]; n];
-    let mut queued = vec![true; n];
-    let mut work: Vec<usize> = (0..n).collect();
-    loop {
-        while let Some(i) = work.pop() {
-            queued[i] = false;
-            needed[i] = flows[i].needed(&needing, dead_at_ret[i]);
-            if needed[i][0] != 0 && !needing[i] {
-                needing[i] = true;
-                for &c in &callers[i] {
-                    if !std::mem::replace(&mut queued[c as usize], true) {
-                        work.push(c as usize);
+    let mut proof = Proof::new(flows, pointed);
+    proof.settle(true);
+    proof.observe(outside, false);
+    proof.settle(false);
+    (proof.needing, proof.dead_at_ret)
+}
+
+struct Proof<'a> {
+    flows: &'a [Flow],
+    /// By function, those that call or leave for it.
+    callers: Vec<Vec<u32>>,
+    /// Whether it needs the flags on entry, and whether it also does when code
+    /// that is not known does not read them: then it may read those of the call
+    /// before.
+    needing: Vec<bool>,
+    reading: Vec<bool>,
+    dead_at_ret: Vec<bool>,
+    /// By function and block, what is needed of the flags a callee returned.
+    needed: Vec<Vec<u8>>,
+    /// The functions a pointer may lead to, until those are observed.
+    pointed: Vec<usize>,
+    /// The functions to look at again.
+    work: Vec<usize>,
+    queued: Vec<bool>,
+}
+
+impl<'a> Proof<'a> {
+    fn new(flows: &'a [Flow], pointed: Vec<usize>) -> Proof<'a> {
+        let n = flows.len();
+        let mut callers: Vec<Vec<u32>> = vec![vec![]; n];
+        for (i, flow) in flows.iter().enumerate() {
+            let called = flow.calls.iter().filter_map(|&(_, callee)| callee);
+            for callee in called.chain(flow.exits.iter().copied()) {
+                callers[callee as usize].push(i as u32);
+            }
+        }
+        Proof {
+            flows,
+            callers,
+            needing: vec![false; n],
+            reading: vec![false; n],
+            dead_at_ret: vec![true; n],
+            needed: vec![vec![]; n],
+            pointed,
+            work: (0..n).collect(),
+            queued: vec![true; n],
+        }
+    }
+
+    fn queue(&mut self, i: usize) {
+        if !std::mem::replace(&mut self.queued[i], true) {
+            self.work.push(i);
+        }
+    }
+
+    /// Looks at functions until nothing changes. `seen`: the returns that are
+    /// read so far are so by code of the module, so functions that are not
+    /// known may be meant too.
+    fn settle(&mut self, seen: bool) {
+        while !self.work.is_empty() {
+            while let Some(i) = self.work.pop() {
+                self.queued[i] = false;
+                let flow = &self.flows[i];
+                let dead_at_ret = self.dead_at_ret[i];
+                self.needed[i] = flow.needed(&self.reading, dead_at_ret, false);
+                let reading = self.needed[i][0] != 0;
+                let needing = reading || flow.needed(&self.needing, dead_at_ret, true)[0] != 0;
+                if reading && !self.reading[i] || needing && !self.needing[i] {
+                    self.reading[i] |= reading;
+                    self.needing[i] |= needing;
+                    for k in 0..self.callers[i].len() {
+                        self.queue(self.callers[i][k] as usize);
                     }
                 }
             }
-        }
-        // Whose returns are observed: callees of calls whose continuation
-        // needs the flags, and, through tail jumps, the functions those
-        // leave through. (Calls and jumps through import slots reach other
-        // modules, whose returns are not decided here.)
-        let mut observed: Vec<bool> = match outside {
-            None => vec![false; n],
-            Some(outside) => {
-                let uncalled = callers.iter().map(|c| c.is_empty());
-                outside.iter().zip(uncalled).map(|(&o, u)| o || u).collect()
-            }
-        };
-        let mut any = false;
-        for (flow, needed) in flows.iter().zip(&needed) {
-            for &(cont, callee) in &flow.calls {
-                if needed[cont as usize] != 0 {
-                    match callee {
-                        Some(callee) => observed[callee as usize] = true,
-                        None => any = true,
+            // Calls whose continuation needs the flags. (Those through import
+            // slots reach other modules, whose returns are not decided here.)
+            let mut read = vec![];
+            for (flow, needed) in self.flows.iter().zip(&self.needed) {
+                for &(cont, callee) in &flow.calls {
+                    if needed[cont as usize] != 0 {
+                        match callee {
+                            Some(callee) => read.push(callee as usize),
+                            None if seen => read.append(&mut self.pointed),
+                            None => {}
+                        }
                     }
                 }
             }
+            self.observe(read, seen);
         }
-        let mut stack: Vec<usize> = (0..n).filter(|&i| observed[i]).collect();
-        while let Some(i) = stack.pop() {
-            any |= flows[i].jumps_anywhere;
-            for &j in &flows[i].exits {
-                if !std::mem::replace(&mut observed[j as usize], true) {
-                    stack.push(j as usize);
+    }
+
+    /// Has the functions `read`, and those they leave for, return with the
+    /// flags.
+    fn observe(&mut self, mut read: Vec<usize>, seen: bool) {
+        while let Some(i) = read.pop() {
+            // It may pass its caller's flags on to its callees: look at it
+            // again.
+            if std::mem::replace(&mut self.dead_at_ret[i], false) {
+                self.queue(i);
+                let flow = &self.flows[i];
+                if flow.jumps_anywhere || flow.jumps && seen {
+                    read.append(&mut self.pointed);
                 }
+                read.extend(flow.exits.iter().map(|&j| j as usize));
             }
-        }
-        // A function whose returns now keep the flags may pass its
-        // caller's on to its callees: look at it again.
-        for i in 0..n {
-            if (observed[i] || any) && dead_at_ret[i] {
-                dead_at_ret[i] = false;
-                queued[i] = true;
-                work.push(i);
-            }
-        }
-        if work.is_empty() {
-            return (needing, dead_at_ret);
         }
     }
 }

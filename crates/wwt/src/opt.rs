@@ -399,9 +399,11 @@ pub fn term_sync(f: &Function, b: BlockId) -> StateMask {
         // A tail jump through an import slot (an import stub): the import
         // neither reads the flags (see `indirect_callee_reads_flags`) nor
         // keeps them for its caller (system DLLs follow the C calling
-        // convention). Other indirect jumps may stay within the function.
-        Term::JmpInd(v) => {
-            slot_of(f, b, *v).is_some_and(|s| !f.abi.indirect_callee_reads_flags(Some(s)))
+        // convention). Other indirect jumps may stay within the function,
+        // except where they are calls.
+        Term::JmpInd(v, to) => {
+            let slot = slot_of(f, b, *v);
+            (slot.is_some() || *to == JumpTo::Function) && !f.abi.indirect_callee_reads_flags(slot)
         }
         _ => false,
     };

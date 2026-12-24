@@ -44,11 +44,11 @@ use crate::lift::{lift_planned, plan_region, Region};
 use crate::opt;
 use crate::parallel::{self, Threads};
 use crate::translate::{
-    flag_reading_slots, import_stub, reachable_from_outside, smc_pages, source_ranges,
-    through_stubs, Config, ImageMeta, Meta, PePhase, PeProgress, Report, Stubs, Translation,
+    callers, flag_reading_slots, import_stub, smc_pages, source_ranges, through_stubs, Config,
+    ImageMeta, Meta, PePhase, PeProgress, Report, Stubs, Translation,
 };
 
-mod flow;
+pub(crate) mod flow;
 
 use flow::Flow;
 
@@ -102,9 +102,8 @@ pub(crate) fn translate(
     report.unsupported.dedup();
     if cfg.prove_flags_abi {
         let flows: Vec<Flow> = summaries.iter_mut().filter_map(|s| s.flow.take()).collect();
-        let outside = reachable_from_outside(meta, d, || entries.iter().copied())
-            .map(|out| entries.iter().map(|e| out.contains(e)).collect::<Vec<_>>());
-        let (needing, dead_at_ret) = flow::prove(&flows, outside.as_deref());
+        let (needing, dead_at_ret) =
+            flow::prove(&flows, entries.iter().copied(), &callers(meta, d));
         report.flag_free_returns = dead_at_ret.iter().filter(|dead| **dead).count();
         module.assume(needing, dead_at_ret, reading_slots);
     }
@@ -415,13 +414,12 @@ impl<'a> Module<'a> {
     /// Takes over what `flow::prove` found.
     fn assume(&mut self, needing: Vec<bool>, dead_at_ret: Vec<bool>, reading_slots: HashSet<u64>) {
         let entries = || self.units.iter().map(|u| u.entry);
-        let needing: HashSet<u64> = entries()
-            .zip(needing)
-            .filter_map(|(entry, needs)| needs.then_some(entry))
-            .collect();
+        let needing = entries().zip(needing);
         let callees = FlagFree {
             entries: entries().collect(),
-            needing: needing.into(),
+            needing: needing
+                .filter_map(|(entry, needs)| needs.then_some(entry))
+                .collect(),
             reading_slots,
         };
         self.flags = Some((Arc::new(callees), dead_at_ret));

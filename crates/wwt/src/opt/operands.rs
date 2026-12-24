@@ -147,7 +147,7 @@ pub(crate) fn change_term_reads(term: &mut Term, mut change: impl FnMut(&mut V))
             ..
         }
         | Term::Ret(v)
-        | Term::JmpInd(v) => change(v),
+        | Term::JmpInd(v, _) => change(v),
         Term::Switch {
             index, fallback, ..
         } => {

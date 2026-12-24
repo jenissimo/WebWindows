@@ -12,17 +12,22 @@ use anyhow::{ensure, Result};
 use serde::Serialize;
 
 use crate::abi;
+use crate::addr::AddrSet;
 use crate::codegen::{CodegenConfig, FunctionCode, ModuleGen, Protected, Scratch};
-use crate::discover::{scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind};
+use crate::discover::{
+    plausible_function_start, scan_data_for_code_pointers_in, CodeSource, Discovery, SeedKind,
+};
 use crate::inline::{Caller, Plan};
 use crate::ir::{
-    BlockId, CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, Mem, Mode, Op, Space,
+    CallAbi, CallTarget, FlagFree, FlagFreeCallees, Function, Inst, JumpTo, Mem, Mode, Op, Space,
     Term, Ty,
 };
 use crate::lift::{lift_function, lift_planned, plan_region, LiftConfig};
 use crate::opt;
 use crate::parallel::{self, OneThread, Threads};
 use crate::pe::{ExportTarget, PeFile};
+pub use crate::pipeline::flow::Callers;
+use crate::pipeline::flow::{self, Flow};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -269,6 +274,7 @@ fn discover_pe_reporting(
 ) -> Discovery {
     let mut d = Discovery::new_in(pe.mode);
     d.max_insts = cfg.lift.max_insts;
+    d.pointers = Some(AddrSet::default());
     if let Some(e) = pe.entry_point() {
         d.add_function_seed(e, SeedKind::Entry);
     }
@@ -311,8 +317,7 @@ fn discover_pe_reporting(
     }
     d.explore_reporting(img, &mut decoded);
     // Code pointers in data: relocation targets (always present in DLLs),
-    // otherwise a scan of data sections. Addresses already known as
-    // instruction starts are reached some other way (jump tables, calls).
+    // otherwise a scan of data sections.
     let mut candidates: BTreeSet<(u64, SeedKind)> = BTreeSet::new();
     if let Some(relocs) = &pe.relocations {
         for (k, &r) in relocs.iter().enumerate() {
@@ -323,9 +328,7 @@ fn discover_pe_reporting(
                 img.read_u32(site).map(|v| v as u64)
             };
             if let Some(v) = v {
-                // Skip values inside code that are operands of instructions in
-                // code (e.g. `push offset label`), unless they point at code.
-                if img.is_code(v) {
+                if img.is_code(v) && plausible_function_start(img, v, pe.mode) {
                     candidates.insert((v, SeedKind::Relocation));
                 }
             }
@@ -349,18 +352,26 @@ fn discover_pe_reporting(
             }
             let start = pe.image_base + s.virtual_address as u64;
             let end = start + s.raw_size.min(s.mem_size()) as u64;
-            for v in scan_data_for_code_pointers_in(img, start, end, pe.mode) {
-                candidates.insert((v, SeedKind::DataScan));
+            // Tables of RVAs hold no pointers.
+            let mut tables: Vec<(u64, u64)> = pe
+                .rva_tables
+                .iter()
+                .map(|&(a, b)| (pe.image_base + a as u64, pe.image_base + b as u64))
+                .map(|(a, b)| (a.clamp(start, end), b.clamp(start, end)))
+                .filter(|(a, b)| a < b)
+                .collect();
+            tables.sort_unstable();
+            tables.push((end, end));
+            let mut from = start;
+            for (table, table_end) in tables {
+                for v in scan_data_for_code_pointers_in(img, from, table, pe.mode) {
+                    candidates.insert((v, SeedKind::DataScan));
+                }
+                from = from.max((table_end + 3) & !3);
             }
         }
     }
-    d.address_taken.extend(candidates.iter().map(|&(v, _)| v));
-    for (v, kind) in candidates {
-        if !d.insts.contains(&v) {
-            d.add_function_seed(v, kind);
-        }
-    }
-    d.explore_reporting(img, &mut decoded);
+    d.add_pointers(img, candidates, &mut decoded);
     // setjmp returns a second time through longjmp, after its caller's
     // frame has moved on: its return sites must be entry points.
     let setjmp_slots: Vec<u64> = pe
@@ -716,6 +727,7 @@ pub fn translate_discovered_on(
         vec![]
     };
     let pages = smc_pages(src, d, cfg, meta);
+    let callers = callers(meta, d);
     if !cfg.keep_ir {
         d.forget_code();
     }
@@ -730,9 +742,7 @@ pub fn translate_discovered_on(
         // Condition reads name the flag operands they use once lowered
         // (`jp` after `sahf` reads only the flags `sahf` set).
         parallel::for_each(threads, &mut funcs, |_, f| opt::lower_flags(f), |_| {});
-        let outside = reachable_from_outside(meta, d, || funcs.iter().map(|f| f.entry));
-        report.flag_free_returns =
-            prove_flags_abi_on(threads, &mut funcs, reading, outside.as_ref());
+        report.flag_free_returns = prove_flags_abi_on(threads, &mut funcs, reading, &callers);
     }
     parallel::for_each(
         threads,
@@ -828,27 +838,44 @@ pub(crate) fn flag_reading_slots(meta: Option<&ImageMeta>) -> HashSet<u64> {
     meta.map(slots).unwrap_or_default()
 }
 
-/// A DLL's functions are also called by other modules, which may read the
-/// flags they return with: those whose address leaves the module (exports,
-/// pointers in data, entries found at run time). Without relocations its
-/// pointers are unknown: all of the `entries`. `None` for other images.
-pub(crate) fn reachable_from_outside<I: Iterator<Item = u64>>(
-    meta: Option<&ImageMeta>,
-    d: &Discovery,
-    entries: impl Fn() -> I,
-) -> Option<HashSet<u64>> {
-    let m = meta.filter(|m| m.is_dll)?;
-    if !m.has_relocations || d.address_taken.is_empty() {
-        return Some(entries().collect());
-    }
-    let mut out: HashSet<u64> = d.address_taken.iter().copied().collect();
-    out.extend(m.exports.iter().filter_map(|ex| match ex.target {
-        ExportTarget::Rva(rva) => Some(m.image_base + rva as u64),
-        _ => None,
-    }));
-    let profile = d.seed_kinds.iter().filter(|(_, &k)| k == SeedKind::Profile);
-    out.extend(profile.map(|(&va, _)| va));
-    Some(out)
+/// Who may call the functions found besides the code that names them.
+///
+/// Of a DLL, other modules know those they import. They may read the flags
+/// those return with (Delphi's runtime libraries have some), except when the
+/// name is one a C++ compiler makes: its calling conventions keep no flags.
+/// Entries found at run time are among them, as nothing is known of who calls
+/// those.
+pub fn callers(meta: Option<&ImageMeta>, d: &Discovery) -> Callers {
+    let entry = |k: SeedKind| {
+        matches!(
+            k,
+            SeedKind::Entry | SeedKind::Export | SeedKind::TlsCallback | SeedKind::Profile
+        )
+    };
+    let seeds = |kind: &dyn Fn(SeedKind) -> bool| {
+        let of_kind = d.seed_kinds.iter().filter(|(_, &k)| kind(k));
+        of_kind.map(|(&va, _)| va).collect::<HashSet<u64>>()
+    };
+    let outside = meta.filter(|m| m.is_dll).map(|m| {
+        let mut known = seeds(&|k| k == SeedKind::Profile);
+        known.extend(
+            m.exports
+                .iter()
+                .filter_map(|ex| match (&ex.target, &ex.name) {
+                    (_, Some(name)) if name.starts_with('?') || name.starts_with("_Z") => None,
+                    (ExportTarget::Rva(rva), _) => Some(m.image_base + *rva as u64),
+                    _ => None,
+                }),
+        );
+        known
+    });
+    let pointed = d.pointers.as_ref().map(|pointers| {
+        let mut pointed = seeds(&entry);
+        let refers = |va: &u64| pointers.contains(va) || d.data_refs.contains(va);
+        pointed.extend(d.functions.iter().filter(refers));
+        pointed
+    });
+    Callers { outside, pointed }
 }
 
 /// Inlines what `plan` decides. Each function made is optimized before its
@@ -885,7 +912,7 @@ fn inline_on(
 }
 
 /// The address ranges the module was made from, for the runtime to watch:
-/// decoded instructions and jump tables.
+/// decoded instructions and jump tables, but not those that jumps check.
 pub(crate) fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u32)> {
     let mut sources = BTreeSet::new();
     for i in d.iter(src) {
@@ -894,7 +921,7 @@ pub(crate) fn source_ranges(src: &dyn CodeSource, d: &Discovery) -> Vec<(u32, u3
     for table in d
         .jump_tables
         .values()
-        .filter(|table| !table.targets.is_empty())
+        .filter(|table| !table.targets.is_empty() && !table.writable)
     {
         let start = table.base as u32;
         let end = start + table.targets.len() as u32 * table.entry_size as u32;
@@ -944,7 +971,9 @@ pub(crate) fn import_stub(f: &Function) -> Option<(u64, (u64, u8, Ty, Ty))> {
     let [b] = f.blocks.as_slice() else {
         return None;
     };
-    let Term::JmpInd(v) = b.term else { return None };
+    let Term::JmpInd(v, _) = b.term else {
+        return None;
+    };
     match b.insts.as_slice() {
         [Inst {
             dst: Some(c),
@@ -1014,234 +1043,44 @@ pub(crate) fn through_stubs(f: &mut Function, stubs: &Stubs) {
                 ret,
                 cont,
             },
-            _ => Term::JmpInd(v),
+            _ => Term::JmpInd(v, JumpTo::Function),
         };
     }
 }
-/// Lazy flag state, which the C calling convention leaves dead across calls.
-const FLAGS: [u32; 5] = crate::ir::FLAG_STATE;
-
-/// For a module's functions (lifted, not yet optimized): finds the callees
-/// that never need the flags on entry, so calls to them need not write the
-/// flags back, and the functions whose callers never read the flags they
-/// return with (as Delphi's runtime has its callers do), whose returns then
-/// skip writing them back too. That holds of almost all compiled C, where
-/// it saves the flag write-backs and often the flag computations
-/// themselves. A program's functions are called by the program itself or by
-/// system code, which never reads the flags after a call. A DLL's are also
-/// called by other modules, whose reads are not seen here: `outside` lists
-/// the entries other modules can reach, which keep the flags they return
-/// with, as do functions the module never calls itself. Returns how many
-/// functions return without writing the flags back.
-///
-/// Callees are found from the optimistic start (all of them) by removing
-/// those that need the flags on entry until none does, so a function that
-/// needs them only through its own callees is removed as well; returns
-/// likewise, from all of them flag-free, until no caller reads the flags
-/// after a call to a function assumed not to write them back.
+/// Has a module's functions (lifted, not yet optimized) leave out writing the
+/// flags back where [`flow::prove`] shows that nobody reads them. Returns how
+/// many functions return without writing them.
 pub fn prove_flags_abi(
     funcs: &mut [Function],
     reading_slots: HashSet<u64>,
-    outside: Option<&HashSet<u64>>,
+    callers: &Callers,
 ) -> usize {
-    prove_flags_abi_on(&OneThread, funcs, reading_slots, outside)
+    prove_flags_abi_on(&OneThread, funcs, reading_slots, callers)
 }
 
 fn prove_flags_abi_on(
     threads: &dyn Threads,
     funcs: &mut [Function],
     reading_slots: HashSet<u64>,
-    outside: Option<&HashSet<u64>>,
+    callers: &Callers,
 ) -> usize {
-    let n = funcs.len();
-    let index: HashMap<u64, usize> = funcs
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.entry, i))
-        .collect();
-    // Who calls or jumps to whom, within the module; who leaves through an
-    // indirect jump that is not an import stub.
-    let mut callers: Vec<Vec<usize>> = vec![vec![]; n];
-    let mut exits: Vec<Vec<usize>> = vec![vec![]; n];
-    let mut jumps_anywhere = vec![false; n];
-    for (i, f) in funcs.iter().enumerate() {
-        for (b, blk) in f.blocks.iter().enumerate() {
-            match blk.term {
-                Term::Call {
-                    target: CallTarget::Direct(t),
-                    ..
-                } => {
-                    if let Some(&j) = index.get(&t) {
-                        callers[j].push(i);
-                    }
-                }
-                Term::Exit(t) => {
-                    if let Some(&j) = index.get(&t) {
-                        callers[j].push(i);
-                        exits[i].push(j);
-                    }
-                }
-                Term::JmpInd(v) => jumps_anywhere[i] |= opt::slot_of(f, b as BlockId, v).is_none(),
-                _ => {}
-            }
-        }
-    }
-    let shared = std::sync::Arc::new(FlagFree {
-        entries: index.keys().copied().collect(),
-        needing: Default::default(),
+    let index = funcs.iter().zip(0..).map(|(f, i)| (f.entry, i)).collect();
+    let flows = parallel::map(threads, funcs, |f| Flow::new(f, &index, &reading_slots));
+    let entries = || funcs.iter().map(|f| f.entry);
+    let (needing, dead_at_ret) = flow::prove(&flows, entries(), callers);
+    let needing = entries()
+        .zip(needing)
+        .filter_map(|(entry, needs)| needs.then_some(entry));
+    let callees = std::sync::Arc::new(FlagFree {
+        entries: entries().collect(),
+        needing: needing.collect(),
         reading_slots,
     });
-    for f in funcs.iter_mut() {
-        f.abi.flags_dead_at_ret = true;
-        f.abi.flag_free_callees = FlagFreeCallees::Known(shared.clone());
+    for (f, &dead) in funcs.iter_mut().zip(&dead_at_ret) {
+        f.abi.flags_dead_at_ret = dead;
+        f.abi.flag_free_callees = FlagFreeCallees::Known(callees.clone());
     }
-    let mut need: Vec<Vec<u8>> = vec![vec![]; n];
-    let mut queued = vec![true; n];
-    let mut work: Vec<usize> = (0..n).collect();
-    loop {
-        // Callees that need the flags on entry, until none is added. Each
-        // round looks at its functions with the callees found so far.
-        while !work.is_empty() {
-            let found = parallel::map(threads, &work, |&i| flags_needed(&funcs[i]));
-            for (&i, n) in work.iter().zip(found) {
-                queued[i] = false;
-                need[i] = n;
-            }
-            let mut needing = shared.needing.write().unwrap();
-            let mut next = vec![];
-            for &i in &work {
-                if need[i][0] != 0 && needing.insert(funcs[i].entry) {
-                    for &c in &callers[i] {
-                        if !queued[c] {
-                            queued[c] = true;
-                            next.push(c);
-                        }
-                    }
-                }
-            }
-            work = next;
-        }
-        // Whose returns are observed: callees of calls whose continuation
-        // needs the flags, and, through tail jumps, the functions those
-        // leave through. (Calls and jumps through import slots reach other
-        // modules, whose returns are not decided here.)
-        let mut observed: Vec<bool> = match outside {
-            None => vec![false; n],
-            Some(o) => (0..n)
-                .map(|i| o.contains(&funcs[i].entry) || callers[i].is_empty())
-                .collect(),
-        };
-        let mut any = false;
-        for (i, f) in funcs.iter().enumerate() {
-            for (b, blk) in f.blocks.iter().enumerate() {
-                if let Term::Call { target, cont, .. } = &blk.term {
-                    if need[i][*cont as usize] == 0 {
-                        continue;
-                    }
-                    match target {
-                        CallTarget::Direct(t) => {
-                            if let Some(&j) = index.get(t) {
-                                observed[j] = true;
-                            }
-                        }
-                        CallTarget::Indirect(v) => {
-                            any |= opt::slot_of(f, b as BlockId, *v).is_none();
-                        }
-                    }
-                }
-            }
-        }
-        let mut stack: Vec<usize> = (0..n).filter(|&i| observed[i]).collect();
-        while let Some(i) = stack.pop() {
-            any |= jumps_anywhere[i];
-            for &j in &exits[i] {
-                if !observed[j] {
-                    observed[j] = true;
-                    stack.push(j);
-                }
-            }
-        }
-        // A function whose returns now keep the flags may pass its
-        // caller's on to its callees: look at it again.
-        for (i, f) in funcs.iter_mut().enumerate() {
-            if (observed[i] || any) && f.abi.flags_dead_at_ret {
-                f.abi.flags_dead_at_ret = false;
-                queued[i] = true;
-                work.push(i);
-            }
-        }
-        if work.is_empty() {
-            return funcs.iter().filter(|f| f.abi.flags_dead_at_ret).count();
-        }
-    }
-}
-
-/// For each block of `f`: which of the lazy flag vregs (bit k for
-/// `FLAGS[k]`) the code from its start on reads before writing, itself or
-/// by passing them on, unwritten, to code that reads them: a callee or
-/// jump target that is not flag-free, or a caller when returns keep the
-/// flags (`term_sync`). Faults do not count: the flags are not precise
-/// there.
-fn flags_needed(f: &Function) -> Vec<u8> {
-    let flag_bit = |v: u32| FLAGS.iter().position(|&x| x == v).map(|k| 1u8 << k);
-    let all = (1u8 << FLAGS.len()) - 1;
-    let flag_mask: opt::StateMask = FLAGS.iter().map(|&v| 1u64 << v).sum();
-    let at_term: Vec<u8> = (0..f.blocks.len())
-        .map(|b| {
-            let t = &f.blocks[b].term;
-            let passes = t.syncs()
-                && !matches!(t, Term::Fault { .. })
-                && opt::term_sync(f, b as BlockId) & flag_mask != 0;
-            if passes {
-                all
-            } else {
-                0
-            }
-        })
-        .collect();
-    let mut need = vec![0u8; f.blocks.len()];
-    let post: Vec<BlockId> = f.rpo().into_iter().rev().collect();
-    loop {
-        let mut changed = false;
-        for &b in &post {
-            let blk = &f.blocks[b as usize];
-            let mut n = at_term[b as usize];
-            // After a call the flags are the callee's.
-            if !matches!(blk.term, Term::Call { .. }) {
-                for s in blk.term.successors() {
-                    n |= need[s as usize];
-                }
-            }
-            for u in blk.term.uses() {
-                n |= flag_bit(u).unwrap_or(0);
-            }
-            for inst in blk.insts.iter().rev() {
-                if let Some(bit) = inst.dst.and_then(flag_bit) {
-                    let used = n & bit != 0;
-                    n &= !bit;
-                    // A dead flag computation reads nothing.
-                    if !used && !inst.op.has_side_effects() && !inst.op.may_fault() {
-                        continue;
-                    }
-                }
-                // Before optimization, condition and EFLAGS reads name the
-                // flag state implicitly.
-                if matches!(inst.op, Op::Cond(_) | Op::Eflags) {
-                    n |= all;
-                }
-                for u in inst.op.uses() {
-                    n |= flag_bit(u).unwrap_or(0);
-                }
-            }
-            if n != need[b as usize] {
-                need[b as usize] = n;
-                changed = true;
-            }
-        }
-        if !changed {
-            return need;
-        }
-    }
+    dead_at_ret.into_iter().filter(|dead| *dead).count()
 }
 
 /// Translates a single code snippet at `base` (used by the instruction test

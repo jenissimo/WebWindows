@@ -282,11 +282,6 @@ function 0x404400:
     v321 = I32And v316, v320
     v322 = I32Extend8S v321
     eax = v322
-    fk = const 0x205
-    fr = v322
-    fa = v322
-    fb = const 0x0
-    fc = const 0x0
     v2905 = I32Eqz v322
     br v2905 ? b9 : b4
   b17 @0x404570:
@@ -1275,16 +1270,8 @@ function 0x404400:
     v2952 = I32Ne v1393, v1391
     br v2952 ? b113 : b114
   b77 @0x4045c6:
-    v1400 = const 0xff
-    v1401 = I32And eax, v1400
-    v1402 = I32And v1401, eax
     v1403 = const 0xff
-    v1404 = I32And v1402, v1403
-    fk = const 0x5
-    fr = v1404
-    fa = v1401
-    fb = const 0x0
-    fc = const 0x0
+    v1404 = I32And eax, v1403
     v2953 = const 0x0
     v2954 = I32Ne v1404, v2953
     br v2954 ? b14 : b115
@@ -2652,12 +2639,6 @@ function 0x404400:
     v3099 = const 0x1
     v3101 = I32Add eax, v3099
     eax = v3101
-    v3104 = I32Sub v3079, v3101
-    fk = const 0x203
-    fr = v3104
-    fa = v3079
-    fb = v3101
-    fc = const 0x0
     v3117 = I32Eq v3079, v3101
     br v3117 ? b193 : b189
   b192 @0x407786:
@@ -2677,4 +2658,4 @@ function 0x404400:
     v3119 = I32Eq v3111, v3118
     br v3119 ? b142 : b194
   b194 @0x407788:
-    jmp v3111
+    ret v3111

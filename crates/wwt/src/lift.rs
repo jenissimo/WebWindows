@@ -196,9 +196,9 @@ struct Lifter<'a> {
     entry: u64,
     eip: u64,
     next: u64,
-    /// For each GPR, the address vreg it was last loaded from in the current
-    /// x86 block (used to lower jump tables reached through a register).
-    loaded_from: [Option<V>; 16],
+    /// For each GPR, where it was last loaded from in the current x86 block
+    /// (used for jumps through a register).
+    loaded_from: [Option<Loaded>; 16],
     unsupported: Vec<(u64, String)>,
 }
 
@@ -219,6 +219,29 @@ fn gpr_index64(r: Register) -> u32 {
     let n = r.full_register().number();
     assert!(r.is_gpr() && n < 16, "not a general register: {r:?}");
     GPRS64[n]
+}
+
+#[derive(Clone, Copy)]
+struct Loaded {
+    /// The address, for lowering jump tables.
+    addr: V,
+    /// See `is_field`.
+    field: bool,
+}
+
+/// Whether the instruction's memory operand is a variable, a parameter or, as
+/// `[reg + n]` with a small n, the field of an object, and not an element of a
+/// table. (Nothing was passed below the top of the stack.)
+fn is_field(i: &Instruction) -> bool {
+    let base = i.memory_base();
+    let n = i.memory_displacement64() as i64;
+    let n = if base.is_gpr32() { n as i32 as i64 } else { n };
+    let field = match base {
+        Register::None | Register::RIP => true,
+        Register::ESP | Register::RSP => (0..0x10000).contains(&n),
+        _ => base.is_gpr() && n.unsigned_abs() < 0x10000,
+    };
+    field && i.memory_index() == Register::None && !i.has_segment_prefix()
 }
 
 /// Slot in `loaded_from` for a GPR vreg.
@@ -1511,7 +1534,8 @@ impl<'a> Lifter<'a> {
                 if let (Loc::Reg(r), Loc::Mem { addr, .. }, true) = (d, src, self.x64()) {
                     if sw == 32 {
                         let slot = gpr_slot(self.gpr(r));
-                        self.loaded_from[slot] = Some(addr);
+                        let field = is_field(i);
+                        self.loaded_from[slot] = Some(Loaded { addr, field });
                     }
                 }
             }
@@ -2047,7 +2071,8 @@ impl<'a> Lifter<'a> {
         if let (Loc::Reg(r), Loc::Mem { addr, .. }) = (d, s) {
             if w >= 32 {
                 let slot = gpr_slot(self.gpr(r));
-                self.loaded_from[slot] = Some(addr);
+                let field = is_field(i);
+                self.loaded_from[slot] = Some(Loaded { addr, field });
             }
         }
     }
@@ -2240,7 +2265,8 @@ impl<'a> Lifter<'a> {
             self.write(d, r, w);
             if let (Some(k), Loc::Reg(r)) = (keep, d) {
                 let slot = gpr_slot(self.gpr(r));
-                self.loaded_from[slot] = Some(k);
+                let field = false;
+                self.loaded_from[slot] = Some(Loaded { field, ..k });
             }
         }
         let bb = if kind == fl::LOGIC { None } else { Some(b) };
@@ -3932,11 +3958,12 @@ impl<'a> Lifter<'a> {
             }
             OpKind::Register | OpKind::Memory => {
                 // Indirect jump: through a jump table when one was found.
-                let (target, from_addr) = match i.op0_kind() {
+                let (target, from) = match i.op0_kind() {
                     OpKind::Memory => {
                         let (a, sp) = self.ea(i);
                         let w = self.word();
-                        (self.load(a, w, sp), Some(a))
+                        let field = is_field(i);
+                        (self.load(a, w, sp), Some(Loaded { addr: a, field }))
                     }
                     _ => {
                         let r = i.op0_register();
@@ -3944,8 +3971,8 @@ impl<'a> Lifter<'a> {
                         (self.read_reg(r), self.loaded_from[idx])
                     }
                 };
-                match (self.disc.jump_tables.get(&self.eip), from_addr) {
-                    (Some(jt), Some(addr)) => {
+                match (self.disc.jump_tables.get(&self.eip), from) {
+                    (Some(jt), Some(Loaded { addr, .. })) => {
                         let jt = jt.clone();
                         // index = (addr - base) / 4, valid when aligned and
                         // in range; otherwise leave through the dispatcher.
@@ -3961,20 +3988,46 @@ impl<'a> Lifter<'a> {
                         // Misaligned offsets become out-of-range indexes.
                         let bad = self.c32(u32::MAX);
                         let index = self.select(low, bad, ix);
-                        let targets: Vec<BlockId> =
+                        let mut targets: Vec<BlockId> =
                             jt.targets.iter().map(|&t| self.target_block(t)).collect();
+                        if jt.writable {
+                            self.check_cases(&jt.targets, &mut targets, target);
+                        }
                         self.terminate(Term::Switch {
                             index,
                             targets,
                             fallback: target,
                         });
                     }
-                    _ => self.terminate(Term::JmpInd(target)),
+                    (None, Some(Loaded { field: true, .. })) => {
+                        self.terminate(Term::JmpInd(target, JumpTo::Function))
+                    }
+                    _ => self.terminate(Term::JmpInd(target, JumpTo::Anywhere)),
                 }
             }
             _ => self.gp_fault(),
         }
         false
+    }
+
+    /// Has the blocks `cases` of a switch for the addresses `addrs` be reached
+    /// only when `target`, the address loaded from the table, is the case's.
+    fn check_cases(&mut self, addrs: &[u64], cases: &mut [BlockId], target: V) {
+        let leave = self.new_block();
+        self.f.blocks[leave as usize].term = Term::JmpInd(target, JumpTo::Anywhere);
+        let before = self.cur;
+        let mut checks: IntMap<u64, BlockId> = IntMap::default();
+        for (&addr, case) in addrs.iter().zip(cases) {
+            *case = *checks.entry(addr).or_insert_with(|| {
+                let check = self.new_block();
+                self.switch_to(check);
+                let cond = self.bini(BinOp::I32Eq, target, addr as u32);
+                let (t, f) = (*case, leave);
+                self.terminate(Term::Branch { cond, t, f });
+                check
+            });
+        }
+        self.switch_to(before);
     }
 
     fn lift_call(&mut self, i: &Instruction) -> bool {

@@ -30,7 +30,7 @@ use crate::opt::operands::{change_reads, change_term_reads};
 const SMALL: usize = 130;
 /// Callees that make calls of their own, up to this many: what surrounds
 /// those still runs through the CPU struct, so a larger body only adds code.
-const SMALL_CALLING: usize = 50;
+const SMALL_CALLING: usize = 40;
 /// Larger callees are inlined only when they have at most `FEW_SITES` direct
 /// call sites in the module, up to this size.
 const MEDIUM: usize = 1500;
@@ -479,7 +479,9 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
         let kc = f.new_vreg(rty);
         let c = f.new_vreg(Ty::I32);
         let leave = f.new_block(addr);
-        f.blocks[leave as usize].term = Term::JmpInd(v);
+        // Hardly ever: the caller finds an address it did not expect, and has
+        // the runtime continue there.
+        f.blocks[leave as usize].term = Term::Ret(v);
         let blk = &mut f.blocks[k as usize];
         blk.insts.push(Inst {
             dst: Some(kc),
@@ -570,7 +572,7 @@ mod tests {
                 assert_eq!(*t, 1);
                 assert!(matches!(
                     funcs[0].blocks[*leave as usize].term,
-                    Term::JmpInd(_)
+                    Term::Ret(_)
                 ));
             }
             t => panic!("{t:?}"),
@@ -624,7 +626,7 @@ mod tests {
         let Term::Branch { t: 2, f: leave, .. } = f.blocks[3].term else {
             panic!()
         };
-        assert!(matches!(f.blocks[leave as usize].term, Term::JmpInd(_)));
+        assert!(matches!(f.blocks[leave as usize].term, Term::Ret(_)));
         assert!(size(f) <= MEDIUM + 3);
     }
 

@@ -111,7 +111,6 @@ fn translate(
         d.add_function_seed(src.base + (i * ROOM) as u64, kind);
     }
     d.explore(src);
-    d.address_taken = (0..9).map(|i| src.base + (i * 5 * ROOM) as u64).collect();
     let (threads, names, tried) = (
         NativeThreads(threads),
         Default::default(),
