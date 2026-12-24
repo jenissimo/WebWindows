@@ -81,6 +81,13 @@ pub mod cpu {
     pub const MMIO_DATA: u32 = 432;
     /// Address of the page permission cache (see [`super::page_tlb`]), or zero.
     pub const PAGE_TLB: u32 = 448;
+    // What `cpuid` answers. The host may write these; zeros are its defaults.
+    /// Leaf 1's EAX: family, model and stepping.
+    pub const CPU_SIGNATURE: u32 = 452;
+    /// Processors of the machine, one core each; at most 64.
+    pub const CPU_COUNT: u32 = 456;
+    /// The number of the one that runs this thread.
+    pub const CPU_NUMBER: u32 = 460;
     pub const FPU_I64: u32 = 512;
     pub const FPU_I64_VALID: u32 = 576;
     /// Half-open range of translated pages touched by the current instruction.
@@ -251,7 +258,7 @@ pub mod fault {
     /// Not a Windows code: a general protection fault (far transfers and
     /// selector loads); the host raises ACCESS_VIOLATION [0, 0xffffffff].
     pub const GENERAL_PROTECTION: u32 = 0xE057_0005;
-    /// Protected mode: `out dx, eax`, which `hle_out32` did not complete. The
+    /// `LiftConfig::port_out32`: `out dx, eax`, which `hle_out32` did not complete. The
     /// information is 0 when it was not asked, else -1.
     pub const PORT_OUT32: u32 = 0xE057_0006;
     /// A guest store completed. Unwind and resume at the next guest instruction.
@@ -356,7 +363,7 @@ pub mod imports {
     /// Protected mode: `mmio(cpu, linear, size, write) -> failing linear
     /// address, or -1`. The data is in `cpu::MMIO_DATA`.
     pub const MMIO: &str = "mmio";
-    /// Protected mode: `hle_out32(config, cpu) -> done?`, for `out dx, eax`.
+    /// `LiftConfig::port_out32`: `hle_out32(config, cpu) -> done?`, for `out dx, eax`.
     pub const HLE_OUT32: &str = "hle_out32";
     pub const HLE_OUT32_CONFIG: &str = "hle_out32_config";
     pub const MATH: &str = "math";
@@ -445,7 +452,6 @@ pub fn protected_abi_json() -> String {
         ("PAGE_TLB", cpu::PAGE_TLB),
         ("PAGE_TLB_SLOTS", page_tlb::SLOTS),
     ]);
-    abi.fault.insert("PORT_OUT32", fault::PORT_OUT32);
     serde_json::to_string_pretty(&abi).unwrap()
 }
 
@@ -480,6 +486,9 @@ fn abi() -> AbiJson {
         ("CALL_DEPTH", CALL_DEPTH),
         ("SMC_WRITTEN", SMC_WRITTEN),
         ("SCRATCH", SCRATCH),
+        ("CPU_SIGNATURE", CPU_SIGNATURE),
+        ("CPU_COUNT", CPU_COUNT),
+        ("CPU_NUMBER", CPU_NUMBER),
         ("FPU_I64", FPU_I64),
         ("FPU_I64_VALID", FPU_I64_VALID),
         ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),
@@ -541,6 +550,7 @@ fn abi() -> AbiJson {
         ("ACCESS_VIOLATION_EXECUTE", fault::ACCESS_VIOLATION_EXECUTE),
         ("SMC_RESUME", fault::SMC_RESUME),
         ("GENERAL_PROTECTION", fault::GENERAL_PROTECTION),
+        ("PORT_OUT32", fault::PORT_OUT32),
     ]
     .into_iter()
     .collect();

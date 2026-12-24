@@ -762,15 +762,18 @@ impl<'a> ModuleGen<'a> {
             end.extend_from_slice(&((traps / TRAP_ROW) as u32).to_le_bytes());
         }
 
+        let hints = branch_hints(&bodies, &needs);
+
         // The module may be large: it is allocated once, with four bytes to
         // spare, so that a host can put the length in front without a copy.
         let count = needs.helpers.len() + usize::from(needs.page_walk) + entries.len();
         let sizes: Vec<usize> = bodies.iter().map(|b| b.size(&needs)).collect();
         let entry_bytes: usize = sizes.iter().map(|&size| leb_len(size) + size).sum();
         let code = leb_len(count) + helpers.len() + entry_bytes;
-        let size = start.len() + 1 + leb_len(code) + code + end.len() + traps;
+        let size = start.len() + hints.len() + 1 + leb_len(code) + code + end.len() + traps;
         let mut out = Vec::with_capacity(size + 4);
         out.extend_from_slice(&start);
+        out.extend_from_slice(&hints);
         out.push(SectionId::Code as u8);
         code.encode(&mut out);
         count.encode(&mut out);
@@ -885,6 +888,37 @@ fn custom_section(out: &mut Vec<u8>, name: &str, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// The section that tells the engine which branches are hardly ever taken, so
+/// that it keeps their code, and what registers it spills around their calls,
+/// off the common path. It has to come before the code.
+fn branch_hints(bodies: &[FunctionCode], needs: &Needs) -> Vec<u8> {
+    let mut data = vec![];
+    let hinted = bodies.iter().filter(|b| !b.unlikely.is_empty()).count();
+    encode::index(&mut data, hinted as u32);
+    for (i, body) in bodies.iter().enumerate() {
+        if body.unlikely.is_empty() {
+            continue;
+        }
+        encode::index(&mut data, needs.function_index(i as u32));
+        encode::index(&mut data, body.unlikely.len() as u32);
+        // The numbers put in before a branch moved it.
+        let mut numbers = body.numbers(needs).peekable();
+        let mut moved = 0;
+        for &at in &body.unlikely {
+            while let Some((_, n)) = numbers.next_if(|&(place, _)| place <= at as usize) {
+                moved += leb_len(n as usize);
+            }
+            encode::index(&mut data, at + moved as u32);
+            data.extend_from_slice(&[1, 0]);
+        }
+    }
+    let mut out = vec![];
+    if hinted != 0 {
+        custom_section(&mut out, "metadata.code.branch_hint", &data);
+    }
+    out
+}
+
 /// Everything before the `len` bytes of data of a custom section.
 fn custom_section_header(out: &mut Vec<u8>, name: &str, len: usize) {
     out.push(SectionId::Custom as u8);
@@ -900,6 +934,8 @@ pub struct FunctionCode {
     code_len: usize,
     /// In the order of their places.
     calls: Box<[Call]>,
+    /// The places of branches the engine should take for unlikely.
+    unlikely: Box<[u32]>,
     needs: Needs,
     residue: Residue,
 }
@@ -1141,6 +1177,8 @@ struct Tables {
     steps: Vec<BodyStep>,
     calls: Vec<Call>,
     trap_sites: Vec<TrapSite>,
+    /// Where the `if`s start that are hardly ever taken (see `if_unlikely`).
+    unlikely: Vec<u32>,
     /// Shared fault blocks: (state mask, fault code), in creation order.
     fault_blocks: Vec<(StateMask, u32)>,
     /// What is left of the expression being emitted, last part first.
@@ -1187,6 +1225,8 @@ struct FnGen<'g, 'a> {
     open_labels: u32,
     /// The faulting instruction's address, for the shared fault blocks.
     fault_eip: u32,
+    /// State a preemption check reloads after the host's answer.
+    reload_after: StateMask,
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
     smc_pending: u32,
@@ -1241,6 +1281,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         t.out.clear();
         t.calls.clear();
         t.trap_sites.clear();
+        t.unlikely.clear();
         t.fault_blocks.clear();
         t.facts.clear();
         t.alias.clear();
@@ -1262,6 +1303,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             smc_record: m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64,
             record_span: None,
             tmp_i32b: 0,
+            reload_after: 0,
             page_tlb: UNASSIGNED,
             mmio_access: UNASSIGNED,
             mmio_address: UNASSIGNED,
@@ -1335,6 +1377,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             fault_blocks,
             calls,
             trap_sites,
+            unlikely,
             ..
         } = self.t;
         debug_assert!(trap_sites.last().is_none_or(|s| s.at < len));
@@ -1356,6 +1399,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         for call in &mut *calls {
             call.at += body as u32;
         }
+        for at in &mut *unlikely {
+            *at += body as u32;
+        }
         for s in &*trap_sites {
             let (operand, disp) = match self.m.code.and_then(|c| mem_operand(c, s.eip)) {
                 Some((o, d)) => (abi::trap::OPERAND | o, d),
@@ -1370,6 +1416,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             bytes,
             code_len,
             calls: calls.as_slice().into(),
+            unlikely: unlikely.as_slice().into(),
             needs: self.lifted.needs,
             residue: self.residue,
         }
@@ -1446,6 +1493,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
         encode::put(&mut self.t.out, &i);
         // Dropping it would first find out that there is nothing to free.
         std::mem::forget(i);
+    }
+
+    /// An `if` whose code hardly ever runs: checks that fail, calls to the
+    /// host.
+    fn if_unlikely(&mut self) {
+        self.t.unlikely.push(self.t.out.len() as u32);
+        self.emit(W::If(BlockType::Empty));
     }
 
     /// Emits a call or, with `tail`, a tail call.
@@ -1830,7 +1884,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(d));
         self.emit(W::I32Const(MAX_CALL_DEPTH as i32));
         self.emit(W::I32GeU);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         match target {
             CallTarget::Direct(addr) => self.code_const(*addr),
             CallTarget::Indirect(v) => self.get_code(*v),
@@ -2023,7 +2077,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         };
         // The thread resumes at `tgt`, so flags dead there need no write-back.
         let read = opt::fault_sync(self.f) | self.a.state_live_in(tgt);
-        self.preempt_at(resume, self.a.dirty_end(src) & read);
+        let dirty = self.a.dirty_end(src) & read;
+        self.reload_after = self.a.state_live_in(tgt) & ALL_STATE;
+        self.preempt_at(resume, dirty);
+        self.reload_after = 0;
     }
 
     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
@@ -2049,7 +2106,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
             self.emit(W::I32GeU);
         }
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         self.sync(dirty);
         self.emit(W::LocalGet(0));
         self.code_const(resume);
@@ -2062,6 +2119,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         });
         self.emit(W::Return);
         self.emit(W::End);
+        self.reload(self.reload_after);
         self.emit(W::End);
     }
 
@@ -2257,7 +2315,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalGet(t));
                 self.code_const(ret);
                 self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
-                self.emit(W::If(BlockType::Empty));
+                self.if_unlikely();
                 self.emit(W::LocalGet(t));
                 self.emit(W::Return);
                 self.emit(W::End);
@@ -2853,7 +2911,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I64Sub);
             self.guest_check_i64();
             self.emit(W::I64GtU);
-            self.emit(W::If(BlockType::Empty));
+            self.if_unlikely();
             self.emit(W::LocalGet(self.tmp_i64b));
             self.emit(W::I32WrapI64);
             self.emit(W::LocalSet(self.tmp_i32b));
@@ -2873,7 +2931,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.guest_check_value();
         self.emit(W::I32GtU);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
         self.emit(W::End);
     }
@@ -3185,7 +3243,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(self.tmp_map));
         self.emit(W::I32Const(store_map::CODE as i32));
         self.emit(W::I32And);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         if self.smc_pending != UNASSIGNED && !self.f.protected {
             self.smc_note_page(a);
             self.emit(W::End);
@@ -3255,7 +3313,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             return;
         }
         self.code_writable();
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         self.check_store_map(v, off, size, dirty, eip);
         if plain {
             self.emit(W::Else);
@@ -3278,7 +3336,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(map));
         self.emit(W::I32Const((store_map::CODE | store_map::CODE_NEXT) as i32));
         self.emit(W::I32And);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         // The next page's code matters only to a store that crosses into it.
         self.emit(W::LocalGet(map));
         self.emit(W::I32Const(store_map::CODE as i32));
@@ -3328,7 +3386,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::SMC_WRITTEN, 2)));
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
         self.code_const(resume);
@@ -3362,7 +3420,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::LocalSet(a));
         self.store_map_byte(a);
-        self.emit(W::If(BlockType::Empty));
+        self.if_unlikely();
         if mem {
             self.check_addr(v, off, true, dirty, eip);
             // It runs only on the slow path: not a check.
@@ -3391,7 +3449,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn note_nonstandard_code_store(&mut self, addr: u32, off: u32, size: u8) {
         if self.smc_pending != UNASSIGNED && !self.f.protected {
             self.code_writable();
-            self.emit(W::If(BlockType::Empty));
+            self.if_unlikely();
             self.note_code_store(addr, off, size);
             self.emit(W::End);
         }
@@ -3642,7 +3700,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.emit(W::Drop);
                     }
                     self.code_writable();
-                    self.emit(W::If(BlockType::Empty));
+                    self.if_unlikely();
                     self.check_code_write(la, mem.offset);
                     self.emit(W::End);
                     return;

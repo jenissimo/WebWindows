@@ -1,7 +1,8 @@
 //! What only protected mode does (`wwt::Config::with_protected`): accesses
 //! and instruction fetches through the guest's page tables, device registers,
 //! exact state at faults, counted instructions, and stores that leave the
-//! translation when they reach code.
+//! translation when they reach code. Also what the host decides in every
+//! mode: port writes, slices and the processors `cpuid` tells of.
 
 use anyhow::{anyhow, Result};
 use wasmtime::{
@@ -58,6 +59,8 @@ struct Seen {
     accesses: Vec<Access>,
     /// What `hle_out32` answers.
     port: i32,
+    /// Times `preempt` lets the thread go on, with a new deadline.
+    extensions: u32,
 }
 
 /// A machine with one program, all of its memory mapped to itself.
@@ -188,11 +191,22 @@ impl Machine {
                 },
             )
             .into(),
-            "preempt" => Func::wrap(store, |mut caller: Caller<'_, Seen>, _: i32, eip: i32| {
-                caller.data_mut().preempted_at = Some(eip as u32);
-                1
-            })
-            .into(),
+            "preempt" => {
+                let m = memory.clone();
+                let preempt = move |mut caller: Caller<'_, Seen>, cpu_ptr: i32, eip: i32| {
+                    let seen = caller.data_mut();
+                    seen.preempted_at = Some(eip as u32);
+                    if seen.extensions == 0 {
+                        return 1;
+                    }
+                    seen.extensions -= 1;
+                    let deadline = cpu_ptr as u32 + cpu::PREEMPT_AT;
+                    let next = word(&m, deadline).wrapping_add(30);
+                    write(&m, deadline, &next.to_le_bytes());
+                    0
+                };
+                Func::wrap(store, preempt).into()
+            }
             "mmio" => {
                 let m = memory.clone();
                 let access = move |mut caller: Caller<'_, Seen>,
@@ -587,6 +601,109 @@ fn out32_asks_the_host_first() {
                 assert_eq!((m.reg(EAX), m.retired()), (1, 1));
             }
         }
+    }
+}
+
+#[test]
+fn out32_asks_the_host_in_other_modes_that_want_it() {
+    let code = [0x40, 0xef, 0x40, 0xc3];
+    for mut cfg in [Config::default(), Config::fast()] {
+        let mut m = Machine::new(&code, &cfg);
+        assert_eq!(m.fault(), (fault::PRIVILEGED_INSTRUCTION, 1, 0));
+
+        cfg.lift.port_out32 = true;
+        let mut m = Machine::new(&code, &cfg);
+        m.store.data_mut().port = 1;
+        assert_eq!(m.run(CODE), Some(CODE + 2));
+        assert_eq!(m.reg(EAX), 1);
+        for answer in [0, -1] {
+            let mut m = Machine::new(&code, &cfg);
+            m.store.data_mut().port = answer;
+            assert_eq!(m.fault(), (fault::PORT_OUT32, 1, answer as u32));
+            assert_eq!(m.reg(EAX), 1);
+        }
+    }
+}
+
+#[test]
+fn a_thread_that_may_go_on_keeps_its_state() {
+    // again: add eax, ecx; adc ebx, 0; rol edx, 1; dec ecx; jnz again; ret
+    let code = [
+        0x01, 0xc8, 0x83, 0xd3, 0x00, 0xd1, 0xc2, 0x49, 0x75, 0xf6, 0xc3,
+    ];
+    let [checked, fast] = configs(PAGED);
+    for cfg in [Config::default(), Config::fast(), checked, fast] {
+        let run = |extensions: u32| {
+            let mut m = Machine::new(&code, &cfg);
+            m.store.data_mut().extensions = extensions;
+            // The word that `tick` names reads as zero.
+            let counted = cfg.lift.protected.is_some();
+            let deadline = if counted { 20 } else { 0 };
+            m.set(
+                cpu::PREEMPT_AT,
+                if extensions == 0 {
+                    i32::MAX as u32
+                } else {
+                    deadline
+                },
+            );
+            m.set_reg(EAX, 0xffff_ff00);
+            m.set_reg(EDX, 0x8000_0001);
+            m.set_reg(ECX, 100);
+            assert_eq!(m.run(CODE), Some(RETURN));
+            let asked = m.store.data().preempted_at.is_some();
+            assert_eq!(asked, extensions != 0);
+            ([EAX, EBX, ECX, EDX].map(|r| m.reg(r)), m.eflags())
+        };
+        assert_eq!(run(1000), run(0));
+    }
+}
+
+#[test]
+fn cpuid_describes_the_processors_of_the_host() {
+    // cpuid; ret
+    let code = [0x0f, 0xa2, 0xc3];
+    let cpuid = |leaf: u32, subleaf: u32, fields: &[(u32, u32)]| {
+        let mut m = Machine::new(&code, &Config::fast());
+        fields.iter().for_each(|&(field, v)| m.set(field, v));
+        m.set_reg(EAX, leaf);
+        m.set_reg(ECX, subleaf);
+        assert_eq!(m.run(CODE), Some(RETURN));
+        [EAX, EBX, ECX, EDX].map(|r| m.reg(r))
+    };
+    const HTT: u32 = 1 << 28;
+    let name: Vec<u8> = [1, 3, 2]
+        .into_iter()
+        .flat_map(|r| cpuid(0, 0, &[])[r].to_le_bytes())
+        .collect();
+    assert_eq!(name, b"GenuineIntel");
+    assert_eq!(cpuid(0, 0, &[])[0], 4);
+
+    // One processor, of the translator's own choice.
+    let [signature, ebx, ecx, edx] = cpuid(1, 7, &[]);
+    assert_eq!(
+        (signature, ebx, ecx, edx & HTT),
+        (0x0f29, 0x0001_0800, 0, 0)
+    );
+    assert_eq!(cpuid(4, 2, &[]), [0x0143, 0x03c0_003f, 4095, 1]);
+
+    // The third of six.
+    let six = [
+        (cpu::CPU_SIGNATURE, 0x0673),
+        (cpu::CPU_COUNT, 6),
+        (cpu::CPU_NUMBER, 2),
+    ];
+    let [signature, ebx, _, features] = cpuid(1, 0, &six);
+    assert_eq!((signature, ebx), (0x0673, 0x0206_0800));
+    assert_eq!(features, edx | HTT);
+    // Six cores, which share only the last cache.
+    let cores = 5 << 26;
+    assert_eq!(cpuid(4, 0, &six), [0x0121 | cores, 0x01c0_003f, 63, 1]);
+    assert_eq!(cpuid(4, 1, &six), [0x0122 | cores, 0x01c0_003f, 63, 1]);
+    let shared = 0x0143 | cores | 5 << 14;
+    assert_eq!(cpuid(4, 2, &six), [shared, 0x03c0_003f, 4095, 1]);
+    for (leaf, subleaf) in [(4, 3), (3, 0), (5, 0), (0x8000_0000, 0)] {
+        assert_eq!(cpuid(leaf, subleaf, &six), [0; 4], "{leaf:x}.{subleaf}");
     }
 }
 

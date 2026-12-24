@@ -11,7 +11,9 @@
 
 use super::cfg::{Cfg, UNREACHED};
 use super::operands::reads;
-use super::{call_preserved, fault_sync, reset, state_bit, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
+use super::{
+    call_preserved, fault_sync, reset, state_bit, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS,
+};
 use crate::ir::*;
 
 const NONE: u32 = u32::MAX;

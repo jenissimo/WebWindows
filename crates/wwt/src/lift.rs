@@ -60,13 +60,27 @@ mod legacy;
 mod simd;
 
 /// The CPUID feature words `lift_cpuid` reports, and so the instruction set
-/// the translator decodes: a Pentium 4-class CPU with SSE2.
+/// the translator decodes: a CPU with SSE2.
 const CPUID1_EDX: u32 = 0x0781_a3bf & !(1 << 9) & !(1 << 22);
 const CPUID1_ECX: u32 = 0;
 /// Leaf 0x8000_0001 ECX: no ABM (LZCNT, bit 5).
 const CPUID_80000001_ECX: u32 = 0;
-/// Leaf 7 EBX is not reported (the highest basic leaf is 1): no BMI1 (TZCNT, bit 3).
+/// Leaf 7 EBX is not reported (the highest basic leaf is 4): no BMI1 (TZCNT, bit 3).
 const CPUID7_EBX: u32 = 0;
+/// Leaf 1 EAX, unless the host names another processor: a Pentium 4.
+const CPUID1_EAX: u32 = 0x0f29;
+/// Leaf 1 EDX: the package has more than one logical processor, which EBX
+/// counts.
+const CPUID1_EDX_HTT: u32 = 1 << 28;
+/// Leaf 2: the caches of leaf 4, and TLBs, as descriptor bytes.
+const CPUID2: [u32; 4] = [0x05b0_b101, 0x0056_57f0, 0, 0x2cb4_3049];
+/// Leaf 4: caches with 64-byte lines, as [EAX, EBX, ECX, EDX] by subleaf.
+/// 32 KB of data and of code for each core, 4 MB for all.
+const CPUID4: [[u32; 4]; 3] = [
+    [0x0000_0121, 0x01c0_003f, 63, 1],
+    [0x0000_0122, 0x01c0_003f, 63, 1],
+    [0x0000_0143, 0x03c0_003f, 4095, 1],
+];
 const REP_FILL_MAX_BYTES: u32 = 4096;
 const HAS_LZCNT: bool = CPUID_80000001_ECX & (1 << 5) != 0;
 const HAS_TZCNT: bool = CPUID7_EBX & (1 << 3) != 0;
@@ -85,6 +99,9 @@ fn advertised_bitscan(m: Mnemonic) -> Mnemonic {
 pub struct LiftConfig {
     /// See `CodegenConfig::protected`.
     pub protected: Option<Protected>,
+    /// The host may complete 32-bit code's `out dx, eax` itself
+    /// (`imports::HLE_OUT32`). Always so in protected mode.
+    pub port_out32: bool,
     pub rep_fill_limit: Option<u32>,
     /// Emit null-region/guest-limit checks on accesses the translator cannot
     /// prove valid.
@@ -119,6 +136,7 @@ impl Default for LiftConfig {
     fn default() -> Self {
         LiftConfig {
             protected: None,
+            port_out32: false,
             rep_fill_limit: None,
             mem_checks: true,
             smc_checks: true,
@@ -1417,7 +1435,7 @@ impl<'a> Lifter<'a> {
             && i.len() == 1
             && i.op0_register() == Register::DX
             && i.op1_register() == Register::EAX;
-        if self.f.protected && port_out32 {
+        if port_out32 && !self.x64() && (self.f.protected || self.cfg.port_out32) {
             self.terminate(Term::Fault {
                 code: fault::PORT_OUT32,
                 eip: self.eip,
@@ -3432,66 +3450,79 @@ impl<'a> Lifter<'a> {
         self.set_flags_explicit(e);
     }
 
+    /// Leaves 0, 1, 2 and 4; in 64-bit code (long mode, NX and syscall) also
+    /// 0x8000_0000 and 0x8000_0001. The rest is zero.
     fn lift_cpuid(&mut self) {
-        if self.x64() {
-            return self.lift_cpuid64();
-        }
-        // A Pentium 4-class CPU with SSE2.
-        let leaf = self.copy(EAX);
-        let is0 = self.bini(BinOp::I32Eq, leaf, 0);
-        let is1 = self.bini(BinOp::I32Eq, leaf, 1);
-        let pick = |l: &mut Self, v0: u32, v1: u32| {
-            let a = l.c32(v0);
-            let b = l.c32(v1);
-            let z = l.c32(0);
-            let t = l.select(is1, b, z);
-            l.select(is0, a, t)
-        };
-        // "GenuineIntel"
-        let eax = pick(self, 1, 0x0000_0f29);
-        let ebx = pick(self, 0x756e_6547, 0x0001_0800);
-        let ecx = pick(self, 0x6c65_746e, CPUID1_ECX);
-        let edx = pick(self, 0x4965_6e69, CPUID1_EDX);
-        self.set_gpr(EAX, eax);
-        self.set_gpr(EBX, ebx);
-        self.set_gpr(ECX, ecx);
-        self.set_gpr(EDX, edx);
-    }
-
-    /// An x86-64 CPU with SSE2 (the baseline every x86-64 has), long mode,
-    /// NX and syscall; extended leaves 0x8000_0000 and 0x8000_0001.
-    fn lift_cpuid64(&mut self) {
         let leaf = self.r32(EAX);
-        let is0 = self.bini(BinOp::I32Eq, leaf, 0);
-        let is1 = self.bini(BinOp::I32Eq, leaf, 1);
-        let e0 = self.bini(BinOp::I32Eq, leaf, 0x8000_0000);
-        let e1 = self.bini(BinOp::I32Eq, leaf, 0x8000_0001);
-        let pick = |l: &mut Self, v: [u32; 4]| {
-            let k: Vec<V> = v.iter().map(|&x| l.c32(x)).collect();
-            let z = l.c32(0);
-            let t = l.select(e1, k[3], z);
-            let t = l.select(e0, k[2], t);
-            let t = l.select(is1, k[1], t);
-            l.select(is0, k[0], t)
-        };
-        let eax = pick(self, [1, 0x0000_0f29, 0x8000_0001, 0]);
-        let ebx = pick(self, [0x756e_6547, 0x0001_0800, 0, 0]);
-        let ecx = pick(self, [0x6c65_746e, CPUID1_ECX, 0, CPUID_80000001_ECX]);
-        let edx = pick(
-            self,
-            [
-                0x4965_6e69,
-                CPUID1_EDX,
-                0,
-                (1 << 29) | (1 << 20) | (1 << 11),
-            ],
-        );
-        self.set_gpr(EAX, eax);
-        self.set_gpr(EBX, ebx);
-        self.set_gpr(ECX, ecx);
-        self.set_gpr(EDX, edx);
-    }
+        let subleaf = self.r32(ECX);
+        // The topology the host gave. Every processor is a core of one package.
+        let count = self.load_native(Ty::I32, 4, crate::abi::cpu::CPU_COUNT);
+        let zero = self.c32(0);
+        let several = self.bini(BinOp::I32GtU, count, 1);
+        let one = self.c32(1);
+        let count = self.select(several, count, one);
+        let last = self.bini(BinOp::I32Sub, count, 1);
+        let number = self.load_native(Ty::I32, 4, crate::abi::cpu::CPU_NUMBER);
+        let signature = self.load_native(Ty::I32, 4, crate::abi::cpu::CPU_SIGNATURE);
+        let default = self.c32(CPUID1_EAX);
+        let signature = self.select(signature, signature, default);
 
+        // CLFLUSH lines of 64 bytes.
+        let logical = self.bini(BinOp::I32Shl, count, 16);
+        let id = self.bini(BinOp::I32Shl, number, 24);
+        let ebx1 = self.bin(BinOp::I32Or, logical, id);
+        let ebx1 = self.bini(BinOp::I32Or, ebx1, 0x0800);
+        let ecx1 = self.c32(CPUID1_ECX);
+        let htt = self.c32(CPUID1_EDX_HTT);
+        let htt = self.select(several, htt, zero);
+        let edx1 = self.bini(BinOp::I32Or, htt, CPUID1_EDX);
+
+        let mut leaf4 = [zero; 4];
+        for (k, cache) in CPUID4.iter().enumerate() {
+            let is = self.bini(BinOp::I32Eq, subleaf, k as u32);
+            for (out, &v) in leaf4.iter_mut().zip(cache) {
+                let v = self.c32(v);
+                *out = self.select(is, v, *out);
+            }
+        }
+        // EAX also has the highest number of a core, and of a processor that
+        // shares the cache: the last one is everyone's.
+        let cores = self.bini(BinOp::I32Shl, last, 26);
+        let sharing = self.bini(BinOp::I32Shl, last, 14);
+        let shared = self.bini(BinOp::I32Eq, subleaf, CPUID4.len() as u32 - 1);
+        let sharing = self.select(shared, sharing, zero);
+        let topology = self.bin(BinOp::I32Or, cores, sharing);
+        let topology = self.select(leaf4[0], topology, zero);
+        leaf4[0] = self.bin(BinOp::I32Or, leaf4[0], topology);
+
+        // "GenuineIntel"
+        let leaf0 = [4, 0x756e_6547, 0x6c65_746e, 0x4965_6e69].map(|v| self.c32(v));
+        let leaf2 = CPUID2.map(|v| self.c32(v));
+        let mut leaves = vec![
+            (0, leaf0),
+            (1, [signature, ebx1, ecx1, edx1]),
+            (2, leaf2),
+            (4, leaf4),
+        ];
+        if self.x64() {
+            let features = (1 << 29) | (1 << 20) | (1 << 11);
+            leaves.push((0x8000_0000, [0x8000_0001, 0, 0, 0].map(|v| self.c32(v))));
+            leaves.push((
+                0x8000_0001,
+                [0, 0, CPUID_80000001_ECX, features].map(|v| self.c32(v)),
+            ));
+        }
+        let mut out = [zero; 4];
+        for (number, values) in leaves {
+            let is = self.bini(BinOp::I32Eq, leaf, number);
+            for (out, v) in out.iter_mut().zip(values) {
+                *out = self.select(is, v, *out);
+            }
+        }
+        for (r, v) in [EAX, EBX, ECX, EDX].into_iter().zip(out) {
+            self.set_gpr(r, v);
+        }
+    }
     // ---- String instructions ---------------------------------------------
 
     fn lift_string(&mut self, i: &Instruction) -> bool {
