@@ -47,6 +47,8 @@ const FLAG_PROTECTED: u32 = 1 << 8;
 const FLAG_MMIO: u32 = 1 << 9;
 const FLAG_FLAT: u32 = 1 << 10;
 const FLAG_PAGE_LOCAL: u32 = 1 << 11;
+/// `CodegenConfig::atomics`: guest threads run in parallel.
+const FLAG_ATOMICS: u32 = 1 << 12;
 
 fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let mut cfg = cfg;
@@ -73,6 +75,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
         cfg.page_local = flags & FLAG_PAGE_LOCAL != 0;
     }
     cfg.codegen.guest_limit = guest_limit(flags);
+    cfg.codegen.atomics = flags & FLAG_ATOMICS != 0;
     if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS | FLAG_PROTECTED) == 0 {
         cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
     }
