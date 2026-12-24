@@ -2,9 +2,9 @@ name: BottleShip WWT
 
 on:
   pull_request:
-    branches: [bottleship/fast]
+    branches: [bottleship/fast, bottleship/one]
   push:
-    branches: [bottleship/fast]
+    branches: [bottleship/fast, bottleship/one]
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   fast:
-    name: Fast i386 provider
+    name: i386 provider
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -34,7 +34,7 @@ jobs:
         run: |
           cargo test --locked -p wwt -p wwt-wasm
           cargo test --locked -p wwt --features call-samples --test event_counters
-          cargo test --locked -p wwt-testkit --test mem_forward --test instructions --test x87
+          cargo test --locked -p wwt-testkit --test mem_forward --test instructions --test protected --test x87
       - name: Build the BottleShip provider
         run: cargo build --locked -p wwt-wasm -p wwt-heap -p wwt-strings --target wasm32-unknown-unknown --profile release-wasm
       - name: Check out the pinned BottleShip host
