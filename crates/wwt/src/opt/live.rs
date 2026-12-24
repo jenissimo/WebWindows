@@ -11,7 +11,7 @@
 
 use super::cfg::{Cfg, UNREACHED};
 use super::operands::reads;
-use super::{call_preserved, reset, state_bit, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
+use super::{call_preserved, fault_sync, reset, state_bit, StateMask, ALL_STATE, FAULT_SYNC, STATE_BITS};
 use crate::ir::*;
 
 const NONE: u32 = u32::MAX;
@@ -321,7 +321,8 @@ impl Liveness {
             let read = if blk.term.syncs() {
                 dirty & cfg.sync(f, b as BlockId)
             } else if cfg.preempt[b] {
-                dirty
+                // Flags are written back only for a successor that reads them.
+                dirty & fault_sync(f)
             } else {
                 0
             };

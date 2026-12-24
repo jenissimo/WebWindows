@@ -2021,7 +2021,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let Some(resume) = self.resume_addr(src, tgt) else {
             return;
         };
-        self.preempt_at(resume, self.a.dirty_end(src));
+        // The thread resumes at `tgt`, so flags dead there need no write-back.
+        let read = opt::fault_sync(self.f) | self.a.state_live_in(tgt);
+        self.preempt_at(resume, self.a.dirty_end(src) & read);
     }
 
     fn preempt_at(&mut self, resume: u64, dirty: StateMask) {
