@@ -1117,6 +1117,62 @@ pub struct Block {
     pub addr: u64,
     pub insts: Vec<Inst>,
     pub term: Term,
+    pub flag_needs: FlagNeeds,
+}
+
+/// Which flags the x86 code from a block's start reads before it sets them,
+/// as it is when nothing is known of the flags it finds there: a thread that
+/// was preempted resumes there in another function. A bit for each of
+/// [`FLAG_STATE`] says what it needs whatever comes after the block; one such
+/// set for each flag, what it needs when the code after the block needs that
+/// flag. The needs of several flags add up.
+///
+/// `opt::lower_flags` fills it in. `opt::optimize` adds what comes after the
+/// block before anything changes; from then on it holds for the block's start
+/// wherever the rest of the block goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagNeeds(u32);
+
+impl FlagNeeds {
+    const COUNT: usize = FLAG_STATE.len();
+    pub const ALL: u8 = (1 << Self::COUNT) - 1;
+    /// Of code that neither reads nor sets the flags.
+    pub const PASS: FlagNeeds = {
+        let (mut bits, mut k) = (0, 0);
+        while k < Self::COUNT {
+            bits |= 1 << (Self::COUNT * (k + 1) + k);
+            k += 1;
+        }
+        FlagNeeds(bits)
+    };
+
+    /// By flag: bit 0 when the start needs it whatever comes after the block,
+    /// bit k + 1 when it does because the end needs flag k.
+    pub fn new(by_flag: [u8; FLAG_STATE.len()]) -> FlagNeeds {
+        let bits = by_flag.iter().enumerate().flat_map(|(k, by)| {
+            (0..=Self::COUNT).map(move |c| ((by >> c & 1) as u32) << (Self::COUNT * c + k))
+        });
+        FlagNeeds(bits.sum())
+    }
+
+    /// `flags`, whatever comes after the block.
+    pub fn always(flags: u8) -> FlagNeeds {
+        FlagNeeds(flags as u32)
+    }
+
+    /// The flags the block's start needs when its end needs `at_end`.
+    pub fn at_start(self, at_end: u8) -> u8 {
+        let mut needs = self.0;
+        for k in (0..Self::COUNT).filter(|k| at_end >> k & 1 != 0) {
+            needs |= self.0 >> (Self::COUNT * (k + 1));
+        }
+        needs as u8 & Self::ALL
+    }
+
+    /// Whether the start may need any flag.
+    pub fn any(self) -> bool {
+        self.0 != 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1139,6 +1195,9 @@ pub struct Function {
     /// Made for protected mode (`CodegenConfig::protected`): a fault shows the
     /// whole state, the flags included.
     pub protected: bool,
+    /// `opt::lower_flags` is done: no condition names the flags implicitly,
+    /// and the blocks' `flag_needs` are known.
+    pub flags_lowered: bool,
 }
 
 /// What a function may assume about the machine state across its calls and
@@ -1252,6 +1311,7 @@ impl Function {
             abi: CallAbi::default(),
             trapping_mem: false,
             protected: false,
+            flags_lowered: false,
         }
     }
 
@@ -1305,6 +1365,7 @@ impl Function {
             addr,
             insts: vec![],
             term: Term::None,
+            flag_needs: FlagNeeds::PASS,
         });
         self.blocks.len() as BlockId - 1
     }

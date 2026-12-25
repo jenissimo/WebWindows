@@ -1,7 +1,7 @@
 //! Control-flow facts of a function that several passes and code generation
 //! read. They hold as long as no terminator changes its kind or its targets.
 
-use super::{reset, term_sync, StateMask};
+use super::{reset, resume_sync, term_sync, StateMask};
 use crate::ir::*;
 
 /// The position of a block the entry does not reach.
@@ -44,7 +44,10 @@ pub struct Cfg {
     /// back edges), and in an irreducible function also blocks with an edge
     /// into a block with several predecessors, since making it reducible
     /// turns edges into loop entries into back edges.
-    pub preempt: Vec<bool>,
+    ///
+    /// The state to write back: the flags only where the target reads them,
+    /// and none in other blocks.
+    pub preempt: Vec<StateMask>,
     sync: Vec<StateMask>,
     stack: Vec<(BlockId, u32)>,
     /// By position in `order`: the immediate dominator's position. Empty
@@ -98,9 +101,10 @@ impl Cfg {
         self.preempt.clear();
         for b in 0..f.blocks.len() as BlockId {
             let at = self.pos[b as usize];
-            let preempt = self.succs(b).iter().any(|&s| {
+            let targets = self.succs(b).iter().filter(|&&s| {
                 self.pos[s as usize] <= at || !self.reducible && self.preds.of(s).len() > 1
             });
+            let preempt = targets.map(|&s| resume_sync(f, s)).fold(0, |a, b| a | b);
             self.preempt.push(preempt);
         }
         self.sync.clear();

@@ -165,6 +165,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
             },
         ],
         term: Term::None,
+        flag_needs: FlagNeeds::PASS,
     };
     // Entry: one test of cpu.RESUME on every call; when it is set (k + 1),
     // clear it and go to header k.
