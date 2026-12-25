@@ -996,7 +996,7 @@ struct Lifted {
     blocks: usize,
     /// `Cfg::preempt`, and whether it was irreducible: where its back
     /// edges' state survived the optimizer.
-    preempt: Vec<bool>,
+    preempt: Vec<StateMask>,
     irreducible: bool,
     needs: Needs,
 }
@@ -2072,14 +2072,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// if so, the loop's frames return the yield address and the thread
     /// resumes at the loop header later. Two loads and a compare otherwise.
     fn preempt_check(&mut self, src: BlockId, tgt: BlockId) {
-        let Some(resume) = self.resume_addr(src, tgt) else {
+        let Some(resume) = self.resume_block(src, tgt) else {
             return;
         };
-        // The thread resumes at `tgt`, so flags dead there need no write-back.
-        let read = opt::fault_sync(self.f) | self.a.state_live_in(tgt);
-        let dirty = self.a.dirty_end(src) & read;
+        let dirty = self.a.dirty_end(src) & opt::resume_sync(self.f, resume);
         self.reload_after = self.a.state_live_in(tgt) & ALL_STATE;
-        self.preempt_at(resume, dirty);
+        self.preempt_at(self.f.blocks[resume as usize].addr, dirty);
         self.reload_after = 0;
     }
 
@@ -2123,8 +2121,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::End);
     }
 
-    /// The x86 address a back edge continues at, where a preempted thread
-    /// resumes. A block made by restructuring has none of its own: a
+    /// The block whose x86 address a back edge continues at, where a preempted
+    /// thread resumes. A block made by restructuring has none of its own: a
     /// multi-entry loop's dispatch header carries its first entry's address
     /// whichever entry the label selects, and a merged jump table's block
     /// that of one of the table jumps. An edge into one resumes at the entry
@@ -2135,7 +2133,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// The edge must also leave a block whose dirty state the optimizer kept
     /// for it (`Cfg::preempt`): a lifted block it marked, or a label
     /// setter, whose predecessors' edges into the loop entry it marked.
-    fn resume_addr(&self, src: BlockId, tgt: BlockId) -> Option<u64> {
+    fn resume_block(&self, src: BlockId, tgt: BlockId) -> Option<BlockId> {
         let s = &self.f.blocks[src as usize];
         let moved_entry = self.osr_reentry.as_ref().map(|reentry| reentry.moved_entry);
         // OSR replaces block zero with a dispatcher. Its moved entry still
@@ -2149,12 +2147,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             src as usize
         };
         if lifted_src < self.lifted.blocks {
-            if !self.lifted.preempt[lifted_src]
+            if self.lifted.preempt[lifted_src] == 0
                 || (tgt as usize >= self.lifted.blocks && Some(tgt) != moved_entry)
             {
                 return None;
             }
-            return Some(self.f.blocks[tgt as usize].addr);
+            return Some(tgt);
         }
         let setter = self.lifted.irreducible
             && matches!(s.term, Term::Jump(t) if t == tgt)
@@ -2166,7 +2164,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     ..
                 }]
             );
-        setter.then_some(s.addr)
+        setter.then_some(src)
     }
 
     fn dispatch_branch(&mut self, src: BlockId, tgt: BlockId) {

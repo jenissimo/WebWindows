@@ -318,8 +318,8 @@ fn term_demand(f: &Function, cfg: &Cfg, b: BlockId, state: &[StateDemand]) -> St
     };
     if term.syncs() {
         out.read_whole(cfg.sync(f, b));
-    } else if cfg.preempt[b as usize] {
-        out.read_whole(fault_sync(f));
+    } else {
+        out.read_whole(cfg.preempt[b as usize]);
     }
     for &s in cfg.succs(b) {
         out.add(&state[s as usize], pass);

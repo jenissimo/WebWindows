@@ -41,6 +41,7 @@ pub fn make_reducible(f: &mut Function) -> bool {
             addr,
             insts: vec![],
             term: Term::Jump(moved),
+            flag_needs: FlagNeeds::PASS,
         };
     }
     let label = f.new_vreg(Ty::I32);
@@ -190,6 +191,8 @@ fn fix_region(f: &mut Function, label: V, region: &[BlockId], header: Option<Blo
                     continue;
                 }
                 let s = f.new_block(ea);
+                // A thread preempted on its way there resumes at the entry.
+                f.blocks[s as usize].flag_needs = f.blocks[e as usize].flag_needs;
                 f.blocks[s as usize].insts.push(Inst {
                     dst: Some(label),
                     op: Op::Const(k as u64),

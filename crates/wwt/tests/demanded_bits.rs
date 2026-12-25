@@ -99,3 +99,42 @@ fn flags_a_loop_only_carries_around_are_not_computed() {
     // Those of `xor eax, eax` alone.
     assert_eq!(flags_written, 1, "{f}");
 }
+
+/// xor ecx, ecx; cmp ecx, 20h; again: jae out; mov byte [edx+ecx], 0; inc ecx; cmp ecx, 20h;
+/// jl again; out: xor eax, eax; ret
+const COMPARED_BEFORE_THE_LOOP: &[u8] = &[
+    0x31, 0xc9, 0x83, 0xf9, 0x20, 0x73, 0x0a, 0xc6, 0x04, 0x0a, 0x00, 0x41, 0x83, 0xf9, 0x20, 0x7c,
+    0xf4, 0x31, 0xc0, 0xc3,
+];
+
+/// test eax, eax; again: jb out; mov [ecx], eax; add ecx, 4; test ecx, ecx; jne again;
+/// out: xor eax, eax; ret
+const CARRY_KNOWN_CLEAR: &[u8] = &[
+    0x85, 0xc0, 0x72, 0x09, 0x89, 0x01, 0x83, 0xc1, 0x04, 0x85, 0xc9, 0x75, 0xf5, 0x31, 0xc0, 0xc3,
+];
+
+/// The loop starts with a condition on flags whose kind is known there, or whose value even is.
+/// A thread that resumes at its start knows neither: it needs the kind and the operands.
+#[test]
+fn a_preempted_thread_finds_the_flags_its_loop_starts_with() {
+    for (code, header, kind, operands) in [
+        (COMPARED_BEFORE_THE_LOOP, 0x401005, "sub", &[FA, FB][..]),
+        (CARRY_KNOWN_CLEAR, 0x401002, "logic", &[FR]),
+    ] {
+        let f = translate(code, true);
+        let back = |b: &&Block| {
+            b.addr > header
+                && b.term
+                    .successors()
+                    .into_iter()
+                    .any(|s| f.blocks[s as usize].addr == header)
+        };
+        let latch = f.blocks.iter().find(back).expect("a back edge");
+        for v in [FK].iter().chain(operands) {
+            assert!(
+                latch.insts.iter().any(|i| i.dst == Some(*v)),
+                "{kind}: {v}\n{f}"
+            );
+        }
+    }
+}

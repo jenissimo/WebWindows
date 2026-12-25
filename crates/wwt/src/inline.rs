@@ -437,6 +437,7 @@ pub fn inline_calls(funcs: &mut [Function]) -> Vec<usize> {
 /// continue at `cont` when they pop `ret`, and leave the function for the
 /// popped address otherwise.
 fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
+    debug_assert_eq!(f.flags_lowered, g.flags_lowered);
     let base = f.blocks.len() as BlockId;
     // State vregs are the machine's own; temporaries get fresh numbers.
     let shift = f.vtypes.len() as V - NUM_STATE;
@@ -465,6 +466,7 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
             addr: gb.addr,
             insts,
             term,
+            flag_needs: gb.flag_needs,
         });
     }
     // Returns: continue inline at the expected address, else leave. A return of

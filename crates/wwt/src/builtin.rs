@@ -154,6 +154,7 @@ pub fn with_native_try(mut f: Function, name: &'static str, args: Vec<u32>) -> F
             args,
             fallback: body,
         },
+        flag_needs: FlagNeeds::PASS,
     };
     f
 }

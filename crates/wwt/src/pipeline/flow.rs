@@ -13,40 +13,12 @@ use crate::hash::IntMap;
 use crate::ir::*;
 use crate::opt;
 
-const FLAGS: usize = FLAG_STATE.len();
-const ALL_FLAGS: u32 = (1 << FLAGS) - 1;
-
-/// By vreg that is not state: whether a block uses it that did not compute it.
-fn shared_values(f: &Function) -> Vec<bool> {
-    let first = NUM_STATE as usize;
-    let mut shared = vec![false; f.vtypes.len() - first];
-    let mut computed_in = vec![BlockId::MAX; shared.len()];
-    for (b, block) in f.blocks.iter().enumerate() {
-        let mut uses = |uses: Uses, computed_in: &[BlockId]| {
-            for v in uses.into_iter().filter(|&v| v >= NUM_STATE) {
-                let t = v as usize - first;
-                shared[t] |= computed_in[t] != b as BlockId;
-            }
-        };
-        for inst in &block.insts {
-            uses(inst.op.uses(), &computed_in);
-            if let Some(v) = inst.dst.filter(|&v| v >= NUM_STATE) {
-                computed_in[v as usize - first] = b as BlockId;
-            }
-        }
-        uses(block.term.uses(), &computed_in);
-    }
-    shared
-}
-
 /// How the flags pass through the blocks of a function (lifted, with its
 /// condition reads lowered).
 #[derive(Default)]
 pub struct Flow {
-    /// By block: a set of `FLAGS` bits for the flags its start needs when its
-    /// end needs none, then one for each flag, for what its start needs when
-    /// its end needs that flag. The needs of several flags at the end add up.
-    through: Vec<u32>,
+    /// By block.
+    needs: Vec<FlagNeeds>,
     /// By block: what needs all flags at its end besides its successors.
     leaves: Vec<Leave>,
     /// The successors of block b: `successors[starts[b]..starts[b + 1]]`.
@@ -86,52 +58,12 @@ impl Flow {
     /// `index` has the module's functions by entry. `reading_slots` are the
     /// import slots of functions that read the flags.
     pub fn new(f: &Function, index: &IntMap<u64, u32>, reading_slots: &HashSet<u64>) -> Flow {
-        let mut flow = Flow::default();
-        // Needs are sets as well: bit 0 for what is needed whatever comes
-        // after the block, bit k + 1 for what is needed when its end needs
-        // flag k. A value computed from the flags, such as the carry `inc`
-        // keeps, is needed as far as what is computed from it.
-        let shared = shared_values(f);
-        let value = |v: V| v.checked_sub(NUM_STATE).map(|t| t as usize);
-        let mut values = vec![0u8; shared.len()];
+        debug_assert!(f.flags_lowered);
+        let mut flow = Flow {
+            needs: f.blocks.iter().map(|b| b.flag_needs).collect(),
+            ..Flow::default()
+        };
         for (b, block) in f.blocks.iter().enumerate() {
-            let mut flags: [u8; FLAGS] = std::array::from_fn(|k| 2 << k);
-            let need = |v: V, by: u8, flags: &mut [u8; FLAGS], values: &mut [u8]| {
-                if let Some(k) = FLAG_STATE.iter().position(|&f| f == v) {
-                    flags[k] |= by;
-                } else if let Some(t) = value(v) {
-                    values[t] |= by;
-                }
-            };
-            for v in block.term.uses() {
-                need(v, 1, &mut flags, &mut values);
-            }
-            for inst in block.insts.iter().rev() {
-                let result = match inst.dst {
-                    None => 1,
-                    Some(v) => match (FLAG_STATE.iter().position(|&f| f == v), value(v)) {
-                        (Some(k), _) => std::mem::take(&mut flags[k]),
-                        (_, Some(t)) => std::mem::take(&mut values[t]) | shared[t] as u8,
-                        _ => 1,
-                    },
-                };
-                let by = result | (inst.op.has_side_effects() || inst.op.may_fault()) as u8;
-                if by == 0 {
-                    continue;
-                }
-                if matches!(inst.op, Op::Cond(_) | Op::Eflags) {
-                    // These name the flag state implicitly.
-                    flags.iter_mut().for_each(|flag| *flag |= by);
-                }
-                for v in inst.op.uses() {
-                    need(v, by, &mut flags, &mut values);
-                }
-            }
-            let bits = flags.iter().enumerate().flat_map(|(k, by)| {
-                (0..=FLAGS).map(move |c| ((by >> c & 1) as u32) << (FLAGS * c + k))
-            });
-            flow.through.push(bits.sum());
-
             flow.starts.push(flow.successors.len() as u32);
             if !matches!(block.term, Term::Call { .. }) {
                 flow.successors.extend(block.term.successors());
@@ -142,7 +74,6 @@ impl Flow {
         flow.starts.push(flow.successors.len() as u32);
         flow.postorder = f.rpo();
         flow.postorder.reverse();
-        flow.through.shrink_to_fit();
         flow.leaves.shrink_to_fit();
         flow.starts.shrink_to_fit();
         flow.successors.shrink_to_fit();
@@ -218,7 +149,7 @@ impl Flow {
     /// `needing` need them on entry, with `unknown` code that is not known does
     /// too, and so do returns unless `dead_at_ret`.
     fn needed(&self, needing: &[bool], dead_at_ret: bool, unknown: bool) -> Vec<u8> {
-        let mut needed = vec![0u8; self.through.len()];
+        let mut needed = vec![0u8; self.needs.len()];
         let mut changed = true;
         while changed {
             changed = false;
@@ -231,15 +162,11 @@ impl Flow {
                     Leave::Return => !dead_at_ret,
                     Leave::To(i) => needing[i as usize],
                 };
-                let mut at_end = if read { ALL_FLAGS } else { 0 };
+                let mut at_end = if read { FlagNeeds::ALL } else { 0 };
                 for &s in &self.successors[self.starts[b] as usize..self.starts[b + 1] as usize] {
-                    at_end |= needed[s as usize] as u32;
+                    at_end |= needed[s as usize];
                 }
-                let mut at_start = self.through[b];
-                for k in (0..FLAGS).filter(|k| at_end >> k & 1 != 0) {
-                    at_start |= self.through[b] >> (FLAGS * (k + 1));
-                }
-                let at_start = (at_start & ALL_FLAGS) as u8;
+                let at_start = self.needs[b].at_start(at_end);
                 changed |= needed[b] != at_start;
                 needed[b] = at_start;
             }

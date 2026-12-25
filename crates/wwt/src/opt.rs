@@ -28,6 +28,7 @@ mod live;
 pub(crate) mod maskmem;
 mod memfwd;
 mod narrow;
+mod needs;
 pub(crate) mod operands;
 mod simplify;
 mod x87;
@@ -102,8 +103,13 @@ fn kind_of(op: &Op) -> Kind {
     }
 }
 
-/// Lowers `Cond` and `Eflags` to explicit operations.
+/// Lowers `Cond` and `Eflags` to explicit operations, and finds the flags each
+/// block reads (`Block::flag_needs`). Once per function.
 pub fn lower_flags(f: &mut Function) {
+    if std::mem::replace(&mut f.flags_lowered, true) {
+        return;
+    }
+    let mut by_kind = vec![];
     let reads = |b: &Block| {
         b.insts
             .iter()
@@ -114,11 +120,12 @@ pub fn lower_flags(f: &mut Function) {
             s.cfg.build_order(f);
             for (b, kind) in flag_kinds(f, &s.cfg).into_iter().enumerate() {
                 if reads(&f.blocks[b]) {
-                    lower_block_flags(f, b, kind, s);
+                    lower_block_flags(f, b, kind, s, &mut by_kind);
                 }
             }
         });
     }
+    needs::find(f, &by_kind);
 }
 
 /// The kind of the flags on entry to each block.
@@ -143,7 +150,15 @@ fn flag_kinds(f: &Function, cfg: &cfg::Cfg) -> Vec<Kind> {
     kin
 }
 
-fn lower_block_flags(f: &mut Function, b: usize, mut k: Kind, s: &mut Scratch) {
+/// `by_kind`: gets the instructions made for the kind the block is entered with.
+fn lower_block_flags(
+    f: &mut Function,
+    b: usize,
+    mut k: Kind,
+    s: &mut Scratch,
+    by_kind: &mut Vec<(BlockId, u32)>,
+) {
+    let mut entered = true;
     let x64 = f.mode == Mode::X64;
     let (h_eflags, h_cond) = if x64 {
         (Helper::Eflags64, Helper::EvalCond64)
@@ -172,6 +187,7 @@ fn lower_block_flags(f: &mut Function, b: usize, mut k: Kind, s: &mut Scratch) {
             _ => {
                 if inst.dst == Some(FK) {
                     k = kind_of(&inst.op);
+                    entered = false;
                 }
                 out.push(inst);
                 continue;
@@ -190,6 +206,9 @@ fn lower_block_flags(f: &mut Function, b: usize, mut k: Kind, s: &mut Scratch) {
             }
             (_, None) => Op::CallHelper(h_eflags, vec![FK, FR, FA, FB, FC]),
         };
+        if entered {
+            by_kind.push((b as BlockId, out.len() as u32));
+        }
         out.push(Inst { op, ..inst });
     }
     f.blocks[b].insts.reserve_exact(out.len());
@@ -358,6 +377,14 @@ pub fn fault_sync(f: &Function) -> StateMask {
     }
 }
 
+/// State written back for a thread that resumes at the start of block `b`.
+pub fn resume_sync(f: &Function, b: BlockId) -> StateMask {
+    match f.blocks[b as usize].flag_needs.any() {
+        true => ALL_STATE,
+        false => fault_sync(f),
+    }
+}
+
 /// The bits a state vreg can have.
 const STATE_BITS: StateMask = (1u64 << NUM_STATE) - 1;
 
@@ -520,6 +547,7 @@ pub fn fuse_fcmp(f: &mut Function) -> usize {
 /// Runs the standard pipeline.
 pub fn optimize(f: &mut Function, level: u32) {
     lower_flags(f);
+    needs::settle(f);
     if level == 0 {
         dce(f);
         return;
