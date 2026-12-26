@@ -369,6 +369,7 @@ impl<'a> Module<'a> {
     fn lifted(&self, i: usize) -> (Function, Vec<(u64, String)>) {
         let (mut f, unsupported) = self.translated(&self.units[i]);
         f.trapping_mem = self.cfg.trapping_mem();
+        f.parallel = self.cfg.codegen.atomics;
         through_stubs(&mut f, &self.stubs);
         // Condition reads name the flag operands they use once lowered
         // (`jp` after `sahf` reads only the flags `sahf` set).

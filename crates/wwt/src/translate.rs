@@ -134,6 +134,14 @@ impl Config {
         self
     }
 
+    /// Translates for guest threads that run in parallel (see
+    /// `CodegenConfig::atomics`).
+    pub fn with_atomics(mut self, atomics: bool) -> Config {
+        self.lift.atomics = atomics;
+        self.codegen.atomics = atomics;
+        self
+    }
+
     pub fn protected(&self) -> bool {
         self.codegen.protected.is_some()
     }
@@ -149,6 +157,10 @@ impl Config {
         ensure!(
             self.lift.protected == self.codegen.protected,
             "lifting and code generation differ in the mode"
+        );
+        ensure!(
+            self.lift.atomics == self.codegen.atomics,
+            "lifting and code generation differ in the number of processors"
         );
         ensure!(
             !self.protected() || self.mode() == Mode::X86 && !self.codegen.mem64,
@@ -715,6 +727,7 @@ pub fn translate_discovered_on(
                 }
             };
             f.trapping_mem = cfg.trapping_mem();
+            f.parallel = cfg.codegen.atomics;
             funcs.push(f);
             if funcs.len() % 64 == 0 {
                 progress(PePhase::Lift, funcs.len(), 0);
@@ -1097,6 +1110,7 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
     cfg.check().expect("settings for snippets");
     let mut f = lifted.func;
     f.trapping_mem = cfg.trapping_mem();
+    f.parallel = cfg.codegen.atomics;
     opt::optimize(&mut f, cfg.opt_level);
     (f, lifted.unsupported)
 }

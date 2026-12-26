@@ -113,6 +113,8 @@ pub struct LiftConfig {
     pub smc_deopt: bool,
     /// Make every guest memory access atomic (strict memory ordering).
     pub strict_ordering: bool,
+    /// See `CodegenConfig::atomics`.
+    pub atomics: bool,
     /// Upper bound on x86 basic blocks per function before splitting.
     pub max_blocks: usize,
     /// Upper bound on x86 instructions per function before splitting.
@@ -143,6 +145,7 @@ impl Default for LiftConfig {
             smc_record: false,
             smc_deopt: false,
             strict_ordering: false,
+            atomics: false,
             max_blocks: 4000,
             max_insts: 50_000,
             mode: Mode::X86,
@@ -1495,6 +1498,7 @@ impl<'a> Lifter<'a> {
             self.x87_stack = [None; 8];
         }
         match m {
+            M::Mfence if self.cfg.atomics => self.effect(Op::Fence),
             M::Nop
             | M::Reservednop
             | M::Pause
@@ -1750,27 +1754,33 @@ impl<'a> Lifter<'a> {
             M::Neg => {
                 let w = self.op_width(i, 0);
                 let d = self.loc(i, 0);
-                if i.has_lock_prefix() {
-                    // Not atomic: no WebAssembly RMW computes a negation.
-                }
-                let a = self.read(d, w);
+                let unused = i.has_lock_prefix().then(|| self.wc(0, w));
+                let locked = unused.and_then(|v| self.locked_rmw(i, d, RmwOp::Neg, v, w));
+                let a = locked.unwrap_or_else(|| self.read(d, w));
                 let z = self.wc(0, w);
                 let r = self.wop(BinOp::I32Sub, w, z, a);
                 let r = self.mask(r, w);
-                self.write(d, r, w);
+                if locked.is_none() {
+                    self.write(d, r, w);
+                }
                 self.set_flags(fl::NEG, w, r, a, None, None);
             }
             M::Not => {
                 let w = self.op_width(i, 0);
                 let d = self.loc(i, 0);
-                let a = self.read(d, w);
                 let ones = if w == 64 {
                     u64::MAX
                 } else {
                     width_mask(w) as u64
                 };
-                let r = self.wopi(BinOp::I32Xor, w, a, ones);
-                self.write(d, r, w);
+                if i.has_lock_prefix() {
+                    let ones = self.wc(ones, w);
+                    self.locked_rmw(i, d, RmwOp::Xor, ones, w);
+                } else {
+                    let a = self.read(d, w);
+                    let r = self.wopi(BinOp::I32Xor, w, a, ones);
+                    self.write(d, r, w);
+                }
             }
             M::Shl | M::Sal | M::Shr | M::Sar => self.lift_shift(i),
             M::Rol | M::Ror => self.lift_rotate(i),
@@ -1849,7 +1859,15 @@ impl<'a> Lifter<'a> {
                 let v = self.load(a, 1, Space::Guest);
                 self.write_reg(Register::AL, v);
             }
-            M::Cpuid => self.lift_cpuid(),
+            M::Cpuid => {
+                self.lift_cpuid();
+                // How a program makes sure that it runs what another
+                // processor wrote: the code after it is looked up again.
+                if self.cfg.smc_deopt && self.cfg.atomics {
+                    self.terminate(Term::Exit(self.next));
+                    return false;
+                }
+            }
             M::Rdtsc => {
                 // Follows the host's clock (programs time it against the
                 // timers to find the processor's speed), and moves on every
@@ -2178,7 +2196,6 @@ impl<'a> Lifter<'a> {
         let w = self.op_width(i, 0);
         let d = self.loc(i, 0);
         let b = self.read_op_w(i, 1, w);
-        let locked = i.has_lock_prefix() && matches!(d, Loc::Mem { .. });
         // `xor r, r` and `sub r, r` are zeroing idioms.
         if matches!(m, M::Xor | M::Sub)
             && i.op0_kind() == OpKind::Register
@@ -2194,42 +2211,27 @@ impl<'a> Lifter<'a> {
             }
             return;
         }
-        if locked {
-            if let Loc::Mem { addr, mem } = d {
-                let rmw = match m {
-                    M::Add => Some(RmwOp::Add),
-                    M::Sub => Some(RmwOp::Sub),
-                    M::And => Some(RmwOp::And),
-                    M::Or => Some(RmwOp::Or),
-                    M::Xor => Some(RmwOp::Xor),
-                    _ => None,
-                };
-                if let Some(op) = rmw {
-                    let mut mm = mem;
-                    mm.size = (w / 8) as u8;
-                    mm.atomic = true;
-                    let a = self.emit(
-                        Self::wty(w),
-                        Op::AtomicRmw {
-                            op,
-                            addr,
-                            val: b,
-                            mem: mm,
-                        },
-                    );
-                    let (bop, kind) = match m {
-                        M::Add => (BinOp::I32Add, fl::ADD),
-                        M::Sub => (BinOp::I32Sub, fl::SUB),
-                        M::And => (BinOp::I32And, fl::LOGIC),
-                        M::Or => (BinOp::I32Or, fl::LOGIC),
-                        _ => (BinOp::I32Xor, fl::LOGIC),
-                    };
-                    let r = self.wop(bop, w, a, b);
-                    let r = self.mask(r, w);
-                    let bb = if kind == fl::LOGIC { None } else { Some(b) };
-                    self.set_flags(kind, w, r, a, bb, None);
-                    return;
-                }
+        if i.has_lock_prefix() && matches!(d, Loc::Mem { .. }) {
+            let (op, bop, kind) = match m {
+                M::Add => (RmwOp::Add, BinOp::I32Add, fl::ADD),
+                M::Adc => (RmwOp::Add, BinOp::I32Add, fl::ADC),
+                M::Sub => (RmwOp::Sub, BinOp::I32Sub, fl::SUB),
+                M::Sbb => (RmwOp::Sub, BinOp::I32Sub, fl::SBB),
+                M::And => (RmwOp::And, BinOp::I32And, fl::LOGIC),
+                M::Or => (RmwOp::Or, BinOp::I32Or, fl::LOGIC),
+                _ => (RmwOp::Xor, BinOp::I32Xor, fl::LOGIC),
+            };
+            let carry = matches!(m, M::Adc | M::Sbb).then(|| self.cond(Cc::B));
+            let val = match carry {
+                Some(c) => self.wop(BinOp::I32Add, w, b, c),
+                None => b,
+            };
+            if let Some(a) = self.locked_rmw(i, d, op, val, w) {
+                let r = self.wop(bop, w, a, val);
+                let r = self.mask(r, w);
+                let bb = if kind == fl::LOGIC { None } else { Some(b) };
+                self.set_flags(kind, w, r, a, bb, carry);
+                return;
             }
         }
         let a = self.read(d, w);
@@ -2273,6 +2275,21 @@ impl<'a> Lifter<'a> {
         self.set_flags(kind, w, r, a, bb, carry);
     }
 
+    /// Changes the operand `d` of a `lock`ed instruction in one step and
+    /// returns its old value. `None` for an instruction or an operand that
+    /// needs no such step.
+    fn locked_rmw(&mut self, i: &Instruction, d: Loc, op: RmwOp, val: V, w: u32) -> Option<V> {
+        let Loc::Mem { addr, mut mem } = d else {
+            return None;
+        };
+        if !i.has_lock_prefix() {
+            return None;
+        }
+        mem.size = (w / 8) as u8;
+        mem.atomic = true;
+        Some(self.emit(Self::wty(w), Op::AtomicRmw { op, addr, val, mem }))
+    }
+
     /// Reads operand `n` at width `w` (immediates are sign-extended to the
     /// destination width by the decoder already).
     fn read_op_w(&mut self, i: &Instruction, n: u32, w: u32) -> V {
@@ -2285,30 +2302,17 @@ impl<'a> Lifter<'a> {
         let w = self.op_width(i, 0);
         let d = self.loc(i, 0);
         let cf = self.cond(Cc::B);
-        let a = if let (true, Loc::Mem { addr, mem }) = (i.has_lock_prefix(), d) {
-            let one = self.wc(1, w);
-            let mut mm = mem;
-            mm.size = (w / 8) as u8;
-            mm.atomic = true;
-            self.emit(
-                Self::wty(w),
-                Op::AtomicRmw {
-                    op: if inc { RmwOp::Add } else { RmwOp::Sub },
-                    addr,
-                    val: one,
-                    mem: mm,
-                },
-            )
-        } else {
-            self.read(d, w)
-        };
+        let op = if inc { RmwOp::Add } else { RmwOp::Sub };
+        let one = i.has_lock_prefix().then(|| self.wc(1, w));
+        let locked = one.and_then(|one| self.locked_rmw(i, d, op, one, w));
+        let a = locked.unwrap_or_else(|| self.read(d, w));
         let r = if inc {
             self.wopi(BinOp::I32Add, w, a, 1)
         } else {
             self.wopi(BinOp::I32Sub, w, a, 1)
         };
         let r = self.mask(r, w);
-        if !i.has_lock_prefix() || !matches!(d, Loc::Mem { .. }) {
+        if locked.is_none() {
             self.write(d, r, w);
         }
         self.set_flags(if inc { fl::INC } else { fl::DEC }, w, r, a, None, Some(cf));
@@ -3146,23 +3150,29 @@ impl<'a> Lifter<'a> {
                 (l, pos)
             }
         };
-        let v = self.read(loc, w);
-        let s = self.wop(BinOp::I32ShrU, w, v, bitpos);
-        let cf = self.wlow_bit(s, w);
-        if m != M::Bt {
+        let v = if m == M::Bt {
+            self.read(loc, w)
+        } else {
             let one = self.wc(1, w);
-            let bitm = self.wop(BinOp::I32Shl, w, one, bitpos);
-            let nv = match m {
-                M::Bts => self.wop(BinOp::I32Or, w, v, bitm),
+            let bit = self.wop(BinOp::I32Shl, w, one, bitpos);
+            let (op, bop, val) = match m {
+                M::Bts => (RmwOp::Or, BinOp::I32Or, bit),
                 M::Btr => {
                     let ones = if w == 64 { u64::MAX } else { u32::MAX as u64 };
-                    let inv = self.wopi(BinOp::I32Xor, w, bitm, ones);
-                    self.wop(BinOp::I32And, w, v, inv)
+                    let others = self.wopi(BinOp::I32Xor, w, bit, ones);
+                    (RmwOp::And, BinOp::I32And, others)
                 }
-                _ => self.wop(BinOp::I32Xor, w, v, bitm),
+                _ => (RmwOp::Xor, BinOp::I32Xor, bit),
             };
-            self.write(loc, nv, w);
-        }
+            self.locked_rmw(i, loc, op, val, w).unwrap_or_else(|| {
+                let v = self.read(loc, w);
+                let changed = self.wop(bop, w, v, val);
+                self.write(loc, changed, w);
+                v
+            })
+        };
+        let s = self.wop(BinOp::I32ShrU, w, v, bitpos);
+        let cf = self.wlow_bit(s, w);
         // CF = bit; ZF preserved; OF SF AF PF undefined.
         let zf = self.cond(Cc::E);
         let z = self.bini(BinOp::I32Shl, zf, 6);
@@ -3278,27 +3288,12 @@ impl<'a> Lifter<'a> {
         let d = self.loc(i, 0);
         let sreg = i.op1_register();
         let b = self.read_reg(sreg);
-        let a = match d {
-            Loc::Mem { addr, mem } if i.has_lock_prefix() => {
-                let mut mm = mem;
-                mm.size = (w / 8) as u8;
-                mm.atomic = true;
-                self.emit(
-                    Self::wty(w),
-                    Op::AtomicRmw {
-                        op: RmwOp::Add,
-                        addr,
-                        val: b,
-                        mem: mm,
-                    },
-                )
-            }
-            _ => self.read(d, w),
-        };
+        let locked = self.locked_rmw(i, d, RmwOp::Add, b, w);
+        let a = locked.unwrap_or_else(|| self.read(d, w));
         let r = self.wop(BinOp::I32Add, w, a, b);
         let r = self.mask(r, w);
         self.write_reg(sreg, a);
-        if !(i.has_lock_prefix() && matches!(d, Loc::Mem { .. })) {
+        if locked.is_none() {
             self.write(d, r, w);
         }
         self.set_flags(fl::ADD, w, r, a, Some(b), None);

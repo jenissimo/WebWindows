@@ -63,7 +63,9 @@ pub mod cpu {
     /// thread: past a limit a call unwinds to the dispatch loop instead.
     pub const CALL_DEPTH: u32 = 376;
     /// Non-zero when code translated with `CodegenConfig::smc_record` has
-    /// marked pages in the store map (`store_map::WRITTEN`).
+    /// marked pages in the store map (`store_map::WRITTEN`). Code translated
+    /// with `CodegenConfig::atomics` leaves it to the host and looks at the
+    /// marks of its own pages: another processor may have made them.
     pub const SMC_WRITTEN: u32 = 380;
     /// Scratch space for the host and kernel.
     pub const SCRATCH: u32 = 384;
@@ -323,6 +325,10 @@ pub mod store_map {
     /// A store reached translated code on this page, or crossed into the
     /// next one, and the host has not looked yet (`cpu::SMC_WRITTEN`).
     pub const WRITTEN: u8 = 8;
+    /// Only on page 0, which is never written or run: a processor is in the
+    /// middle of a `lock`ed operation across the border of eight aligned
+    /// bytes (see `codegen::locked`).
+    pub const SPLIT_LOCK: u8 = 0x80;
 }
 
 /// Where the runtime puts its tables, as offsets from the guest limit (the
