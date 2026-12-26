@@ -33,6 +33,7 @@ use crate::osr;
 use crate::reducible;
 
 mod encode;
+mod locked;
 mod page_walk;
 mod registers;
 mod store_spans;
@@ -110,11 +111,15 @@ pub struct CodegenConfig {
     pub guest_limit: Option<u32>,
     /// Let long-running loops re-enter their function (see `crate::osr`).
     pub osr: bool,
-    /// Lower `lock`-prefixed read-modify-writes and `cmpxchg` to WebAssembly
-    /// atomics. Without, they are a plain load and store: equivalent while
-    /// guest threads never run in parallel (the runtimes run one at a time,
-    /// and never in the middle of an instruction), and far cheaper than
-    /// sequentially consistent atomics on shared memory.
+    /// For guest threads that run in parallel. Lowers `lock`-prefixed
+    /// read-modify-writes and `cmpxchg` to WebAssembly atomics and `mfence`
+    /// to a fence, keeps loads in order (see `opt::memfwd`), and has code the
+    /// guest can write notice what another processor wrote to it. Without,
+    /// they are a plain load and store: equivalent while guest threads never
+    /// run in parallel (the runtimes run one at a time, and never in the
+    /// middle of an instruction), and far cheaper than sequentially
+    /// consistent atomics on shared memory. Two kinds of `lock`ed operations
+    /// stay plain: misaligned ones on a 64-bit memory, and `cmpxchg16b`.
     pub atomics: bool,
 }
 
@@ -281,6 +286,9 @@ impl Needs {
                             needs.helper(Helper::Eflags64);
                         }
                         needs.helper(*h);
+                    }
+                    Op::AtomicRmw { .. } | Op::AtomicCmpxchg { .. } if f.parallel && !f.mem64 => {
+                        needs.helper(Helper::Locked);
                     }
                     _ => {}
                 }
@@ -1230,6 +1238,9 @@ struct FnGen<'g, 'a> {
     /// Scratch for the store-map byte in code-write checks.
     tmp_map: u32,
     smc_pending: u32,
+    /// What code the guest can write looks at when it runs in parallel with
+    /// other code (see `written_marks`).
+    own_marks: Vec<(u32, u64)>,
     /// `CodegenConfig::smc_record`, in a function it applies to.
     smc_record: bool,
     /// The entry in `StoreSpans` of the current store.
@@ -1300,6 +1311,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             fault_eip: 0,
             tmp_map: 0,
             smc_pending: UNASSIGNED,
+            own_marks: vec![],
             smc_record: m.cfg.smc_checks && m.cfg.smc_record && f.mode == Mode::X86 && !m.cfg.mem64,
             record_span: None,
             tmp_i32b: 0,
@@ -1333,6 +1345,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         g.tmp_map = g.new_local(ValType::I32);
         if m.cfg.smc_deopt && f.mode == Mode::X86 && !m.cfg.mem64 {
             g.smc_pending = g.new_local(ValType::I32);
+            if f.parallel {
+                g.own_marks = written_marks(f);
+            }
         }
         g.tmp_i32b = g.new_local(ValType::I32);
         if m.walks_pages() {
@@ -2436,7 +2451,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.block_start = self.now;
         self.cur_block = b;
         if self.smc_record {
-            self.t.store_spans.read(blk, &self.t.regs.vregs);
+            self.t.store_spans.read(blk, &self.t.regs.vregs, f.parallel);
         }
         let regions = if self.t.regs.occurs.rounds {
             self.pc_regions(blk)
@@ -3265,10 +3280,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // store_map[page] &= ~CODE
         self.emit(W::LocalGet(a));
         let o = self.native_table(G_STORE_MAP);
-        self.emit(W::LocalGet(self.tmp_map));
-        self.emit(W::I32Const(!(store_map::CODE as i32)));
-        self.emit(W::I32And);
-        self.emit(W::I32Store8(memarg(o, 0)));
+        if self.f.parallel {
+            self.emit(W::I32Const(!(store_map::CODE as i32) & 0xff));
+            self.emit(W::I32AtomicRmw8AndU(memarg(o, 0)));
+            self.emit(W::Drop);
+        } else {
+            self.emit(W::LocalGet(self.tmp_map));
+            self.emit(W::I32Const(!(store_map::CODE as i32)));
+            self.emit(W::I32And);
+            self.emit(W::I32Store8(memarg(o, 0)));
+        }
         if self.f.protected {
             self.smc_note_page(a);
         }
@@ -3321,9 +3342,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     /// Marks the page a store reaches, for code that only records its code
-    /// writes. `addr` is a local holding the address without `off`.
-    fn record_code_write(&mut self, addr: u32, off: u32) {
-        let Some((lo, hi)) = self.record_span else {
+    /// writes. `addr` is a local holding the address without `off`. Called
+    /// before the store and after it (`stored`), and does it at one of the
+    /// two: with other processors after it, because one that took the mark
+    /// before could still find the old code.
+    fn record_code_write(&mut self, addr: u32, off: u32, stored: bool) {
+        let Some((lo, hi)) = self.record_span.filter(|_| stored == self.f.parallel) else {
             return;
         };
         let (page, map) = (self.tmp_i32b, self.tmp_map);
@@ -3355,6 +3379,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn mark_written(&mut self, page: u32, map: u32) {
         self.emit(W::LocalGet(page));
         let o = self.native_table(G_STORE_MAP);
+        if self.f.parallel {
+            self.emit(W::I32Const(store_map::WRITTEN as i32));
+            self.emit(W::I32AtomicRmw8OrU(memarg(o, 0)));
+            self.emit(W::Drop);
+            return;
+        }
         self.emit(W::LocalGet(map));
         self.emit(W::I32Const(store_map::WRITTEN as i32));
         self.emit(W::I32Or);
@@ -3384,6 +3414,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::SMC_WRITTEN, 2)));
+        self.look_at_own_marks();
         self.if_unlikely();
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
@@ -3396,6 +3427,28 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::Return);
         self.emit(W::End);
         self.emit(W::End);
+    }
+
+    /// Adds to the condition on the stack whether a page of this function's
+    /// code is marked.
+    fn look_at_own_marks(&mut self) {
+        for k in 0..self.own_marks.len() {
+            let (first, marks) = self.own_marks[k];
+            self.emit(W::I32Const(first as i32));
+            let o = self.native_table(G_STORE_MAP);
+            if marks >> 16 == 0 {
+                self.emit(W::I32Load16U(memarg(o, 0)));
+                self.emit(W::I32Const(marks as i32));
+                self.emit(W::I32And);
+            } else {
+                self.emit(W::I64Load(memarg(o, 0)));
+                self.emit(W::I64Const(marks as i64));
+                self.emit(W::I64And);
+                self.emit(W::I64Const(0));
+                self.emit(W::I64Ne);
+            }
+            self.emit(W::I32Or);
+        }
     }
 
     /// Pushes `cpu.CODE_WRITABLE`.
@@ -3531,7 +3584,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
         }
         let la = self.addr_local(addr);
-        self.record_code_write(la, mem.offset);
+        self.record_code_write(la, mem.offset, false);
         if mem.space == Space::Trusted {
             if self.f.protected {
                 self.check_store_map(addr, mem.offset, mem.size, dirty, eip);
@@ -3556,6 +3609,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.covered_trap_site(addr, mem, eip, true);
             self.emit(store_instr(vty, mem, mem.atomic));
         }
+        self.record_code_write(la, mem.offset, true);
     }
 
     /// Emits `inst`; with `keep`, its value stays on the stack instead of
@@ -3614,11 +3668,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 if !covered && self.trap_access(*addr, mem) {
                     self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
                     let la = self.addr_local(*addr);
-                    self.record_code_write(la, mem.offset);
+                    self.record_code_write(la, mem.offset, false);
                     self.trap_addr(la, mem.offset);
                     self.get(*val);
                     self.trap_site(inst.eip, true);
                     self.emit(store_instr(self.f.ty(*val), &trap_mem(mem), false));
+                    self.record_code_write(la, mem.offset, true);
                     self.checked(*addr, mem.offset);
                 } else {
                     self.store(inst.eip, *addr, *val, mem, covered, dirty);
@@ -3627,7 +3682,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Op::AtomicRmw { op, addr, val, mem } => {
                 self.check_atomic(*addr, mem, dirty, inst.eip);
                 let mut la = self.addr_local(*addr);
-                self.record_code_write(la, mem.offset);
+                self.record_code_write(la, mem.offset, false);
                 if mem.space != Space::Native {
                     self.note_nonstandard_code_store(la, mem.offset, mem.size);
                 }
@@ -3647,19 +3702,26 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let ty = ty.unwrap_or(Ty::I32);
                 let wide = ty == Ty::I64;
                 let tmp = if wide { self.tmp_i64 } else { self.tmp_i32 };
-                // Misaligned, or no atomics wanted: plain load + op + store.
-                let atomics = self.m.cfg.atomics;
-                if atomics {
+                let helper = self.f.parallel && !self.mem64();
+                let instruction = self.f.parallel && *op != RmwOp::Neg;
+                if instruction {
                     self.misaligned(la, mem.offset, mem.size);
                     self.emit(W::If(BlockType::Result(val_type(ty))));
                 }
-                {
+                if helper {
+                    self.locked(la, mem, locked::number(*op), *val, None, wide);
+                } else {
                     self.emit(W::LocalGet(la));
                     self.emit(load_instr(ty, mem, false));
                     self.emit(W::LocalSet(tmp));
                     self.emit(W::LocalGet(la));
                     match op {
                         RmwOp::Xchg => self.get(*val),
+                        RmwOp::Neg => {
+                            self.emit(if wide { W::I64Const(0) } else { W::I32Const(0) });
+                            self.emit(W::LocalGet(tmp));
+                            self.emit(if wide { W::I64Sub } else { W::I32Sub });
+                        }
                         _ => {
                             self.emit(W::LocalGet(tmp));
                             self.get(*val);
@@ -3680,13 +3742,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(store_instr(ty, mem, false));
                     self.emit(W::LocalGet(tmp));
                 }
-                if atomics {
+                if instruction {
                     self.emit(W::Else);
                     self.emit(W::LocalGet(la));
                     self.get(*val);
                     self.emit(rmw_instr(*op, mem, wide));
                     self.emit(W::End);
                 }
+                self.record_code_write(la, mem.offset, true);
                 if mem.space == Space::Guest
                     && self.m.cfg.smc_checks
                     && self.smc_pending == UNASSIGNED
@@ -3712,7 +3775,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             } => {
                 self.check_atomic(*addr, mem, dirty, inst.eip);
                 let la = self.addr_local(*addr);
-                self.record_code_write(la, mem.offset);
+                self.record_code_write(la, mem.offset, false);
                 if mem.space != Space::Native {
                     self.note_nonstandard_code_store(la, mem.offset, mem.size);
                 }
@@ -3722,12 +3785,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 } else {
                     (self.tmp_i32, W::I32Eq)
                 };
-                let atomics = self.m.cfg.atomics;
-                if atomics {
+                if self.f.parallel {
                     self.misaligned(la, mem.offset, mem.size);
                     self.emit(W::If(BlockType::Result(val_type(ty))));
                 }
-                {
+                if self.f.parallel && !self.mem64() {
+                    let (operation, wide) = (locked::COMPARE_EXCHANGE, ty == Ty::I64);
+                    self.locked(la, mem, operation, *new, Some(*expected), wide);
+                } else {
                     // old = [a]; [a] = old == expected ? new : old
                     self.emit(W::LocalGet(la));
                     self.emit(load_instr(ty, mem, false));
@@ -3742,7 +3807,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(store_instr(ty, mem, false));
                     self.emit(W::LocalGet(tmp));
                 }
-                if atomics {
+                if self.f.parallel {
                     self.emit(W::Else);
                     self.emit(W::LocalGet(la));
                     self.get(*expected);
@@ -3750,6 +3815,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.emit(cmpxchg_instr(ty, mem));
                     self.emit(W::End);
                 }
+                self.record_code_write(la, mem.offset, true);
             }
             Op::MemFillPattern {
                 dst,
@@ -3842,6 +3908,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
             Op::CheckFetch { .. } => {}
+            Op::Fence if self.f.parallel => self.emit(W::AtomicFence),
+            Op::Fence => {}
             Op::SmcBarrier(next) if self.f.protected => {
                 self.emit(W::LocalGet(self.smc_pending));
                 self.emit(W::If(BlockType::Empty));
@@ -3957,6 +4025,40 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.check_pages(span, Self::av_code(true), false, dirty, eip);
             }
             _ => {}
+        }
+    }
+
+    /// Pushes the old value of the bytes at the address in local `la`, which
+    /// `Helper::Locked` changes.
+    fn locked(
+        &mut self,
+        la: u32,
+        mem: &Mem,
+        operation: u32,
+        val: V,
+        expected: Option<V>,
+        wide: bool,
+    ) {
+        self.emit(W::LocalGet(la));
+        if mem.offset != 0 {
+            self.emit(W::I32Const(mem.offset as i32));
+            self.emit(W::I32Add);
+        }
+        self.emit(W::I32Const((operation | (mem.size as u32) << 8) as i32));
+        for v in [Some(val), expected] {
+            match v {
+                Some(v) => {
+                    self.get(v);
+                    if !wide {
+                        self.emit(W::I64ExtendI32U);
+                    }
+                }
+                None => self.emit(W::I64Const(0)),
+            }
+        }
+        self.call_helper(Helper::Locked);
+        if !wide {
+            self.emit(W::I32WrapI64);
         }
     }
 
@@ -4155,6 +4257,34 @@ fn trap_mem(mem: &Mem) -> Mem {
     }
 }
 
+/// Where the store map says that the code of `f` was written: the first of up
+/// to eight of its bytes, and their `WRITTEN` bits. A store that crosses into
+/// a page marks the one before it.
+fn written_marks(f: &Function) -> Vec<(u32, u64)> {
+    let starts = f.blocks.iter().flat_map(|b| {
+        let insts = b.insts.iter().map(|inst| inst.eip);
+        std::iter::once(b.addr).chain(insts)
+    });
+    // An instruction has up to 15 bytes.
+    let pages = starts.flat_map(|a| [a >> 12, (a + 14) >> 12]);
+    let bytes: std::collections::BTreeSet<u32> = pages
+        .flat_map(|page| [(page as u32).saturating_sub(1), page as u32])
+        .collect();
+    let mut marks: Vec<(u32, u64)> = vec![];
+    for byte in bytes {
+        let first = match marks.last() {
+            Some(&(first, _)) if byte - first < 8 => first,
+            _ => {
+                marks.push((byte, 0));
+                byte
+            }
+        };
+        let last = marks.last_mut().expect("just added");
+        last.1 |= (store_map::WRITTEN as u64) << (8 * (byte - first));
+    }
+    marks
+}
+
 fn load_instr(ty: Ty, mem: &Mem, atomic: bool) -> W<'static> {
     let size = mem.size as u32;
     let ma = memarg(mem.offset, if atomic { size.trailing_zeros() } else { 0 });
@@ -4217,6 +4347,7 @@ fn rmw_instr(op: RmwOp, mem: &Mem, wide: bool) -> W<'static> {
             RmwOp::Or => W::I64AtomicRmwOr(ma),
             RmwOp::Xor => W::I64AtomicRmwXor(ma),
             RmwOp::Xchg => W::I64AtomicRmwXchg(ma),
+            RmwOp::Neg => unreachable!("no instruction negates"),
         };
     }
     match (op, size) {
@@ -4238,6 +4369,7 @@ fn rmw_instr(op: RmwOp, mem: &Mem, wide: bool) -> W<'static> {
         (RmwOp::Xchg, 1) => W::I32AtomicRmw8XchgU(ma),
         (RmwOp::Xchg, 2) => W::I32AtomicRmw16XchgU(ma),
         (RmwOp::Xchg, _) => W::I32AtomicRmwXchg(ma),
+        (RmwOp::Neg, _) => unreachable!("no instruction negates"),
     }
 }
 
@@ -4840,6 +4972,7 @@ fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Func
             out.push(W::End);
             out.push(W::LocalGet(1));
         }
+        Helper::Locked => locked::generate(&mut out, &mut locals),
         _ => crate::fpu_helpers::gen(h, &mut out, &mut locals),
     }
     out.push(W::End);

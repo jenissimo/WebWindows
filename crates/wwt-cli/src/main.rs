@@ -103,13 +103,12 @@ impl TranslateOpts {
         c.native_heap = self.native_heap;
         c.native_strings = self.native_strings;
         c.codegen.osr = !self.no_osr;
-        c.codegen.atomics = self.atomics;
         c.c_abi = match self.c_abi.as_str() {
             "on" => Some(true),
             "off" => Some(false),
             _ => None,
         };
-        c.with_mem64(self.mem64)
+        c.with_mem64(self.mem64).with_atomics(self.atomics)
     }
 
     /// Loads a PE file, moved to `--base` when given.

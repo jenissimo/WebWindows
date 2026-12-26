@@ -15,6 +15,14 @@
 //! overlapping bytes. Atomic accesses, block copies and fills, and
 //! code-write barriers forget everything. The CPU struct (`Space::Native`)
 //! is separate from guest memory and does not take part.
+//!
+//! When guest threads run in parallel (`Function::parallel`), another one can
+//! write between the two accesses. x86 promises that loads happen in order,
+//! so a load that returns an older value than a load before it is one the
+//! guest could not have seen: a load from memory forgets what was known of
+//! other memory. The stack is left out, as its thread alone uses it. (A
+//! program that waits for another thread to fill in a variable on its stack
+//! reads it after a branch, in another block.)
 
 use super::simplify::Values;
 use super::{reset, state_bit, StateMask};
@@ -49,6 +57,8 @@ struct Known {
     /// store the 32-bit value whose low bytes were stored.
     val: V,
     stored: bool,
+    /// On the stack, by an address made from the stack or frame pointer.
+    stack: bool,
 }
 
 /// Bytes in a line, the unit values are looked up by: as many as the largest
@@ -92,6 +102,8 @@ struct Index {
     root: Root,
     stored: u32,
     stored_elsewhere: u32,
+    /// When a load last made void what is not on the stack.
+    loaded: u32,
     /// When each state register was last defined.
     defined: Vec<u32>,
 }
@@ -156,6 +168,16 @@ impl Memory {
         }
     }
 
+    /// Another processor may have written what is not on the stack.
+    fn load_in_order(&mut self) {
+        if self.indexed {
+            self.index.now += 1;
+            self.index.loaded = self.index.now;
+        } else {
+            self.known.retain(|k| k.stack);
+        }
+    }
+
     /// Counts the values in the slot of `line`, or all without an index.
     fn looks_at(&mut self, _root: Root, _line: u32) {
         #[cfg(test)]
@@ -212,6 +234,7 @@ impl Index {
         self.root = NONE;
         self.stored = 0;
         self.stored_elsewhere = 0;
+        self.loaded = 0;
         reset(&mut self.defined, NUM_STATE as usize, 0);
     }
 
@@ -245,7 +268,9 @@ impl Index {
         } else {
             self.stored
         };
-        at > overwritten && self.defined.get(k.val as usize).is_none_or(|&d| at >= d)
+        at > overwritten
+            && (k.stack || at >= self.loaded)
+            && self.defined.get(k.val as usize).is_none_or(|&d| at >= d)
     }
 
     fn slot(&self, root: Root, line: u32) -> usize {
@@ -294,6 +319,35 @@ fn fits(size: u8, ty: Ty) -> bool {
     )
 }
 
+/// Whether EBP is the frame pointer of `f`: made from the stack pointer, and
+/// else only taken back from the stack.
+fn has_frame_pointer(f: &Function, values: &Values) -> bool {
+    let mut on_stack = vec![false; f.vtypes.len()];
+    on_stack[ESP as usize] = true;
+    let mut found = false;
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        let Some(d) = inst.dst else { continue };
+        let from_stack = match &inst.op {
+            Op::Copy(x) => on_stack[*x as usize],
+            Op::Bin(BinOp::I32Add | BinOp::I32Sub, x, y) => {
+                on_stack[*x as usize] && values.constant(*y).is_some()
+            }
+            _ => false,
+        };
+        if d == EBP {
+            let restored = matches!(inst.op, Op::Load { addr, mem }
+                if mem.space == Space::Trusted && values.constant(addr).is_none());
+            if !from_stack && !restored {
+                return false;
+            }
+            found |= from_stack;
+        } else if d != ESP {
+            on_stack[d as usize] = from_stack;
+        }
+    }
+    found
+}
+
 /// Reuses guest loads and stores within each block (see the module docs).
 /// Returns how many loads were replaced.
 pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresses) -> usize {
@@ -302,16 +356,21 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
     if f.mode != Mode::X86 || f.protected {
         return 0;
     }
+    let parallel = f.parallel;
+    let frame = parallel && has_frame_pointer(f, values);
     let Function { blocks, vtypes, .. } = f;
     let ty = |v: V| vtypes[v as usize];
     let Addresses { of, memory } = a;
     reset(of, vtypes.len(), (NONE, 0));
-    let mut roots = vtypes.len() as Root;
+    // Whether a state register's value is an address on the stack, by its
+    // number.
+    let mut stack: Vec<bool> = vec![];
     let mut replaced = 0;
     for blk in blocks {
         // The number of each state register's current value, once used.
         let mut current = [NONE; NUM_STATE as usize];
-        let mut resolve = |v: V, of: &[(Root, u32)], current: &mut [Root]| -> (Root, u32) {
+        let first_root = vtypes.len() as Root;
+        let resolve = |v: V, of: &[(Root, u32)], current: &mut [Root], stack: &mut Vec<bool>| {
             if v >= NUM_STATE {
                 return match of[v as usize] {
                     (NONE, _) => (v, 0),
@@ -320,11 +379,13 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
             }
             let root = &mut current[v as usize];
             if *root == NONE {
-                *root = roots;
-                roots += 1;
+                *root = first_root + stack.len() as Root;
+                stack.push(v == ESP || v == EBP && frame);
             }
             (*root, 0)
         };
+        let on_stack =
+            |root: Root, stack: &[bool]| root >= first_root && stack[(root - first_root) as usize];
         memory.forget();
         for inst in &mut blk.insts {
             let mut learned: Option<Known> = None;
@@ -332,7 +393,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                 Op::Bin(op @ (BinOp::I32Add | BinOp::I32Sub), x, y) => {
                     let d = inst.dst.filter(|&d| d >= NUM_STATE);
                     if let (Some(d), Some(c)) = (d, values.constant(*y)) {
-                        let (r, o) = resolve(*x, of, &mut current);
+                        let (r, o) = resolve(*x, of, &mut current, &mut stack);
                         let o = if *op == BinOp::I32Add {
                             o.wrapping_add(c as u32)
                         } else {
@@ -346,11 +407,16 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                     if mem.atomic {
                         memory.forget();
                     } else if let Some(d) = inst.dst {
-                        let (r, o) = resolve(addr, of, &mut current);
+                        let (r, o) = resolve(addr, of, &mut current, &mut stack);
+                        let on_stack = on_stack(r, &stack);
                         let off = o.wrapping_add(mem.offset);
                         let (size, signed) = (mem.size, mem.signed && mem.size < 4);
                         let hit = memory.find(r, off, size);
-                        match hit.map(|k| reuse(k, ty(k.val), ty(d), signed)) {
+                        let hit = hit.map(|k| reuse(k, ty(k.val), ty(d), signed));
+                        if parallel && !on_stack && !matches!(hit, Some(Some(_))) {
+                            memory.load_in_order();
+                        }
+                        match hit {
                             Some(Some(op)) => {
                                 inst.op = op;
                                 replaced += 1;
@@ -364,6 +430,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                                     signed,
                                     val: d,
                                     stored: false,
+                                    stack: on_stack,
                                 })
                             }
                             None => {}
@@ -377,7 +444,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                     if mem.atomic || ty(*addr) != Ty::I32 {
                         memory.forget();
                     } else {
-                        let (r, o) = resolve(*addr, of, &mut current);
+                        let (r, o) = resolve(*addr, of, &mut current, &mut stack);
                         let off = o.wrapping_add(mem.offset);
                         let size = mem.size;
                         memory.store(r, off, size);
@@ -389,6 +456,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                                 signed: false,
                                 val: *val,
                                 stored: true,
+                                stack: on_stack(r, &stack),
                             });
                         }
                     }
@@ -398,6 +466,7 @@ pub(super) fn forward_memory(f: &mut Function, values: &Values, a: &mut Addresse
                 | Op::MemCopy { .. }
                 | Op::MemFill { .. }
                 | Op::MemFillPattern { .. }
+                | Op::Fence
                 | Op::SmcBarrier(_) => memory.forget(),
                 _ => {}
             }
@@ -450,7 +519,13 @@ mod tests {
 
     /// eax = [ecx]; `op`; edx = [ecx]: whether the second load is replaced.
     fn forwards_across(op: Op) -> bool {
+        forwards(false, op) == 1
+    }
+
+    /// How many loads after the first are replaced.
+    fn forwards(parallel: bool, op: Op) -> usize {
         let mut f = Function::new(0x1000);
+        f.parallel = parallel;
         let load = |dst: V| Inst {
             dst: Some(dst),
             op: Op::Load {
@@ -460,14 +535,14 @@ mod tests {
             eip: 0x1000,
         };
         let between = Inst {
-            dst: None,
+            dst: matches!(op, Op::Load { .. } | Op::Copy(_)).then_some(EBX),
             op,
             eip: 0x1000,
         };
         f.new_block(0x1000);
         f.blocks[0].insts = vec![load(EAX), between, load(EDX)];
         f.blocks[0].term = Term::Ret(EAX);
-        crate::opt::forward_memory(&mut f) == 1
+        crate::opt::forward_memory(&mut f)
     }
 
     #[test]
@@ -506,6 +581,7 @@ mod tests {
                 mem: Mem::guest(4),
             },
             Op::SmcBarrier(EBX),
+            Op::Fence,
         ] {
             assert!(!forwards_across(op.clone()), "{op:?}");
         }
@@ -514,6 +590,82 @@ mod tests {
             val,
             mem: Mem::native(4, 0),
         }));
+    }
+
+    /// A sequence number read before and after what it protects is one that
+    /// another processor may have changed in between.
+    #[test]
+    fn loads_stay_in_order_when_threads_run_in_parallel() {
+        let load = |addr: V| {
+            let space = if addr == ESP {
+                Space::Trusted
+            } else {
+                Space::Guest
+            };
+            let mem = Mem {
+                space,
+                ..Mem::guest(4)
+            };
+            Op::Load { addr, mem }
+        };
+        assert_eq!(forwards(false, load(ESI)), 1);
+        assert_eq!(forwards(true, load(ESI)), 0);
+        // The stack belongs to the thread, and what is not a load does not matter.
+        assert_eq!(forwards(true, load(ESP)), 1);
+        assert_eq!(forwards(true, Op::Copy(ESI)), 1);
+        // The same value again is no older than itself.
+        assert_eq!(forwards(true, load(ECX)), 2);
+    }
+
+    /// `f`: [`frame` - 4]; [esi]; [`frame` - 4]
+    fn stack_loads(prologue: &[(V, Op)]) -> usize {
+        let mut f = Function::new(0x1000);
+        f.parallel = true;
+        f.new_block(0x1000);
+        let trusted = Mem {
+            space: Space::Trusted,
+            ..Mem::guest(4)
+        };
+        let load = |addr, mem| Op::Load { addr, mem };
+        let body = [
+            (EAX, load(EBP, trusted)),
+            (EBX, load(ESI, Mem::guest(4))),
+            (EDX, load(EBP, trusted)),
+        ];
+        f.blocks[0].insts = prologue
+            .iter()
+            .cloned()
+            .chain(body)
+            .map(|(dst, op)| Inst {
+                dst: Some(dst),
+                op,
+                eip: 0x1000,
+            })
+            .collect();
+        f.blocks[0].term = Term::Ret(EAX);
+        crate::opt::forward_memory(&mut f)
+    }
+
+    #[test]
+    fn ebp_is_the_stack_only_as_a_frame_pointer() {
+        let trusted = Mem {
+            space: Space::Trusted,
+            ..Mem::guest(4)
+        };
+        let from_stack = Op::Load {
+            addr: ESP,
+            mem: trusted,
+        };
+        let from_heap = Op::Load {
+            addr: ECX,
+            mem: Mem::guest(4),
+        };
+        assert_eq!(stack_loads(&[(EBP, Op::Copy(ESP))]), 1);
+        assert_eq!(stack_loads(&[]), 0);
+        assert_eq!(stack_loads(&[(EBP, from_stack.clone())]), 0);
+        assert_eq!(stack_loads(&[(EBP, Op::Copy(ECX))]), 0);
+        assert_eq!(stack_loads(&[(EBP, from_stack), (EBP, Op::Copy(ESP))]), 1);
+        assert_eq!(stack_loads(&[(EBP, from_heap), (EBP, Op::Copy(ESP))]), 0);
     }
 
     #[test]
@@ -573,6 +725,11 @@ mod tests {
                     list.0.clear();
                     continue;
                 }
+                6..=10 => {
+                    memory.load_in_order();
+                    list.0.retain(|k| k.stack);
+                    continue;
+                }
                 1..=5 => {
                     memory.define(val % NUM_STATE);
                     list.0.retain(|k| k.val != val % NUM_STATE);
@@ -598,6 +755,7 @@ mod tests {
                 signed: false,
                 val,
                 stored: true,
+                stack: root == 100,
             };
             memory.learn(k);
             list.0.push(k);

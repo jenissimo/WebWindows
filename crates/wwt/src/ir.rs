@@ -495,6 +495,8 @@ pub enum RmwOp {
     Or,
     Xor,
     Xchg,
+    /// 0 - old. `val` is not used.
+    Neg,
 }
 
 /// Functions emitted into every module that uses them (see
@@ -525,6 +527,10 @@ pub enum Helper {
     BcdToBin,
     /// (value) -> its 16 low decimal digits, packed BCD.
     BinToBcd,
+    /// (address, operation | size << 8, value, expected) -> the old value: an
+    /// atomic change that WebAssembly has no instruction for, at any address
+    /// of a 32-bit memory (see `codegen::locked`).
+    Locked,
 }
 
 impl Helper {
@@ -542,6 +548,7 @@ impl Helper {
             DivU128 => (&[I64, I64, I64], I64),
             Tsc => (&[I64], I64),
             BcdToBin | BinToBcd => (&[I64], I64),
+            Locked => (&[I32, I32, I64, I64], I64),
         }
     }
 }
@@ -800,6 +807,9 @@ pub enum Op {
     Vec(VecOp, Vec<V>),
     /// Leave the compiled stack if the completed instruction changed translated code.
     SmcBarrier(V),
+    /// `mfence`: other processors see every store before it before anything
+    /// after it is read.
+    Fence,
     /// Protected mode: faults unless the page tables let the instruction at
     /// `Inst::eip` be executed, which has `size` bytes.
     CheckFetch {
@@ -819,7 +829,9 @@ impl Op {
     /// the fixed-arity operations (the passes call this per instruction).
     pub fn uses(&self) -> Uses {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => Uses::new(&[]),
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::Fence | Op::CheckFetch { .. } => {
+                Uses::new(&[])
+            }
             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => Uses::new(&[*a]),
             Op::Bin(_, a, b) => Uses::new(&[*a, *b]),
             Op::Select { cond, t, f } => Uses::new(&[*cond, *t, *f]),
@@ -848,7 +860,7 @@ impl Op {
     /// Registers read by the operation.
     pub fn uses_vec(&self) -> Vec<V> {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => vec![],
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::Fence | Op::CheckFetch { .. } => vec![],
             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![*a],
             Op::Bin(_, a, b) => vec![*a, *b],
             Op::Select { cond, t, f } => vec![*cond, *t, *f],
@@ -878,7 +890,7 @@ impl Op {
 
     pub fn uses_mut(&mut self) -> Vec<&mut V> {
         match self {
-            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => vec![],
+            Op::Const(_) | Op::Cond(_) | Op::Eflags | Op::Fence | Op::CheckFetch { .. } => vec![],
             Op::Copy(a) | Op::Un(_, a) | Op::SmcBarrier(a) => vec![a],
             Op::Bin(_, a, b) => vec![a, b],
             Op::Select { cond, t, f } => vec![cond, t, f],
@@ -916,6 +928,7 @@ impl Op {
             | Op::MemCopy { .. }
             | Op::MemFill { .. }
             | Op::SmcBarrier(_)
+            | Op::Fence
             | Op::CheckFetch { .. }
             | Op::MemFillPattern { .. }
             | Op::FaultIf { .. } => true,
@@ -1192,6 +1205,9 @@ pub struct Function {
     /// (`CodegenConfig::mem_traps`), which leaves the registers as last
     /// written back: no state has to be current at them.
     pub trapping_mem: bool,
+    /// Other processors run guest threads at the same time
+    /// (`CodegenConfig::atomics`).
+    pub parallel: bool,
     /// Made for protected mode (`CodegenConfig::protected`): a fault shows the
     /// whole state, the flags included.
     pub protected: bool,
@@ -1310,6 +1326,7 @@ impl Function {
             vtypes,
             abi: CallAbi::default(),
             trapping_mem: false,
+            parallel: false,
             protected: false,
             flags_lowered: false,
         }
@@ -1571,6 +1588,7 @@ impl fmt::Display for Op {
                 VName(*val),
             ),
             Op::SmcBarrier(next) => write!(f, "smc_barrier v{next}"),
+            Op::Fence => write!(f, "fence"),
             Op::CheckFetch { size } => write!(f, "check_fetch {size}"),
             Op::FaultIf { cond, code, info } => {
                 write!(

@@ -602,7 +602,7 @@ fn operands<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> (&'a [V], u8) {
             (3, 0)
         }
         Op::CallHelper(_, args) | Op::Vec(_, args) => return (args, 0),
-        Op::Cond(_) | Op::Eflags | Op::CheckFetch { .. } => (0, 0),
+        Op::Cond(_) | Op::Eflags | Op::Fence | Op::CheckFetch { .. } => (0, 0),
     };
     (&buf[..n], role)
 }

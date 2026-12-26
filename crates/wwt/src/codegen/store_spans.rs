@@ -3,6 +3,11 @@
 //! other (a call's arguments, a structure's fields, a matrix) does it for all
 //! of them. The host, which takes the marks back when it looks at the pages,
 //! runs within a block only for a fault, and the block then does not go on.
+//!
+//! With other processors the last of the stores does it, once all are made.
+//! The host has to look at all code the guest can write after a fault then.
+//! What tells another processor that the code is ready can be a `lock`ed
+//! operation: none shares a lookup with one, or across one.
 
 use super::registers::Vreg;
 use crate::ir::*;
@@ -13,7 +18,8 @@ const RECORD_SPAN: i32 = 0x1000;
 
 /// Stores that share a lookup.
 struct Group {
-    first: usize,
+    /// The store that does the lookup.
+    by: usize,
     /// The address of the first: a distance from the root (see `Known`).
     at: u32,
     /// What the lookup covers, relative to that address.
@@ -82,7 +88,8 @@ impl StoreSpans {
         self.spans[k]
     }
 
-    pub fn read(&mut self, blk: &Block, vregs: &[Vreg]) {
+    /// `last`: the last of the stores that share a lookup does it.
+    pub fn read(&mut self, blk: &Block, vregs: &[Vreg], last: bool) {
         self.spans.clear();
         self.spans.resize(blk.insts.len(), None);
         self.groups.clear();
@@ -93,17 +100,28 @@ impl StoreSpans {
         }
         let const_of = |v: V| vregs[v as usize].value;
         for (k, inst) in blk.insts.iter().enumerate() {
+            let publishes = last
+                && matches!(
+                    inst.op,
+                    Op::AtomicRmw { .. } | Op::AtomicCmpxchg { .. } | Op::Fence
+                );
+            if publishes {
+                self.block += 1;
+            }
             match &inst.op {
                 Op::Store { addr, mem, .. }
                 | Op::AtomicRmw { addr, mem, .. }
                 | Op::AtomicCmpxchg { addr, mem, .. }
                     if mem.space != Space::Native =>
                 {
-                    self.store(k, *addr, mem);
+                    self.store(k, *addr, mem, last);
                 }
                 // It may not happen, so no other store can rely on it.
                 Op::StoreIf { mem, .. } => self.spans[k] = Some((0, mem.size as i32 - 1)),
                 _ => {}
+            }
+            if publishes {
+                self.block += 1;
             }
             let Some(d) = inst.dst else { continue };
             let sum = match inst.op {
@@ -147,7 +165,7 @@ impl StoreSpans {
         }
     }
 
-    fn store(&mut self, k: usize, addr: V, mem: &Mem) {
+    fn store(&mut self, k: usize, addr: V, mem: &Mem, last_does_it: bool) {
         let (root, off) = self.resolve(addr);
         let at = off.wrapping_add(mem.offset);
         let last = mem.size as i32 - 1;
@@ -166,13 +184,19 @@ impl StoreSpans {
             let (lo, hi) = (g.lo.min(from), g.hi.max(from + last));
             if hi - lo < RECORD_SPAN {
                 (g.lo, g.hi) = (lo, hi);
-                self.spans[g.first] = Some((lo, hi));
+                if last_does_it {
+                    self.spans[g.by] = None;
+                    g.by = k;
+                    self.spans[k] = Some((lo - from, hi - from));
+                } else {
+                    self.spans[g.by] = Some((lo, hi));
+                }
                 return;
             }
         }
         self.spans[k] = Some((0, last));
         self.groups.push(Group {
-            first: k,
+            by: k,
             at,
             lo: 0,
             hi: last,
@@ -220,12 +244,12 @@ mod tests {
     use super::super::Registers;
     use super::*;
 
-    fn read(f: &Function) -> StoreSpans {
+    fn read(f: &Function, last: bool) -> StoreSpans {
         let mut regs = Registers::default();
         regs.read(f);
         regs.assign(f, &[]);
         let mut spans = StoreSpans::default();
-        spans.read(&f.blocks[0], &regs.vregs);
+        spans.read(&f.blocks[0], &regs.vregs, last);
         spans
     }
 
@@ -269,10 +293,28 @@ mod tests {
         store(&mut f, ECX, 4);
         push(&mut f, Some(ESP), Op::Copy(EDX));
         store(&mut f, ESP, 8);
-        let spans = read(&f).spans;
+        let spans = read(&f, false).spans;
         assert_eq!(spans[1], Some((-12, 3)));
         assert_eq!(spans[8], Some((0, 3)));
         assert_eq!(spans.iter().flatten().count(), 2);
+        // The same bytes, seen from the last store of the three.
+        let spans = read(&f, true).spans;
+        assert_eq!(spans[6], Some((-4, 11)));
+        assert_eq!(spans[8], Some((0, 3)));
+        assert_eq!(spans.iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn a_locked_operation_shares_no_lookup_when_threads_run_in_parallel() {
+        let mut f = Function::new(0x1000);
+        f.new_block(0x1000);
+        store(&mut f, ECX, 0);
+        let (addr, val, mem) = (ECX, EAX, Mem::guest(4));
+        let op = RmwOp::Xchg;
+        push(&mut f, Some(EAX), Op::AtomicRmw { op, addr, val, mem });
+        store(&mut f, ECX, 4);
+        assert_eq!(read(&f, false).spans, [Some((0, 7)), None, None]);
+        assert_eq!(read(&f, true).spans, [Some((0, 3)); 3]);
     }
 
     /// Code that sets up static data: every address is a root of its own.
@@ -286,7 +328,7 @@ mod tests {
                 store(&mut f, addr, 0);
                 store(&mut f, addr, 4);
             }
-            read(&f).looked_at
+            read(&f, false).looked_at
         };
         assert_eq!(looked_at(100_000), 100_000);
         assert_eq!(looked_at(200_000), 200_000);

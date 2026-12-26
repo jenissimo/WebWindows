@@ -79,7 +79,6 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     }
     cfg.lift.port_out32 = flags & FLAG_PORT_OUT32 != 0;
     cfg.codegen.guest_limit = guest_limit(flags);
-    cfg.codegen.atomics = flags & FLAG_ATOMICS != 0;
     if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS | FLAG_PROTECTED) == 0 {
         cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;
     }
@@ -88,7 +87,9 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     } else {
         wwt::ir::Mode::X86
     };
-    cfg.with_mode(mode).with_mem64(flags & FLAG_MEM64 != 0)
+    cfg.with_mode(mode)
+        .with_mem64(flags & FLAG_MEM64 != 0)
+        .with_atomics(flags & FLAG_ATOMICS != 0)
 }
 
 /// Bits 16-31 of `flags`: the guest limit in MB the module will run under
