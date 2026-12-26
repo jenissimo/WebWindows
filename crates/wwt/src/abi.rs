@@ -117,7 +117,7 @@ pub mod cpu {
     #[cfg(feature = "event-counters")]
     pub const EVENT_COUNTERS: u32 = 640;
     #[cfg(feature = "event-counters")]
-    pub const EVENT_COUNT: u32 = 26;
+    pub const EVENT_COUNT: u32 = 29;
     #[cfg(feature = "event-counters")]
     const _: () = assert!(EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE);
 

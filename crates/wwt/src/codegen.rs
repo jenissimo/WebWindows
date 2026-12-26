@@ -71,6 +71,9 @@ enum Event {
     VecOps,
     Blocks,
     F64Ops,
+    Unwound,
+    ExitMid,
+    EntryMid,
 }
 
 /// Protected mode's settings for lifting and for code generation, which have
@@ -2038,6 +2041,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let f = self.f;
         self.find_labels();
         self.count(Event::Entry, 1);
+        self.count(Event::EntryMid, i32::from(self.f.entry & 15 != 0));
         if f.protected {
             // Code can go round through functions without a loop in any.
             self.preempt_at(f.entry, 0);
@@ -2431,7 +2435,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.dead_code(t);
                 } else {
                     self.if_unlikely();
-                }                self.emit(W::LocalGet(t));
+                }                self.count(Event::Unwound, 1);
+                self.emit(W::LocalGet(t));
                 self.emit(W::Return);
                 self.emit(W::End);
                 if !f.protected {
@@ -2453,13 +2458,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 match self.m.direct_target(addr) {
                     Some(callee) => {
                         self.count(Event::DirectExit, 1);
+                        self.count(Event::ExitMid, i32::from(addr & 15 != 0));
                         self.emit(W::LocalGet(0));
                         self.call(callee, true);
                     }
                     None => {
                         self.count(Event::ExternalExit, 1);
                         self.code_const(addr);
-                        self.emit(W::Return);
+                        if exp::on(exp::EXIT) && !f.protected {
+                            let t = self.tmp_code();
+                            self.emit(W::LocalSet(t));
+                            self.call_lookup(t, true);
+                        } else {
+                            self.emit(W::Return);
+                        }
                     }
                 }
             }

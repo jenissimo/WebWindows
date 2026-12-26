@@ -401,11 +401,16 @@ pub(crate) fn plan_region(
             continue;
         }
         let alternate = b != entry && disc.functions.contains(&b);
+        let all = crate::exp::on(crate::exp::JOIN_ALL);
+        let limit = if crate::exp::on(crate::exp::JOIN | crate::exp::JOIN_ALL) {
+            usize::MAX
+        } else {
+            PROFILE_JOIN_LIMIT
+        };
         if alternate
-            && (!primary
-                || blocks.len() >= PROFILE_JOIN_LIMIT
+            && (blocks.len() >= limit
                 || disc.seed_kinds.get(&b) != Some(&SeedKind::Profile)
-                || joined.as_ref().is_some_and(|set| set.contains(&b)))
+                || !all && (!primary || joined.as_ref().is_some_and(|set| set.contains(&b))))
         {
             continue;
         }

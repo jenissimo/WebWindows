@@ -22,7 +22,16 @@ pub const TRAP: u32 = 1 << 7;
 /// The preemption check of a loop.
 pub const POLL: u32 = 1 << 8;
 
-const NAMES: [(&str, u32); 9] = [
+/// Not work done twice, but a cut removed: blocks where the profile saw code
+/// resume stay in the function around them however large it is.
+pub const JOIN: u32 = 1 << 9;
+/// The same for the functions made for such resume addresses.
+pub const JOIN_ALL: u32 = 1 << 10;
+/// Jumps to another module go through the table instead of unwinding every
+/// WebAssembly frame.
+pub const EXIT: u32 = 1 << 11;
+
+const NAMES: [(&str, u32); 12] = [
     ("state", STATE),
     ("wide", WIDE),
     ("stack", STACK),
@@ -32,6 +41,9 @@ const NAMES: [(&str, u32); 9] = [
     ("merge", MERGE),
     ("trap", TRAP),
     ("poll", POLL),
+    ("join", JOIN),
+    ("joinall", JOIN_ALL),
+    ("exit", EXIT),
 ];
 
 pub fn on(arm: u32) -> bool {
