@@ -512,7 +512,10 @@ impl<'a> Lifter<'a> {
                 let n: u8 = if dbl { 8 } else { 4 };
                 let mut p: Vec<(u8, u8)> = (0..n).map(|b| (1, b)).collect();
                 p.extend((n..16).map(|b| (0, b)));
-                let out = self.shuffle(d, r, bytes(&p));
+                let mut out = self.shuffle(d, r, bytes(&p));
+                if crate::exp::on(crate::exp::MERGE) {
+                    out = self.shuffle(out, r, bytes(&p));
+                }
                 self.vdst(i, out);
             }
             M::Cmpps | M::Cmppd | M::Cmpss | M::Cmpsd => {

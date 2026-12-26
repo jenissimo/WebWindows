@@ -94,8 +94,10 @@ pub mod cpu {
     /// A zero end means there is no pending invalidation.
     pub const SMC_FIRST_PAGE: u32 = 580;
     pub const SMC_END_PAGE: u32 = 584;
-    #[cfg(not(feature = "call-samples"))]
+    #[cfg(not(any(feature = "call-samples", feature = "event-counters")))]
     pub const SIZE: u32 = 640;
+    #[cfg(all(feature = "event-counters", not(feature = "call-samples")))]
+    pub const SIZE: u32 = 768;
     #[cfg(feature = "call-samples")]
     pub const CALL_SAMPLES: u32 = 640;
     #[cfg(feature = "call-samples")]
@@ -113,9 +115,9 @@ pub mod cpu {
     // Diagnostic x86 builds use the padding after the SMC range, and their
     // call samples the x64 extension, so the x64 emitter writes neither.
     #[cfg(feature = "event-counters")]
-    pub const EVENT_COUNTERS: u32 = SMC_END_PAGE + 4;
+    pub const EVENT_COUNTERS: u32 = 640;
     #[cfg(feature = "event-counters")]
-    pub const EVENT_COUNT: u32 = 13;
+    pub const EVENT_COUNT: u32 = 26;
     #[cfg(feature = "event-counters")]
     const _: () = assert!(EVENT_COUNTERS + EVENT_COUNT * 4 <= SIZE);
 
@@ -148,7 +150,7 @@ pub mod cpu64 {
     /// rdi, r8..r15), 8 bytes each.
     pub const GPR: u32 = 640;
     // x87 and MMX code writes the exact-integer registers in both modes.
-    #[cfg(not(feature = "call-samples"))]
+    #[cfg(not(any(feature = "call-samples", feature = "event-counters")))]
     const _: () = assert!(GPR >= super::cpu::SIZE);
     /// Lazy flag result and operands, 8 bytes each.
     pub const FR: u32 = 768;

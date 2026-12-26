@@ -25,6 +25,7 @@ use crate::abi::{
     self, addr::NULL_LIMIT, cpu, cpu64, fault, imports, native_layout, page_tlb, store_map,
 };
 use crate::discover::CodeSource;
+use crate::exp;
 use crate::flags::{self, E};
 use crate::ir::*;
 use crate::opt::cfg::{Cfg, UNREACHED};
@@ -57,6 +58,19 @@ enum Event {
     FlagStore,
     Fault,
     PreemptPoll,
+    Insns,
+    Loads,
+    StackLoads,
+    Stores,
+    StackStores,
+    Merges,
+    WideStore,
+    WideLoad,
+    Traps,
+    Ops,
+    VecOps,
+    Blocks,
+    F64Ops,
 }
 
 /// Protected mode's settings for lifting and for code generation, which have
@@ -265,6 +279,7 @@ impl Needs {
                 Term::Native(n) => needs.native((*n, 0)),
                 Term::NativeTry { name, args, .. } => needs.native((*name, args.len())),
                 Term::Fault { code, .. } => needs.port_out32 |= *code == fault::PORT_OUT32,
+                Term::Call { .. } if exp::on(exp::CALL) => needs.helper(Helper::Nop),
                 _ => {}
             }
             for (i, inst) in b.insts.iter().enumerate() {
@@ -1221,6 +1236,8 @@ struct FnGen<'g, 'a> {
     tmp_i32: u32,
     /// The thread's call depth before a call (see `call_depth_enter`).
     depth_local: u32,
+    /// Measurement only (`exp`).
+    exp_tmp: u32,
     /// Labels open at the current point of the body (blocks, loops, ifs).
     open_labels: u32,
     /// The faulting instruction's address, for the shared fault blocks.
@@ -1296,6 +1313,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             in_fault: false,
             tmp_i32: 0,
             depth_local: 0,
+            exp_tmp: 0,
             open_labels: 0,
             fault_eip: 0,
             tmp_map: 0,
@@ -1328,6 +1346,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         g.tmp_i32 = g.new_local(ValType::I32);
         if occurs.calls {
             g.depth_local = g.new_local(ValType::I32);
+        }
+        if exp::on(!0) {
+            g.exp_tmp = g.new_local(ValType::I32);
         }
         g.fault_eip = g.new_local(m.code_type());
         g.tmp_map = g.new_local(ValType::I32);
@@ -1588,7 +1609,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     // ---- State write-back ----------------------------------------------------
 
     fn sync(&mut self, mask: StateMask) {
-        let (mut stores, mut flags) = (0, 0);
+        let (mut stores, mut flags, mut wide) = (0, 0, 0);
         for v in state_vregs(mask) {
             if self.local_of(v) == UNASSIGNED {
                 continue;
@@ -1602,6 +1623,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
             }
             let (off, ty) = self.f.state_home(v).unwrap();
+            wide += i32::from(ty != Ty::I32);
             self.emit(W::LocalGet(0));
             self.get(v);
             match (ty, state_home_size(v, self.f.mode)) {
@@ -1611,13 +1633,37 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 (_, 1) => self.emit(W::I32Store8(memarg(off, 0))),
                 _ => self.emit(W::I32Store(memarg(off, 2))),
             }
+            if !self.in_fault {
+                self.state_again(off, ty, state_home_size(v, self.f.mode));
+            }
         }
         self.count(Event::StateStore, stores);
         self.count(Event::FlagStore, flags);
+        self.count(Event::WideStore, wide);
     }
 
-    fn reload(&mut self, mask: StateMask) {
-        let mut loads = 0;
+    /// Measurement: a value just written back goes through memory once more.
+    fn state_again(&mut self, off: u32, ty: Ty, size: u32) {
+        let word = ty == Ty::I32 && size == 4;
+        if word && exp::on(exp::STATE) {
+            self.emit(W::LocalGet(0));
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(off, 2)));
+            self.emit(W::I32Store(memarg(off, 2)));
+        } else if ty == Ty::V128 && exp::on(exp::WIDE) {
+            self.emit(W::LocalGet(0));
+            self.emit(W::LocalGet(0));
+            self.emit(W::V128Load(memarg(off, 4)));
+            self.emit(W::V128Store(memarg(off, 4)));
+        } else if ty == Ty::I64 && exp::on(exp::WIDE) {
+            self.emit(W::LocalGet(0));
+            self.emit(W::LocalGet(0));
+            self.emit(W::I64Load(memarg(off, 3)));
+            self.emit(W::I64Store(memarg(off, 3)));
+        }
+    }
+
+    fn reload(&mut self, mask: StateMask) {        let (mut loads, mut wide) = (0, 0);
         for v in state_vregs(mask) {
             if self.local_of(v) == UNASSIGNED {
                 continue;
@@ -1636,8 +1682,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             self.set(v);
             loads += 1;
+            wide += i32::from(ty != Ty::I32);
         }
         self.count(Event::StateLoad, loads);
+        self.count(Event::WideLoad, wide);
     }
 
     fn code64(&self) -> bool {
@@ -1906,8 +1954,54 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
     }
 
-    fn call_lookup(&mut self, t: u32, tail: bool) {
-        if tail {
+    /// Measurement: what a call does around the callee's own code, again.
+    fn call_again(&mut self, ret: u32) {
+        let d = self.exp_tmp;
+        self.emit(W::LocalGet(0));
+        self.emit(W::I32Load(memarg(cpu::CALL_DEPTH, 2)));
+        self.emit(W::LocalTee(d));
+        self.emit(W::I32Const(0x7fff_fff0));
+        self.emit(W::I32GeU);
+        self.if_unlikely();
+        self.code_const(u64::from(ret));
+        self.emit(W::Return);
+        self.emit(W::End);
+        self.emit(W::LocalGet(0));
+        self.emit(W::LocalGet(d));
+        self.emit(W::I32Const(1));
+        self.emit(W::I32Add);
+        self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
+        self.emit(W::I32Const(ret as i32));
+        self.call_helper(Helper::Nop);
+        self.emit(W::LocalSet(d));
+        self.call_depth_leave();
+        self.emit(W::LocalGet(d));
+        self.emit(W::I32Const(ret as i32));
+        self.emit(W::I32Ne);
+        self.if_unlikely();
+        self.emit(W::LocalGet(d));
+        self.emit(W::Return);
+        self.emit(W::End);
+    }
+
+    /// Measurement: code that never runs, on the path of the code around it.
+    fn dead_code(&mut self, t: u32) {
+        self.emit(W::LocalGet(t));
+        self.emit(W::I32Const(0x7fff_fff3));
+        self.emit(W::I32Eq);
+        self.emit(W::If(BlockType::Empty));
+        for k in 0..24 {
+            self.emit(W::LocalGet(0));
+            self.emit(W::LocalGet(t));
+            self.emit(W::I32Store(memarg(cpu::gpr(k % 8), 2)));
+            self.emit(W::LocalGet(0));
+            self.emit(W::LocalGet(t));
+            self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
+        }
+        self.emit(W::End);
+    }
+
+    fn call_lookup(&mut self, t: u32, tail: bool) {        if tail {
             self.count(Event::TailLookup, 1);
         }
         self.residue.lookups += 1;
@@ -1916,6 +2010,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.store_eip();
         self.emit(W::LocalGet(0));
         self.lookup_index(t);
+        if exp::on(exp::LOOKUP) {
+            // The index is small: its top bit is clear.
+            self.emit(W::I32Const(31));
+            self.emit(W::I32ShrU);
+            self.emit(W::LocalGet(t));
+            self.emit(W::I32Or);
+            self.emit(W::LocalSet(self.exp_tmp));
+            self.lookup_index(self.exp_tmp);
+        }
         if tail {
             self.emit(W::ReturnCallIndirect {
                 type_index: T_FN,
@@ -2103,8 +2206,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::LocalGet(0));
             self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
             self.emit(W::I32GeU);
-        }
-        self.if_unlikely();
+            if exp::on(exp::POLL) {
+                self.emit(W::GlobalGet(G_TICK));
+                self.emit(W::I32Load(memarg(0, 2)));
+                self.emit(W::LocalGet(0));
+                self.emit(W::I32Load(memarg(cpu::PREEMPT_AT, 2)));
+                self.emit(W::I32GeU);
+                self.emit(W::I32And);
+            }
+        }        self.if_unlikely();
         self.sync(dirty);
         self.emit(W::LocalGet(0));
         self.code_const(resume);
@@ -2309,12 +2419,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 // Continue inline only if the callee returned to us.
                 let t = self.tmp_code();
                 self.emit(W::LocalSet(t));
+                if exp::on(exp::CALL) {
+                    self.call_again(ret as u32);
+                }
                 self.call_depth_leave();
                 self.emit(W::LocalGet(t));
                 self.code_const(ret);
                 self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
-                self.if_unlikely();
-                self.emit(W::LocalGet(t));
+                if exp::on(exp::FAT) {
+                    self.emit(W::If(BlockType::Empty));
+                    self.dead_code(t);
+                } else {
+                    self.if_unlikely();
+                }                self.emit(W::LocalGet(t));
                 self.emit(W::Return);
                 self.emit(W::End);
                 if !f.protected {
@@ -2427,14 +2544,48 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     // ---- Instructions ----------------------------------------------------------
 
-    fn block_body(&mut self, b: BlockId) {
-        let f = self.f;
+    /// Measurement: what is left of a block after the optimizer.
+    #[cfg(feature = "event-counters")]
+    fn count_block(&mut self, blk: &Block) {
+        let mut eips: Vec<u64> = blk.insts.iter().map(|i| i.eip).collect();
+        eips.sort_unstable();
+        eips.dedup();
+        let (mut n, mut single, mut double) = ([0; 7], [0u8; 16], [0u8; 16]);
+        for b in 0..16u8 {
+            single[b as usize] = if b < 4 { 16 + b } else { b };
+            double[b as usize] = if b < 8 { 16 + b } else { b };
+        }
+        for i in &blk.insts {
+            match &i.op {
+                Op::Load { addr, mem } => n[self.is_stack(*addr, mem) as usize] += 1,
+                Op::Store { addr, mem, .. } => n[2 + self.is_stack(*addr, mem) as usize] += 1,
+                Op::Vec(VecOp::Shuffle(m), _) if *m == single || *m == double => n[4] += 1,
+                Op::Vec(..) => n[5] += 1,
+                _ if i.dst.is_some_and(|d| self.f.ty(d) == Ty::F64) => n[6] += 1,
+                _ => {}
+            }
+        }
+        self.count(Event::Blocks, 1);
+        self.count(Event::Insns, eips.len() as i32);
+        self.count(Event::Ops, blk.insts.len() as i32);
+        self.count(Event::Loads, n[0]);
+        self.count(Event::StackLoads, n[1]);
+        self.count(Event::Stores, n[2]);
+        self.count(Event::StackStores, n[3]);
+        self.count(Event::Merges, n[4]);
+        self.count(Event::VecOps, n[5]);
+        self.count(Event::F64Ops, n[6]);
+    }
+
+    fn block_body(&mut self, b: BlockId) {        let f = self.f;
         let blk = &f.blocks[b as usize];
         // Dirty state before the current instruction.
         let mut dirty = self.a.dirty_in(b);
         self.now += 1;
         self.block_start = self.now;
         self.cur_block = b;
+        #[cfg(feature = "event-counters")]
+        self.count_block(blk);
         if self.smc_record {
             self.t.store_spans.read(blk, &self.t.regs.vregs);
         }
@@ -3491,6 +3642,18 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalGet(la));
         self.emit(W::I32Const(off.wrapping_sub(NULL_LIMIT) as i32));
         self.emit(W::I32Add);
+        self.count(Event::Traps, 1);
+        if exp::on(exp::TRAP) {
+            let t = self.exp_tmp;
+            self.emit(W::LocalTee(t));
+            self.emit(W::I32Const(1));
+            self.emit(W::I32Shl);
+            self.emit(W::LocalGet(t));
+            self.emit(W::I32Sub);
+        }    }
+
+    fn is_stack(&self, addr: V, mem: &Mem) -> bool {
+        mem.space == Space::Trusted && self.const_of(addr).is_none()
     }
 
     fn needs_check(&self, mem: &Mem) -> bool {
@@ -3555,7 +3718,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.get(val);
             self.covered_trap_site(addr, mem, eip, true);
             self.emit(store_instr(vty, mem, mem.atomic));
-        }
+            if exp::on(exp::STACK) && self.is_stack(addr, mem) && mem.size >= 4 && !mem.atomic {
+                self.emit(W::LocalGet(la));
+                self.emit(W::LocalGet(la));
+                self.emit(load_instr(vty, mem, false));
+                self.emit(store_instr(vty, mem, false));
+            }        }
     }
 
     /// Emits `inst`; with `keep`, its value stays on the stack instead of
@@ -4840,8 +5008,21 @@ fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Func
             out.push(W::End);
             out.push(W::LocalGet(1));
         }
-        _ => crate::fpu_helpers::gen(h, &mut out, &mut locals),
-    }
+        Helper::Nop => {
+            // Too large to be inlined; only the last line ever runs.
+            out.push(W::LocalGet(0));
+            out.push(W::I32Const(0x7fff_fff3));
+            out.push(W::I32Eq);
+            out.push(W::If(BlockType::Empty));
+            for k in 0..200 {
+                out.push(W::LocalGet(0));
+                out.push(W::LocalGet(0));
+                out.push(W::I32Store(memarg(4096 + 4 * k, 2)));
+            }
+            out.push(W::End);
+            out.push(W::LocalGet(0));
+        }
+        _ => crate::fpu_helpers::gen(h, &mut out, &mut locals),    }
     out.push(W::End);
     let mut f = wasm_encoder::Function::new_with_locals_types(locals);
     for i in &out {

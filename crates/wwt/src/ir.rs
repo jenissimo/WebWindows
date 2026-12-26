@@ -525,6 +525,8 @@ pub enum Helper {
     BcdToBin,
     /// (value) -> its 16 low decimal digits, packed BCD.
     BinToBcd,
+    /// Measurement (`exp::CALL`): (x) -> x.
+    Nop,
 }
 
 impl Helper {
@@ -542,6 +544,7 @@ impl Helper {
             DivU128 => (&[I64, I64, I64], I64),
             Tsc => (&[I64], I64),
             BcdToBin | BinToBcd => (&[I64], I64),
+            Nop => (&[I32], I32),
         }
     }
 }

@@ -16,6 +16,7 @@ pub mod addr;
 pub mod builtin;
 pub mod codegen;
 pub mod discover;
+pub mod exp;
 pub mod flags;
 pub mod fpu;
 mod fpu_helpers;
