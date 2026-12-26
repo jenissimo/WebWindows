@@ -305,6 +305,11 @@ pub mod addr {
     pub const YIELD: u32 = 0xFFFF_FFE0;
     /// The yield address of 64-bit code, next to `STOP64`.
     pub const YIELD64: u64 = STOP64 + 0x20;
+    /// Whether `a` is one of these: there is no code, so only returning it
+    /// gets a program there.
+    pub const fn is_for_dispatcher(a: u64) -> bool {
+        a == STOP as u64 || a == YIELD as u64 || a == STOP64 || a == YIELD64
+    }
 }
 
 /// The store map (import `store_map`): one byte per 4 KB page of the 4 GB

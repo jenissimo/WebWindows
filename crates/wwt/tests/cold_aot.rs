@@ -130,15 +130,18 @@ fn profile_continuations_keep_external_entries_without_copying_every_suffix() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/binaries/hello.exe");
     let meta = image_meta(&PeFile::parse(std::fs::read(path).unwrap()).unwrap());
     let base = meta.image_base + 0x1000;
+    // 100 times `inc eax`; `inc ecx`; ret. The profile has all addresses but
+    // the last two.
     let src = FlatCode {
         base,
-        bytes: vec![0x40, 0x41, 0x42, 0x43, 0xc3],
+        bytes: [&[0x40; 100][..], &[0x41, 0xc3]].concat(),
     };
     let mut d = Discovery::new();
     d.add_function_seed(base, SeedKind::Entry);
-    d.add_function_seed(base + 1, SeedKind::Profile);
-    d.add_function_seed(base + 2, SeedKind::Profile);
-    d.add_function_seed(base + 3, SeedKind::Export);
+    for label in 1..100 {
+        d.add_function_seed(base + label, SeedKind::Profile);
+    }
+    d.add_function_seed(base + 100, SeedKind::Export);
     d.explore(&src);
     let mut cfg = Config::default();
     cfg.prove_flags_abi = true;
@@ -153,7 +156,7 @@ fn profile_continuations_keep_external_entries_without_copying_every_suffix() {
         &Default::default(),
     )
     .unwrap();
-    assert_eq!(out.entries, [base, base + 1, base + 2, base + 3]);
+    assert!(out.entries.iter().copied().eq(base..=base + 100));
     let exits = |i: usize| {
         out.ir[i]
             .blocks
@@ -164,8 +167,16 @@ fn profile_continuations_keep_external_entries_without_copying_every_suffix() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(exits(0), [base + 3]);
+    assert_eq!(exits(0), [base + 100]);
+    assert_eq!(
+        out.ir[0]
+            .blocks
+            .iter()
+            .filter(|b| b.addr < base + 100)
+            .count(),
+        100
+    );
     assert_eq!(exits(1), [base + 2]);
-    assert_eq!(exits(2), [base + 3]);
-    assert!(exits(3).is_empty());
+    assert_eq!(exits(99), [base + 100]);
+    assert!(exits(100).is_empty());
 }

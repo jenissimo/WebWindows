@@ -323,9 +323,6 @@ fn cc_of(c: ConditionCode) -> Cc {
 /// Functions with more blocks keep x87 values local to each block.
 const X87_CARRY_MAX_BLOCKS: usize = 64;
 
-/// Stop admitting alternate entries once a region is already large.
-const PROFILE_JOIN_LIMIT: usize = 64;
-
 /// Lifts the function starting at `entry`.
 pub fn lift_function(
     src: &dyn CodeSource,
@@ -385,9 +382,10 @@ pub(crate) fn plan_region(
         .filter(|set| !set.is_empty() && !set.contains(&entry));
     // Collect the function's x86 blocks: everything reachable from the entry
     // through jumps, branches and call continuations. A profile records
-    // resume PCs as well as calls. Keep those labels in one enclosing body
-    // while still compiling each as a separate external entry. A joined
-    // label cannot start another chain of overlapping copies.
+    // resume PCs as well as calls. Keep those labels in one enclosing body,
+    // however large: ending it there would cut its loops. Each is still
+    // compiled as a separate external entry, which ends at the next one, or
+    // all of them would hold overlapping copies of the rest of the body.
     let mut blocks: Vec<u64> = vec![];
     let mut predecessors: Vec<u32> = vec![];
     let mut index = IntMap::<u64, u32>::default();
@@ -406,7 +404,6 @@ pub(crate) fn plan_region(
         let alternate = b != entry && disc.functions.contains(&b);
         if alternate
             && (!primary
-                || blocks.len() >= PROFILE_JOIN_LIMIT
                 || disc.seed_kinds.get(&b) != Some(&SeedKind::Profile)
                 || joined.as_ref().is_some_and(|set| set.contains(&b)))
         {

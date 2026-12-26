@@ -1,0 +1,815 @@
+//! Code that leaves a function other than by a call and a return: jumps to
+//! another module, and threads that go on in the middle of a function after
+//! their WebAssembly frames are gone (a slice that ended, an exception,
+//! `longjmp`, code that was written).
+//!
+//! The machine translates what it has no translation of and remembers the
+//! address, as a browser does for the next start. Every program runs once
+//! like that and once with those addresses as the profile.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use anyhow::{anyhow, Result};
+use wasmtime::{
+    Caller, Config as EngineConfig, Engine, Extern, Func, Global, GlobalType, Instance,
+    MemoryTypeBuilder, Module, Mutability, Ref, RefType, SharedMemory, Store, Table, TableType,
+    Val, ValType,
+};
+use wwt::abi::{addr, cpu, fault, store_map};
+use wwt::discover::{Discovery, FlatCode, SeedKind};
+use wwt::ir::Term;
+use wwt::pe::PeFile;
+use wwt::translate::{
+    image_meta, translate_discovered, translate_region_with_known, ImageMeta, Translation,
+};
+use wwt::Config;
+use wwt_testkit::layout::*;
+
+/// Three images, and code outside them that the program may write.
+const A: u32 = 0x0040_1000;
+const B: u32 = 0x0041_1000;
+const C: u32 = 0x0042_1000;
+const WRITABLE: u32 = 0x0050_0000;
+const DATA: u32 = 0x0060_0000;
+/// The stacks of two threads.
+const STACKS: [u32; 2] = [0x0070_0000, 0x0071_0000];
+const CPUS: [u32; 2] = [CPU, CPU + 0x1000];
+
+const EAX: u32 = 0;
+const ESP: u32 = 4;
+
+/// Second levels of the lookup, one for each page with translations.
+const L2: u32 = PAGE_TLB + 0x10_0000;
+const L2_TABLES: u32 = 128;
+const SLOTS: u32 = 4096;
+
+/// Machine code with calls and jumps to absolute addresses.
+struct Code {
+    base: u32,
+    bytes: Vec<u8>,
+}
+
+impl Code {
+    fn at(base: u32) -> Code {
+        Code {
+            base,
+            bytes: vec![],
+        }
+    }
+
+    fn here(&self) -> u32 {
+        self.base + self.bytes.len() as u32
+    }
+
+    fn raw(mut self, bytes: &[u8]) -> Code {
+        self.bytes.extend(bytes);
+        self
+    }
+
+    fn word(self, v: u32) -> Code {
+        self.raw(&v.to_le_bytes())
+    }
+
+    fn relative(self, opcode: &[u8], to: u32) -> Code {
+        let code = self.raw(opcode);
+        let next = code.here() + 4;
+        code.word(to.wrapping_sub(next))
+    }
+
+    fn call(self, to: u32) -> Code {
+        self.relative(&[0xe8], to)
+    }
+
+    fn jmp(self, to: u32) -> Code {
+        self.relative(&[0xe9], to)
+    }
+
+    fn jnz(self, to: u32) -> Code {
+        self.relative(&[0x0f, 0x85], to)
+    }
+
+    /// Goes on at `base + offset`.
+    fn org(mut self, offset: u32) -> Code {
+        assert!(self.bytes.len() <= offset as usize);
+        self.bytes.resize(offset as usize, 0xcc);
+        self
+    }
+}
+
+/// What the imports of the modules work with.
+struct Host {
+    memory: SharedMemory,
+    /// The polls after which a slice ends.
+    slice: Option<u32>,
+    polls: u32,
+    /// Where the thread whose slice ended goes on.
+    resume: u32,
+    /// Where an exception goes on, and with which stack pointer.
+    handler: Option<(u32, u32)>,
+    exceptions: u32,
+    /// Times code left because code was written.
+    dropped: u32,
+}
+
+fn read(m: &SharedMemory, address: u32) -> u32 {
+    let cells = &m.data()[address as usize..][..4];
+    let bytes: Vec<u8> = cells.iter().map(|b| unsafe { *b.get() }).collect();
+    u32::from_le_bytes(bytes.try_into().unwrap())
+}
+
+fn write(m: &SharedMemory, address: u32, bytes: &[u8]) {
+    let cells = &m.data()[address as usize..][..bytes.len()];
+    for (cell, &b) in cells.iter().zip(bytes) {
+        unsafe { *cell.get() = b }
+    }
+}
+
+fn poke(m: &SharedMemory, address: u32, v: u32) {
+    write(m, address, &v.to_le_bytes());
+}
+
+impl Host {
+    /// Forgets the translations of the pages that were written. Returns
+    /// whether there were any.
+    fn look_at_writes(&mut self, cpu_ptr: u32) -> bool {
+        let m = &self.memory;
+        let pages = |first: u32, end: u32| first..end.max(first);
+        let noted = pages(
+            read(m, cpu_ptr + cpu::SMC_FIRST_PAGE),
+            read(m, cpu_ptr + cpu::SMC_END_PAGE),
+        );
+        let byte = |page: u32| read(m, STORE_MAP + page) as u8;
+        let marked = (A >> 12..DATA >> 12).filter(|&p| byte(p) & store_map::WRITTEN != 0);
+        let written: BTreeSet<u32> = noted.chain(marked).collect();
+        for &page in &written {
+            poke(m, L1 + page * 4, ZERO_L2);
+            let kept = byte(page) & !(store_map::WRITTEN | store_map::CODE);
+            write(m, STORE_MAP + page, &[kept]);
+        }
+        for field in [cpu::SMC_FIRST_PAGE, cpu::SMC_END_PAGE, cpu::SMC_WRITTEN] {
+            poke(m, cpu_ptr + field, 0);
+        }
+        self.dropped += !written.is_empty() as u32;
+        !written.is_empty()
+    }
+}
+
+struct Machine {
+    engine: Engine,
+    memory: SharedMemory,
+    store: Store<Host>,
+    table: Table,
+    slots: u32,
+    tables: u32,
+    /// The entries of all translations, and the code outside the images.
+    known: BTreeSet<u64>,
+    code: Vec<(FlatCode, Config)>,
+    /// Addresses that had no translation.
+    missed: Vec<u32>,
+    /// Times the dispatcher called a function.
+    entered: u32,
+    images: Vec<Translation>,
+}
+
+/// An image to translate before the program starts.
+struct Image {
+    code: Code,
+    functions: Vec<u32>,
+}
+
+fn meta() -> ImageMeta {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/binaries/hello.exe");
+    image_meta(&PeFile::parse(std::fs::read(path).unwrap()).unwrap())
+}
+
+/// For the images, before the program starts and at run time.
+fn image_config(whole: bool, parallel: bool) -> Config {
+    let cfg = if whole {
+        Config::default()
+    } else {
+        Config::fast()
+    };
+    let mut cfg = cfg.with_atomics(parallel);
+    (cfg.prove_flags_abi, cfg.keep_ir) = (whole, whole);
+    cfg.lift.define_all_flags = whole;
+    (cfg.lift.smc_checks, cfg.codegen.smc_checks) = (true, true);
+    (cfg.lift.smc_record, cfg.codegen.smc_record) = (true, true);
+    cfg
+}
+
+/// For code translated at run time, which the program may write.
+fn writable_config(parallel: bool) -> Config {
+    let mut cfg = Config::fast().with_atomics(parallel);
+    (cfg.lift.smc_checks, cfg.codegen.smc_checks) = (true, true);
+    (cfg.lift.smc_deopt, cfg.codegen.smc_deopt) = (true, true);
+    cfg
+}
+
+impl Machine {
+    fn new(images: &[Image], writable: Option<Code>, profile: &[u32], parallel: bool) -> Machine {
+        let mut engine = EngineConfig::new();
+        engine.wasm_threads(true).wasm_tail_call(true);
+        engine.wasm_simd(true).wasm_bulk_memory(true);
+        let engine = Engine::new(&engine).unwrap();
+        let pages = (L2 + L2_TABLES * 0x4000).div_ceil(65536) as u64;
+        let ty = MemoryTypeBuilder::new()
+            .min(pages)
+            .max(Some(pages))
+            .shared(true)
+            .build()
+            .unwrap();
+        let memory = SharedMemory::new(&engine, ty).unwrap();
+        let host = Host {
+            memory: memory.clone(),
+            slice: None,
+            polls: 0,
+            resume: 0,
+            handler: None,
+            exceptions: 0,
+            dropped: 0,
+        };
+        let mut store = Store::new(&engine, host);
+        let ty = TableType::new(RefType::FUNCREF, SLOTS, None);
+        let table = Table::new(&mut store, ty, Ref::Func(None)).unwrap();
+        // The dispatcher below translates what the lookup does not know.
+        let m = memory.clone();
+        let miss = Func::wrap(&mut store, move |cpu_ptr: i32| -> i32 {
+            read(&m, cpu_ptr as u32 + cpu::EIP) as i32
+        });
+        table.set(&mut store, 0, Ref::Func(Some(miss))).unwrap();
+        for page in 0..1u32 << 20 {
+            poke(&memory, L1 + page * 4, ZERO_L2);
+        }
+        for cpu_ptr in CPUS {
+            poke(&memory, cpu_ptr + cpu::PREEMPT_AT, u32::MAX);
+            poke(&memory, cpu_ptr + cpu::EFLAGS_SYS, 0x200);
+        }
+        let mut machine = Machine {
+            engine,
+            memory,
+            store,
+            table,
+            slots: 1,
+            tables: 0,
+            known: BTreeSet::new(),
+            code: vec![],
+            missed: vec![],
+            entered: 0,
+            images: vec![],
+        };
+        let cfg = image_config(true, parallel);
+        for Image { code, functions } in images {
+            let src = FlatCode {
+                base: code.base as u64,
+                bytes: code.bytes.clone(),
+            };
+            write(&machine.memory, code.base, &code.bytes);
+            let mut d = Discovery::new();
+            for &f in functions {
+                d.add_function_seed(f as u64, SeedKind::Export);
+            }
+            for &p in profile
+                .iter()
+                .filter(|&&p| (code.base..code.here()).contains(&p))
+            {
+                d.add_function_seed(p as u64, SeedKind::Profile);
+            }
+            d.explore(&src);
+            let (names, tried) = (Default::default(), Default::default());
+            let translation =
+                translate_discovered(&src, &mut d, &cfg, Some(&meta()), &names, &tried).unwrap();
+            assert!(translation.report.unsupported.is_empty());
+            machine.install(&translation);
+            machine.images.push(translation);
+            machine.code.push((src, image_config(false, parallel)));
+        }
+        if let Some(code) = writable {
+            write(&machine.memory, code.base, &code.bytes);
+            for cpu_ptr in CPUS {
+                poke(&machine.memory, cpu_ptr + cpu::CODE_WRITABLE, 1);
+            }
+            let src = FlatCode {
+                base: code.base as u64,
+                bytes: code.bytes,
+            };
+            machine.code.push((src, writable_config(parallel)));
+        }
+        machine
+    }
+
+    fn import(&mut self, name: &str) -> Result<Extern> {
+        let store = &mut self.store;
+        let mut global = |v: u32| {
+            let ty = GlobalType::new(ValType::I32, Mutability::Const);
+            Global::new(&mut *store, ty, Val::I32(v as i32))
+        };
+        Ok(match name {
+            "memory" => self.memory.clone().into(),
+            "table" => self.table.into(),
+            "table_base" => global(self.slots)?.into(),
+            "lookup_l1" => global(L1)?.into(),
+            "guest_limit" => global(NATIVE_BASE - 16)?.into(),
+            "store_map" => global(STORE_MAP)?.into(),
+            // Time stands still, after every deadline a test sets.
+            "zero_l2" | "tick" => global(ZERO_L2)?.into(),
+            "fault" => Func::wrap(store, on_fault).into(),
+            "preempt" => Func::wrap(store, on_preempt).into(),
+            "math" => Func::wrap(store, |_: i32, _: f64, _: f64| 0.0).into(),
+            "sin" | "cos" => Func::wrap(store, |_: f64| 0.0).into(),
+            other => return Err(anyhow!("unexpected import {other}")),
+        })
+    }
+
+    /// Adds a module and has the lookup find its functions.
+    fn install(&mut self, translation: &Translation) {
+        let module = Module::new(&self.engine, &translation.wasm).unwrap();
+        let names: Vec<String> = module.imports().map(|i| i.name().to_string()).collect();
+        let imports: Vec<Extern> = names.iter().map(|n| self.import(n).unwrap()).collect();
+        Instance::new(&mut self.store, &module, &imports).unwrap();
+        for &entry in &translation.entries {
+            let (page, slot) = (entry as u32 >> 12, self.slots);
+            self.slots += 1;
+            assert!(self.slots < SLOTS);
+            let mut table = read(&self.memory, L1 + page * 4);
+            if table == ZERO_L2 {
+                assert!(self.tables < L2_TABLES);
+                table = L2 + self.tables * 0x4000;
+                self.tables += 1;
+                write(&self.memory, table, &[0; 0x4000]);
+                poke(&self.memory, L1 + page * 4, table);
+            }
+            poke(&self.memory, table + (entry as u32 & 0xfff) * 4, slot);
+            let map = STORE_MAP + page;
+            let byte = read(&self.memory, map) as u8 | store_map::CODE;
+            write(&self.memory, map, &[byte]);
+            self.known.insert(entry);
+        }
+    }
+
+    fn lookup(&self, eip: u32) -> u32 {
+        let table = read(&self.memory, L1 + (eip >> 12) * 4);
+        read(&self.memory, table + (eip & 0xfff) * 4)
+    }
+
+    fn translate(&mut self, eip: u32) {
+        self.missed.push(eip);
+        let known: Vec<u64> = self.known.iter().copied().collect();
+        let known: Vec<u64> = known
+            .into_iter()
+            .filter(|&k| self.lookup(k as u32) != 0)
+            .collect();
+        let (src, cfg) = self
+            .code
+            .iter()
+            .find(|(src, _)| (src.base..src.base + src.bytes.len() as u64).contains(&(eip as u64)))
+            .unwrap_or_else(|| panic!("no code at {eip:#x}"));
+        let m = &self.memory;
+        let bytes = (0..src.bytes.len() as u32).map(|i| read(m, src.base as u32 + i) as u8);
+        let now = FlatCode {
+            base: src.base,
+            bytes: bytes.collect(),
+        };
+        let translation = translate_region_with_known(&now, &[eip as u64], &known, cfg).unwrap();
+        self.install(&translation);
+        assert_ne!(self.lookup(eip), 0, "{eip:#x} is still unknown");
+    }
+
+    /// Runs a thread from `eip` until it returns from its first function or
+    /// its slice ends, and returns where it went.
+    fn run(&mut self, thread: usize, mut eip: u32) -> u32 {
+        while eip != addr::STOP && eip != addr::YIELD {
+            if self.lookup(eip) == 0 {
+                self.translate(eip);
+            }
+            let slot = self.lookup(eip) as u64;
+            let f = self.table.get(&mut self.store, slot);
+            let f = *f.unwrap().as_func().flatten().unwrap();
+            let f = f.typed::<i32, i32>(&self.store).unwrap();
+            poke(&self.memory, CPUS[thread] + cpu::EIP, eip);
+            eip = f.call(&mut self.store, CPUS[thread] as i32).unwrap() as u32;
+            self.entered += 1;
+        }
+        eip
+    }
+
+    /// Has the thread call `f(argument)`.
+    fn start(&mut self, thread: usize, argument: u32) {
+        let esp = STACKS[thread];
+        poke(&self.memory, esp, addr::STOP);
+        poke(&self.memory, esp + 4, argument);
+        poke(&self.memory, CPUS[thread] + cpu::gpr(ESP), esp);
+    }
+
+    fn eax(&self, thread: usize) -> u32 {
+        read(&self.memory, CPUS[thread] + cpu::gpr(EAX))
+    }
+
+    fn returned(&self, thread: usize) -> bool {
+        let at = |field| read(&self.memory, CPUS[thread] + field);
+        at(cpu::gpr(ESP)) == STACKS[thread] + 4 && at(cpu::CALL_DEPTH) == 0
+    }
+
+    /// Runs `f(argument)` to its end.
+    fn call(&mut self, f: u32, argument: u32) -> u32 {
+        self.start(0, argument);
+        assert_eq!(self.run(0, f), addr::STOP);
+        assert!(self.returned(0), "the stack or the depth is off");
+        self.eax(0)
+    }
+
+    /// The addresses for which functions of image `i` leave it.
+    fn exits(&self, i: usize) -> BTreeSet<u32> {
+        let blocks = self.images[i].ir.iter().flat_map(|f| &f.blocks);
+        let exits = blocks.filter_map(|b| match b.term {
+            Term::Exit(to) => Some(to as u32),
+            _ => None,
+        });
+        exits.collect()
+    }
+}
+
+fn on_preempt(mut caller: Caller<'_, Host>, _: i32, eip: i32) -> i32 {
+    let host = caller.data_mut();
+    host.polls += 1;
+    match host.slice {
+        Some(slice) if host.polls >= slice => {
+            (host.polls, host.resume) = (0, eip as u32);
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn on_fault(
+    mut caller: Caller<'_, Host>,
+    cpu_ptr: i32,
+    code: i32,
+    eip: i32,
+    _: i32,
+) -> Result<i32> {
+    let (host, cpu_ptr) = (caller.data_mut(), cpu_ptr as u32);
+    if code as u32 == fault::SMC_RESUME {
+        let written = host.look_at_writes(cpu_ptr);
+        return Ok(if written { eip } else { 0 });
+    }
+    let Some((handler, esp)) = host.handler else {
+        return Err(anyhow!("fault {code:#x} at {eip:#x}"));
+    };
+    host.exceptions += 1;
+    poke(&host.memory, cpu_ptr + cpu::gpr(ESP), esp);
+    Ok(handler as i32)
+}
+
+/// Runs `test` with an empty profile, and with the addresses that had no
+/// translation then as the profile, for one and for more processors.
+fn twice(
+    images: impl Fn() -> Vec<Image>,
+    writable: impl Fn() -> Option<Code>,
+    test: impl Fn(&mut Machine),
+) {
+    for parallel in [false, true] {
+        let mut first = Machine::new(&images(), writable(), &[], parallel);
+        test(&mut first);
+        let mut second = Machine::new(&images(), writable(), &first.missed, parallel);
+        test(&mut second);
+        let in_images = |&&eip: &&u32| eip < WRITABLE;
+        let missed: Vec<_> = second.missed.iter().filter(in_images).collect();
+        assert!(missed.is_empty(), "not in the images: {missed:x?}");
+    }
+}
+
+const WORK: u32 = A + 0x100;
+const TO_LEAF: u32 = A + 0x200;
+
+/// `main(n)` calls `work` in a loop, which calls a function of the other
+/// image in a loop, through a jump. All of them loop, so a slice can end in
+/// each, with the others' frames below.
+fn nested_loops() -> Vec<Image> {
+    // push esi; push ebx; xor ebx, ebx; mov esi, [esp+12]
+    let main = Code::at(A).raw(&[0x56, 0x53, 0x31, 0xdb, 0x8b, 0x74, 0x24, 0x0c]);
+    let again = main.here();
+    let main = main
+        .raw(&[0x56]) // push esi
+        .call(WORK)
+        // pop ecx; lea ebx, [ebx+ebx*2]; add ebx, eax; dec esi
+        .raw(&[0x59, 0x8d, 0x1c, 0x5b, 0x01, 0xc3, 0x4e])
+        .jnz(again)
+        .raw(&[0x89, 0xd8, 0x5b, 0x5e, 0xc3]) // mov eax, ebx; pop ebx; pop esi; ret
+        .org(WORK - A)
+        // push edi; push ebp; mov edi, [esp+12]; xor ebp, ebp
+        .raw(&[0x57, 0x55, 0x8b, 0x7c, 0x24, 0x0c, 0x31, 0xed]);
+    let again = main.here();
+    let main = main
+        .raw(&[0x57]) // push edi
+        .call(TO_LEAF)
+        .raw(&[0x59, 0x31, 0xc5, 0x01, 0xfd, 0x4f]) // pop ecx; xor ebp, eax; add ebp, edi; dec edi
+        .jnz(again)
+        .raw(&[0x89, 0xe8, 0x5d, 0x5f, 0xc3]) // mov eax, ebp; pop ebp; pop edi; ret
+        .org(TO_LEAF - A)
+        .raw(&[0x83, 0x44, 0x24, 0x04, 0x05]) // add dword [esp+4], 5
+        .jmp(B);
+    // mov ecx, [esp+4]; xor eax, eax
+    let leaf = Code::at(B).raw(&[0x8b, 0x4c, 0x24, 0x04, 0x31, 0xc0]);
+    let again = leaf.here();
+    let leaf = leaf
+        .raw(&[0x01, 0xc8, 0xc1, 0xc0, 0x03, 0x49]) // add eax, ecx; rol eax, 3; dec ecx
+        .jnz(again)
+        .raw(&[0xc3]);
+    vec![
+        Image {
+            code: main,
+            functions: vec![A, WORK, TO_LEAF],
+        },
+        Image {
+            code: leaf,
+            functions: vec![B],
+        },
+    ]
+}
+
+fn nested_loops_result(n: u32) -> u32 {
+    let leaf = |n: u32| {
+        (1..=n)
+            .rev()
+            .fold(0u32, |a, c| a.wrapping_add(c).rotate_left(3))
+    };
+    let work = |n: u32| {
+        (1..=n)
+            .rev()
+            .fold(0u32, |a, d| (a ^ leaf(d + 5)).wrapping_add(d))
+    };
+    (1..=n)
+        .rev()
+        .fold(0u32, |a, s| a.wrapping_mul(3).wrapping_add(work(s)))
+}
+
+#[test]
+fn threads_go_on_in_the_middle_of_functions() {
+    let arguments = [7, 9];
+    let test = |machine: &mut Machine| {
+        for cpu_ptr in CPUS {
+            poke(&machine.memory, cpu_ptr + cpu::PREEMPT_AT, 0);
+        }
+        for slice in [1, 2, 3, 7, 40] {
+            machine.store.data_mut().slice = Some(slice);
+            let mut next = [Some(A), Some(A)];
+            for (thread, n) in arguments.into_iter().enumerate() {
+                machine.start(thread, n);
+            }
+            while next != [None, None] {
+                for (thread, next) in next.iter_mut().enumerate() {
+                    let Some(eip) = *next else { continue };
+                    *next = match machine.run(thread, eip) {
+                        addr::STOP => None,
+                        _ => Some(machine.store.data().resume),
+                    };
+                }
+            }
+            for (thread, n) in arguments.into_iter().enumerate() {
+                assert_eq!(machine.eax(thread), nested_loops_result(n), "slice {slice}");
+                assert!(machine.returned(thread));
+            }
+        }
+    };
+    twice(nested_loops, || None, test);
+}
+
+/// The addresses at which threads went on stay inside the functions around
+/// them: no code of the image leaves its function for one.
+#[test]
+fn resume_addresses_do_not_cut_functions() {
+    let profile: Vec<u32> = {
+        let mut machine = Machine::new(&nested_loops(), None, &[], false);
+        poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+        machine.store.data_mut().slice = Some(1);
+        machine.start(0, 5);
+        let mut eip = A;
+        while machine.run(0, eip) != addr::STOP {
+            eip = machine.store.data().resume;
+        }
+        machine.missed
+    };
+    // The returns into the loops of `main` and `work`, and the loop of the
+    // other image.
+    assert_eq!(profile.len(), 3, "{profile:x?}");
+    let machine = Machine::new(&nested_loops(), None, &profile, false);
+    assert_eq!(machine.exits(0), BTreeSet::from([B]));
+    assert_eq!(machine.exits(1), BTreeSet::new());
+}
+
+/// Two images that jump to each other take no WebAssembly stack, and nothing
+/// goes back to the dispatcher.
+#[test]
+fn jumps_between_images_need_no_stack() {
+    let images = || {
+        let ping = Code::at(A)
+            .raw(&[0xff, 0x4c, 0x24, 0x04]) // dec dword [esp+4]
+            .jnz(B)
+            .raw(&[0x8b, 0x44, 0x24, 0x04, 0xc3]); // mov eax, [esp+4]; ret
+        let pong = Code::at(B).raw(&[0x90]).jmp(A);
+        vec![
+            Image {
+                code: ping,
+                functions: vec![A],
+            },
+            Image {
+                code: pong,
+                functions: vec![B],
+            },
+        ]
+    };
+    twice(
+        images,
+        || None,
+        |machine| {
+            assert_eq!(machine.call(A, 1_000_000), 0);
+            assert_eq!(machine.entered, 1);
+        },
+    );
+}
+
+/// Code of the host may end with a jump to where its thread stops.
+#[test]
+fn a_jump_to_the_stop_address_stops() {
+    let images = || {
+        // mov eax, [esp+4]; pop ecx; jmp STOP
+        let code = Code::at(A).raw(&[0x8b, 0x44, 0x24, 0x04, 0x59]);
+        vec![Image {
+            code: code.jmp(addr::STOP),
+            functions: vec![A],
+        }]
+    };
+    twice(images, || None, |machine| assert_eq!(machine.call(A, 7), 7));
+}
+
+/// Calls that reach their function through a jump to another image count as
+/// calls: past the limit all frames are left, and each caller goes on in its
+/// middle.
+#[test]
+fn deep_recursion_through_jumps_unwinds() {
+    let images = || {
+        // mov eax, [esp+4]; test eax, eax; jnz over; ret; over: dec eax; push eax
+        let sum = Code::at(A)
+            .raw(&[
+                0x8b, 0x44, 0x24, 0x04, 0x85, 0xc0, 0x75, 0x01, 0xc3, 0x48, 0x50,
+            ])
+            .call(A + 0x100)
+            .raw(&[0x59, 0x03, 0x44, 0x24, 0x04, 0xc3]) // pop ecx; add eax, [esp+4]; ret
+            .org(0x100)
+            .jmp(B);
+        vec![
+            Image {
+                code: sum,
+                functions: vec![A, A + 0x100],
+            },
+            Image {
+                code: Code::at(B).jmp(A),
+                functions: vec![B],
+            },
+        ]
+    };
+    twice(
+        images,
+        || None,
+        |machine| {
+            assert_eq!(machine.call(A, 5000), 5000 * 5001 / 2);
+            assert!(machine.entered > 5000 - 1000);
+            // Shallow ones stay in one piece.
+            machine.entered = 0;
+            assert_eq!(machine.call(A, 900), 900 * 901 / 2);
+            assert_eq!(machine.entered, 1);
+        },
+    );
+}
+
+/// A function that catches: calls one that jumps to another image, which
+/// throws, `n` times. `throw` is the code of that image, `caught` where the
+/// function goes on.
+fn catching(throw: fn(u32) -> Code) -> (Vec<Image>, u32) {
+    // push esi; mov esi, [esp+8]; xor eax, eax; mov [DATA+8], eax
+    let f = Code::at(A)
+        .raw(&[0x56, 0x8b, 0x74, 0x24, 0x08, 0x31, 0xc0, 0xa3])
+        .word(DATA + 8);
+    let again = f.here();
+    let f = f
+        .raw(&[0x89, 0x25]) // mov [DATA], esp
+        .word(DATA)
+        .call(A + 0x100)
+        .raw(&[0xcc]); // int3
+    let caught = f.here();
+    let f = f
+        .raw(&[0xff, 0x05]) // inc dword [DATA+8]
+        .word(DATA + 8)
+        .raw(&[0x4e]) // dec esi
+        .jnz(again)
+        .raw(&[0xa1]) // mov eax, [DATA+8]
+        .word(DATA + 8)
+        .raw(&[0x5e, 0xc3]) // pop esi; ret
+        .org(0x100)
+        .raw(&[0x53]) // push ebx
+        .call(A + 0x140)
+        .raw(&[0x5b, 0xc3])
+        .org(0x140)
+        .jmp(B);
+    let images = vec![
+        Image {
+            code: f,
+            functions: vec![A, A + 0x100, A + 0x140],
+        },
+        Image {
+            code: throw(caught),
+            functions: vec![B],
+        },
+    ];
+    (images, caught)
+}
+
+#[test]
+fn exceptions_leave_frames_below_a_jump() {
+    let throw = |_| Code::at(B).raw(&[0xa1, 0, 0, 0, 0, 0xc3]); // mov eax, [0]; ret
+    let caught = catching(throw).1;
+    let test = |machine: &mut Machine| {
+        // Where `f` has its stack pointer in the loop: `push esi` is above.
+        let esp = STACKS[0] - 4;
+        machine.store.data_mut().handler = Some((caught, esp));
+        let before = machine.store.data().exceptions;
+        assert_eq!(machine.call(A, 2500), 2500);
+        assert_eq!(read(&machine.memory, DATA), esp);
+        assert_eq!(machine.store.data().exceptions - before, 2500);
+    };
+    twice(|| catching(throw).0, || None, test);
+}
+
+/// `longjmp` goes on on top of the frames it leaves. They count as calls
+/// until the limit takes them all away.
+#[test]
+fn longjmp_leaves_frames_below_a_jump() {
+    // mov edx, caught; mov esp, [DATA]; jmp edx
+    let throw = |caught| {
+        Code::at(B)
+            .raw(&[0xba])
+            .word(caught)
+            .raw(&[0x8b, 0x25])
+            .word(DATA)
+            .raw(&[0xff, 0xe2])
+    };
+    let test = |machine: &mut Machine| {
+        assert_eq!(machine.call(A, 6000), 6000);
+    };
+    twice(|| catching(throw).0, || None, test);
+}
+
+/// The image `A` jumps to `C`, which changes the function that called it, or
+/// the one that is called next.
+fn writing(code: &[u8]) -> Vec<Image> {
+    vec![
+        Image {
+            code: Code::at(A).jmp(C).org(0x100).jmp(WRITABLE),
+            functions: vec![A, A + 0x100],
+        },
+        Image {
+            code: Code::at(C).raw(code),
+            functions: vec![C],
+        },
+    ]
+}
+
+#[test]
+fn a_function_notices_that_what_it_called_changed_it() {
+    // push ebx; call A; mov eax, 1; pop ebx; ret
+    let caller = || {
+        let code = Code::at(WRITABLE).raw(&[0x53]).call(A);
+        Some(code.raw(&[0xb8, 1, 0, 0, 0, 0x5b, 0xc3]))
+    };
+    let images = || {
+        // inc byte [WRITABLE+7]; ret
+        let address = (WRITABLE + 7).to_le_bytes();
+        writing(&[&[0xfe, 0x05][..], &address, &[0xc3]].concat())
+    };
+    twice(images, caller, |machine| {
+        for round in 2..6 {
+            assert_eq!(machine.call(WRITABLE, 0), round);
+            assert_eq!(machine.store.data().dropped, round - 1);
+        }
+    });
+}
+
+#[test]
+fn a_function_that_was_changed_is_not_run_as_it_was() {
+    let callee = || Some(Code::at(WRITABLE).raw(&[0xb8, 1, 0, 0, 0, 0xc3])); // mov eax, 1; ret
+    let images = || {
+        let mut code = Code::at(C).raw(&[0x53]).call(A + 0x100); // push ebx; call (jmp WRITABLE)
+        code = code.raw(&[0x6b, 0xd8, 0x64, 0xfe, 0x05]); // imul ebx, eax, 100; inc byte [WRITABLE+1]
+        code = code.word(WRITABLE + 1).call(A + 0x100);
+        code = code.raw(&[0x01, 0xd8, 0x5b, 0xc3]); // add eax, ebx; pop ebx; ret
+        writing(&code.bytes)
+    };
+    twice(images, callee, |machine| {
+        for round in 1..5 {
+            assert_eq!(machine.call(C, 0), round * 100 + round + 1);
+            assert_eq!(machine.store.data().dropped, round);
+        }
+    });
+}

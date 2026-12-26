@@ -2354,10 +2354,18 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.emit(W::LocalGet(0));
                         self.call(callee, true);
                     }
+                    None if abi::addr::is_for_dispatcher(addr) => {
+                        self.code_const(addr);
+                        self.emit(W::Return);
+                    }
+                    // Returning the address would unwind the callers too, and
+                    // each would have to go on in its middle.
                     None => {
                         self.count(Event::ExternalExit, 1);
                         self.code_const(addr);
-                        self.emit(W::Return);
+                        let t = self.tmp_code();
+                        self.emit(W::LocalSet(t));
+                        self.call_lookup(t, true);
                     }
                 }
             }
