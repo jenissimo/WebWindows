@@ -1920,15 +1920,24 @@ impl<'a> Lifter<'a> {
                 return false;
             }
             M::Loop | M::Loope | M::Loopne => {
-                // In 64-bit code the 0x67 prefix counts in ecx.
-                let n = if self.x64() && i.op_code().address_size() == 32 {
-                    let c = self.r32(ECX);
-                    self.bini(BinOp::I32Sub, c, 1)
+                // The address size picks the counter: 0x67 counts in ecx in 64-bit code
+                // and in cx, leaving the upper half of ecx alone, in 32-bit code.
+                let nz = if !self.x64() && i.op_code().address_size() == 16 {
+                    let c = self.read_reg(Register::CX);
+                    let n = self.bini(BinOp::I32Sub, c, 1);
+                    self.write_reg(Register::CX, n);
+                    // cx is zero-extended, so n is 0 exactly when the new cx is.
+                    self.bini(BinOp::I32Ne, n, 0)
                 } else {
-                    self.aopi(BinOp::I32Sub, ECX, 1)
+                    let n = if self.x64() && i.op_code().address_size() == 32 {
+                        let c = self.r32(ECX);
+                        self.bini(BinOp::I32Sub, c, 1)
+                    } else {
+                        self.aopi(BinOp::I32Sub, ECX, 1)
+                    };
+                    self.set_gpr(ECX, n);
+                    self.aopi(BinOp::I32Ne, n, 0)
                 };
-                self.set_gpr(ECX, n);
-                let nz = self.aopi(BinOp::I32Ne, n, 0);
                 let c = match m {
                     M::Loop => nz,
                     M::Loope => {
