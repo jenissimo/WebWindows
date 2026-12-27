@@ -1225,6 +1225,8 @@ struct Tables {
     trap_sites: Vec<TrapSite>,
     /// Where the `if`s start that are hardly ever taken (see `if_unlikely`).
     unlikely: Vec<u32>,
+    /// The last `local.set`: where it starts and ends, and its local.
+    last_set: Option<(usize, usize, u32)>,
     /// Shared fault blocks: (state mask, fault code), in creation order.
     fault_blocks: Vec<(StateMask, u32)>,
     /// What is left of the expression being emitted, last part first.
@@ -1331,6 +1333,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         t.calls.clear();
         t.trap_sites.clear();
         t.unlikely.clear();
+        t.last_set = None;
         t.fault_blocks.clear();
         t.facts.clear();
         t.alias.clear();
@@ -1555,6 +1558,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
+    /// Lets the instruction before leave its value on the stack as well, if it
+    /// is the `local.set` of `local`. An engine generates the same code for
+    /// both forms, but V8 inlines by the length of a body.
+    #[inline(always)]
+    fn keep_last_set(&mut self, local: u32) -> bool {
+        match self.t.last_set.take() {
+            Some((at, end, set)) if (end, set) == (self.t.out.len(), local) => {
+                self.t.out[at] = encode::LOCAL_TEE;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Emits `i`, which owns no memory (see `branch_table`).
     #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
@@ -1563,7 +1580,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
             W::End => self.open_labels -= 1,
             _ => {}
         }
-        encode::put(&mut self.t.out, &i);
+        let at = self.t.out.len();
+        match i {
+            W::LocalGet(local) if self.keep_last_set(local) => return,
+            W::LocalSet(local) => {
+                encode::put(&mut self.t.out, &i);
+                self.t.last_set = Some((at, self.t.out.len(), local));
+            }
+            _ => encode::put(&mut self.t.out, &i),
+        }
         // Dropping it would first find out that there is nothing to free.
         std::mem::forget(i);
     }
