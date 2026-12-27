@@ -121,6 +121,10 @@ pub struct CodegenConfig {
     /// consistent atomics on shared memory. Two kinds of `lock`ed operations
     /// stay plain: misaligned ones on a 64-bit memory, and `cmpxchg16b`.
     pub atomics: bool,
+    /// 32-bit x86 on a 32-bit memory: indirect calls the host does not know
+    /// (see `ModuleGen::with_usual_targets`) note where they go in the CPU
+    /// struct (`cpu::CALL_TARGETS`), for the host to learn those targets.
+    pub record_calls: bool,
 }
 
 impl Default for CodegenConfig {
@@ -137,6 +141,7 @@ impl Default for CodegenConfig {
             guest_limit: None,
             osr: true,
             atomics: false,
+            record_calls: false,
         }
     }
 }
@@ -455,7 +460,8 @@ impl<'a> ModuleGen<'a> {
     }
 
     /// Where indirect calls mostly go, by return address: these compare and
-    /// call the function directly when it is one of the module's.
+    /// call the function directly when it is one of the module's. Otherwise
+    /// the host knows that call, and it is not recorded either.
     pub fn with_usual_targets(mut self, calls: &[(u64, u64)]) -> Self {
         self.usual_targets = calls.iter().copied().collect();
         self
@@ -1529,6 +1535,26 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::End);
     }
 
+    /// Notes an indirect call and where it goes (`CodegenConfig::record_calls`).
+    fn record_call(&mut self, target: u32, ret: u64) {
+        if !self.m.cfg.record_calls
+            || self.m.usual_targets.contains_key(&ret)
+            || self.mem64()
+            || self.f.mode != Mode::X86
+        {
+            return;
+        }
+        let slot = cpu::call_target_slot(ret as u32);
+        for (at, value) in [
+            (slot, W::I32Const(ret as i32)),
+            (slot + 4, W::LocalGet(target)),
+        ] {
+            self.emit(W::LocalGet(0));
+            self.emit(value);
+            self.emit(W::I32Store(memarg(at, 2)));
+        }
+    }
+
     /// Emits `i`, which owns no memory (see `branch_table`).
     #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
@@ -2400,7 +2426,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
                                 self.call(callee, false);
                                 self.emit(W::End);
                             }
-                            None => self.call_lookup(t, false),
+                            None => {
+                                self.record_call(t, ret);
+                                self.call_lookup(t, false);
+                            }
                         }
                     }
                 }

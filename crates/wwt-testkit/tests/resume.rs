@@ -34,7 +34,7 @@ const WRITABLE: u32 = 0x0050_0000;
 const DATA: u32 = 0x0060_0000;
 /// The stacks of two threads.
 const STACKS: [u32; 2] = [0x0070_0000, 0x0071_0000];
-const CPUS: [u32; 2] = [CPU, CPU + 0x1000];
+const CPUS: [u32; 2] = [CPU, CPU + 0x8000];
 
 const EAX: u32 = 0;
 const ESP: u32 = 4;
@@ -199,6 +199,7 @@ fn image_config(whole: bool, parallel: bool) -> Config {
     cfg.lift.define_all_flags = whole;
     (cfg.lift.smc_checks, cfg.codegen.smc_checks) = (true, true);
     (cfg.lift.smc_record, cfg.codegen.smc_record) = (true, true);
+    cfg.codegen.record_calls = true;
     cfg
 }
 
@@ -781,14 +782,15 @@ fn a_call_goes_where_its_pointer_leads() {
         a.wrapping_mul(3).wrapping_add(v)
     };
     let expected = (1..=50).rev().fold(0, step);
-    // Right, wrong, in another image, in the middle of a function, and of no
-    // call.
-    for guess in [
-        (ret, ADD),
-        (ret, ROTATE),
-        (ret, B),
-        (ret, ADD + 4),
-        (ret + 1, ADD),
+    // Right, wrong, in another image, in the middle of a function, none, and
+    // of no call. A call without a guess notes where it went last.
+    for (guess, noted) in [
+        ((ret, ADD), [0, 0]),
+        ((ret, ROTATE), [0, 0]),
+        ((ret, B), [0, 0]),
+        ((ret, ADD + 4), [0, 0]),
+        ((ret, 0), [0, 0]),
+        ((ret + 1, ADD), [ret, B]),
     ] {
         for parallel in [false, true] {
             let mut machine = Machine::with_usual_targets(&images, None, &[], &[guess], parallel);
@@ -797,6 +799,9 @@ fn a_call_goes_where_its_pointer_leads() {
             }
             assert_eq!(machine.call(A, 50), expected, "{guess:x?}");
             assert_eq!(machine.entered, 1);
+            let slot = CPUS[0] + cpu::call_target_slot(ret);
+            let words = [slot, slot + 4].map(|at| read(&machine.memory, at));
+            assert_eq!(words, noted, "{guess:x?}");
         }
     }
 }

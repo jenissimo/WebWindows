@@ -36,7 +36,7 @@ use wwt::discover::FlatCode;
 /// registers, too (`Protected::mmio`); bit 10: the guest has no page tables
 /// (`Protected::flat`); bit 11: `Config::page_local`, for PE files.
 ///
-/// Bit 13: `LiftConfig::port_out32`.
+/// Bit 13: `LiftConfig::port_out32`; bit 14: `CodegenConfig::record_calls`.
 const FLAG_NO_MEM_CHECKS: u32 = 1;
 const FLAG_NO_SMC_CHECKS: u32 = 2;
 const FLAG_X64: u32 = 4;
@@ -52,6 +52,7 @@ const FLAG_PAGE_LOCAL: u32 = 1 << 11;
 /// `CodegenConfig::atomics`: guest threads run in parallel.
 const FLAG_ATOMICS: u32 = 1 << 12;
 const FLAG_PORT_OUT32: u32 = 1 << 13;
+const FLAG_RECORD_CALLS: u32 = 1 << 14;
 
 fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
     let mut cfg = cfg;
@@ -78,6 +79,7 @@ fn apply_flags(cfg: wwt::Config, flags: u32) -> wwt::Config {
         cfg.page_local = flags & FLAG_PAGE_LOCAL != 0;
     }
     cfg.lift.port_out32 = flags & FLAG_PORT_OUT32 != 0;
+    cfg.codegen.record_calls = flags & FLAG_RECORD_CALLS != 0;
     cfg.codegen.guest_limit = guest_limit(flags);
     if flags & (FLAG_X64 | FLAG_MEM64 | FLAG_NO_MEM_CHECKS | FLAG_PROTECTED) == 0 {
         cfg.lift.rep_fill_limit = cfg.codegen.guest_limit;

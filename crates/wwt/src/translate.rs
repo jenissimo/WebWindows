@@ -42,7 +42,7 @@ pub struct Config {
     /// Direct (caller, callee) addresses in descending profile priority.
     pub inline_profile: Vec<(u64, u64)>,
     /// Where indirect calls mostly go: the address each returns to, and the
-    /// function (see `ModuleGen::with_usual_targets`).
+    /// function, or 0 (see `ModuleGen::with_usual_targets`).
     pub usual_targets: Vec<(u64, u64)>,
     /// Give exported memory functions (`memmove`, `memset`, ...) built-in
     /// bodies using WebAssembly's bulk memory operations.
