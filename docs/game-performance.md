@@ -219,3 +219,14 @@ with a growth allowance of 1,500 IR instructions per caller within the existing
 6,000-instruction limit. Stale pairs have no effect on indirect control flow.
 To evaluate a profile, train on one capture and time separate runs with
 profiling disabled, including a control without the extra hints.
+
+## Usual targets of indirect calls in PE32
+
+`wwt_translate_pe_with_call_profile` takes the same arguments with a second
+list before the progress flag: a byte pointer and a record count. Each record
+contains two little-endian u32 image addresses, the return address of an indirect
+call and the entry of the function it mostly goes to. The call then compares and
+calls that function directly, and goes through the lookup for any other target.
+A record for a target outside the image or for an unknown call has no effect.
+Such calls count in the events 1 and 3 when they go to the usual target. Include
+this list in the host's compiled-module cache key as well.

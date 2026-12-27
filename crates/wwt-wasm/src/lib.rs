@@ -188,6 +188,7 @@ pub unsafe extern "C" fn wwt_translate_pe(
         opt_level,
         flags,
         &[],
+        &[],
         None,
     )
 }
@@ -220,6 +221,7 @@ pub unsafe extern "C" fn wwt_translate_pe_with_progress(
         opt_level,
         flags,
         &[],
+        &[],
         Some(&mut |phase, completed, total| pe_progress(phase as u32, completed, total)),
     )
 }
@@ -243,8 +245,51 @@ pub unsafe extern "C" fn wwt_translate_pe_with_inline_profile(
     n_edges: usize,
     progress: u32,
 ) -> *mut u8 {
-    let bytes = if (1..=512).contains(&n_edges) && !edges.is_null() {
+    wwt_translate_pe_with_call_profile(
+        file,
+        file_len,
+        profile,
+        n_profile,
+        opt_level,
+        flags,
+        edges,
+        n_edges,
+        std::ptr::null(),
+        0,
+        progress,
+    )
+}
+
+/// `wwt_translate_pe_with_inline_profile` with another optional hint: where
+/// indirect calls mostly go. Each record is the address a call returns to and
+/// the VA of the usual callee, in little-endian order. The call compares and
+/// goes to that function directly when the image has it.
+///
+/// # Safety
+/// As `wwt_translate_pe_with_inline_profile`. `targets` must point to at
+/// least `8 * n_targets` readable bytes, unless `n_targets` is 0.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub unsafe extern "C" fn wwt_translate_pe_with_call_profile(
+    file: *const u8,
+    file_len: usize,
+    profile: *const u64,
+    n_profile: usize,
+    opt_level: u32,
+    flags: u32,
+    edges: *const u8,
+    n_edges: usize,
+    targets: *const u8,
+    n_targets: usize,
+    progress: u32,
+) -> *mut u8 {
+    let edges = if (1..=512).contains(&n_edges) && !edges.is_null() {
         std::slice::from_raw_parts(edges, n_edges * 8)
+    } else {
+        &[]
+    };
+    let targets = if n_targets != 0 && !targets.is_null() {
+        std::slice::from_raw_parts(targets, n_targets * 8)
     } else {
         &[]
     };
@@ -256,7 +301,8 @@ pub unsafe extern "C" fn wwt_translate_pe_with_inline_profile(
         n_profile,
         opt_level,
         flags,
-        bytes,
+        edges,
+        targets,
         if progress != 0 {
             Some(&mut report)
         } else {
@@ -273,6 +319,7 @@ unsafe fn translate_pe_impl(
     opt_level: u32,
     flags: u32,
     edges: &[u8],
+    targets: &[u8],
     progress: Option<&mut wwt::translate::PeProgress<'_>>,
 ) -> *mut u8 {
     let data = std::slice::from_raw_parts(file, file_len).to_vec();
@@ -292,15 +339,13 @@ unsafe fn translate_pe_impl(
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };
-    cfg.inline_profile = edges
-        .chunks_exact(8)
-        .map(|pair| {
-            (
-                u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64,
-                u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64,
-            )
-        })
-        .collect();
+    let pairs = |bytes: &[u8]| {
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as u64;
+        let pair = |b: &[u8]| (word(&b[..4]), word(&b[4..]));
+        bytes.chunks_exact(8).map(pair).collect()
+    };
+    cfg.inline_profile = pairs(edges);
+    cfg.usual_targets = pairs(targets);
     #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
     let threads = threads::WorkerThreads;
     #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]

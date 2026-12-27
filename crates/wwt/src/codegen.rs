@@ -252,6 +252,8 @@ pub struct ModuleGen<'a> {
     code: Option<&'a dyn CodeSource>,
     smc_ranges: Vec<(u32, u32)>,
     smc_pages: Option<Vec<u32>>,
+    /// See `with_usual_targets`.
+    usual_targets: HashMap<u64, u64, BuildHasherDefault<AddrHasher>>,
 }
 
 /// What functions need of their module, each in the order of its first use.
@@ -421,6 +423,7 @@ impl<'a> ModuleGen<'a> {
             code: None,
             smc_ranges: Vec::new(),
             smc_pages: None,
+            usual_targets: HashMap::default(),
         }
     }
 
@@ -451,8 +454,21 @@ impl<'a> ModuleGen<'a> {
         self
     }
 
+    /// Where indirect calls mostly go, by return address: these compare and
+    /// call the function directly when it is one of the module's.
+    pub fn with_usual_targets(mut self, calls: &[(u64, u64)]) -> Self {
+        self.usual_targets = calls.iter().copied().collect();
+        self
+    }
+
     fn direct_target(&self, addr: u64) -> Option<Callee> {
         self.func_index.get(&addr).map(|&i| Callee::Function(i))
+    }
+
+    /// Of the indirect call that returns to `ret`.
+    fn usual_target(&self, ret: u64) -> Option<(u64, Callee)> {
+        let addr = *self.usual_targets.get(&ret)?;
+        Some((addr, self.direct_target(addr)?))
     }
 
     /// Type of the CPU pointer and of addresses into the memory.
@@ -1529,8 +1545,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// An `if` whose code hardly ever runs: checks that fail, calls to the
     /// host.
     fn if_unlikely(&mut self) {
+        self.if_unlikely_to(BlockType::Empty);
+    }
+
+    fn if_unlikely_to(&mut self, result: BlockType) {
         self.t.unlikely.push(self.t.out.len() as u32);
-        self.emit(W::If(BlockType::Empty));
+        self.emit(W::If(result));
     }
 
     /// Emits a call or, with `tail`, a tail call.
@@ -2366,7 +2386,22 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.count(Event::IndirectCall, 1);
                         #[cfg(feature = "call-samples")]
                         self.sample_call(t, ret, dirty, cont);
-                        self.call_lookup(t, false);
+                        match self.m.usual_target(ret) {
+                            Some((addr, callee)) => {
+                                self.emit(W::LocalGet(t));
+                                self.code_const(addr);
+                                self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
+                                self.if_unlikely_to(BlockType::Result(self.m.code_type()));
+                                self.call_lookup(t, false);
+                                self.emit(W::Else);
+                                self.count(Event::DirectCall, 1);
+                                self.residue.calls += 1;
+                                self.emit(W::LocalGet(0));
+                                self.call(callee, false);
+                                self.emit(W::End);
+                            }
+                            None => self.call_lookup(t, false),
+                        }
                     }
                 }
                 // Continue inline only if the callee returned to us.

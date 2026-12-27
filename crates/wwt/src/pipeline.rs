@@ -113,7 +113,8 @@ pub(crate) fn translate(
     let mut gen = ModuleGen::for_entries(&cfg.codegen, &entries)
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
-        .with_code(src);
+        .with_code(src)
+        .with_usual_targets(&cfg.usual_targets);
     if cfg.page_local {
         gen = gen.without_direct_calls();
     }

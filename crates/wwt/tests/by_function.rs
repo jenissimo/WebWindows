@@ -178,6 +178,8 @@ fn of_a_program_with_a_profile() {
         let mut entry = |_| base + (random.below(40) * ROOM) as u64;
         let mut cfg = whole_image();
         cfg.inline_profile = (0..300).map(|i| (entry(i), entry(i))).collect();
+        let everywhere = base..base + (FUNCTIONS * ROOM) as u64;
+        cfg.usual_targets = everywhere.map(|ret| (ret, entry(0))).collect();
         compare(&cfg, Some(&image()), seed);
     }
 }
