@@ -698,6 +698,53 @@ fn resume_addresses_do_not_cut_functions() {
     assert_eq!(machine.exits(1), BTreeSet::new());
 }
 
+/// A short loop looks at the deadline every 64 rounds, inside of another
+/// loop and as the first thing of the function a thread goes on in.
+#[test]
+fn a_slice_ends_in_a_short_loop() {
+    const ROUNDS: u32 = 200;
+    let image = || {
+        // mov ecx, [esp+4]; xor eax, eax
+        let code = Code::at(A).raw(&[0x8b, 0x4c, 0x24, 0x04, 0x31, 0xc0]);
+        let outer = code.here();
+        let code = code.raw(&[0xba]).word(ROUNDS); // mov edx, ROUNDS
+        let inner = code.here();
+        let code = code
+            .raw(&[0x01, 0xd0, 0xc1, 0xc0, 0x03, 0x4a]) // add eax, edx; rol eax, 3; dec edx
+            .jnz(inner)
+            .raw(&[0x49]) // dec ecx
+            .jnz(outer)
+            .raw(&[0xc3]);
+        vec![Image {
+            code,
+            functions: vec![A],
+        }]
+    };
+    let result = |n: u32| {
+        let rounds = (0..n).flat_map(|_| (1..=ROUNDS).rev());
+        rounds.fold(0u32, |a, d| a.wrapping_add(d).rotate_left(3))
+    };
+    twice(
+        image,
+        || None,
+        |machine| {
+            poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+            machine.store.data_mut().slice = Some(1);
+            for n in [1, 2, 9] {
+                machine.start(0, n);
+                let (mut eip, mut slices) = (A, 0);
+                while machine.run(0, eip) != addr::STOP {
+                    eip = machine.store.data().resume;
+                    slices += 1;
+                }
+                assert_eq!(machine.eax(0), result(n));
+                assert!(machine.returned(0));
+                assert!((2 * n..=6 * n).contains(&slices), "{slices} slices for {n}");
+            }
+        },
+    );
+}
+
 /// Two images that jump to each other take no WebAssembly stack, and nothing
 /// goes back to the dispatcher.
 #[test]

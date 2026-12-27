@@ -1158,9 +1158,25 @@ fn state_vregs(mask: StateMask) -> impl Iterator<Item = V> {
     })
 }
 
+/// When the back edges of a loop look at the thread's slice deadline.
+#[derive(Clone, Copy, PartialEq)]
+enum Polls {
+    Always,
+    /// Every [`ROUNDS`] times, counted in `label_local`.
+    Counted,
+    /// When the counter of its re-entry point runs out (see `osr`).
+    Reentry,
+}
+
+/// Rounds of a short loop between two looks at the slice deadline.
+const ROUNDS: i32 = 64;
+/// A loop with more instructions is not short.
+const SHORT_LOOP: usize = 256;
+
 #[derive(Clone, Copy)]
 struct BlockState {
     loop_header: bool,
+    polls: Polls,
     /// Reached by several forward edges or from a jump table: gets a label
     /// around the code before it.
     merge: bool,
@@ -1169,6 +1185,10 @@ struct BlockState {
     /// the label that ends where it starts.
     loop_label: u32,
     merge_label: u32,
+    /// The same for the loop around a short loop, where a back edge goes that
+    /// looked at the slice deadline. The host is called outside of the short
+    /// loop then: engines unroll only loops without calls.
+    around_label: u32,
     /// The last of the merge blocks it dominates immediately, in reverse
     /// postorder, and the one before this block in such a list.
     last_merge: BlockId,
@@ -1296,6 +1316,8 @@ struct FnGen<'g, 'a> {
     tmp_i64b: u32,
     /// Scratch address in the memory's address type.
     tmp_ma: u32,
+    /// The block to go to in the irreducible fallback, otherwise the rounds
+    /// a short loop has left (see `Polls`).
     label_local: u32,
     lifted: Lifted,
     osr_reentry: Option<osr::Reentry>,
@@ -2155,10 +2177,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.f.blocks.len(),
             BlockState {
                 loop_header: false,
+                polls: Polls::Always,
                 merge: false,
                 emitted: false,
                 loop_label: 0,
                 merge_label: 0,
+                around_label: 0,
                 last_merge: NO_BLOCK,
                 previous_merge: NO_BLOCK,
             },
@@ -2185,6 +2209,62 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 blocks[d].last_merge = b;
             }
         }
+        if cfg.reducible && !self.f.protected {
+            for &h in &cfg.order {
+                if self.t.blocks[h as usize].loop_header && self.is_short_loop(h) {
+                    self.t.blocks[h as usize].polls = self.short_loop_polls(h);
+                }
+            }
+        }
+    }
+
+    /// Whether the loop at `h` has few instructions and neither a loop nor a
+    /// call in it.
+    fn is_short_loop(&self, h: BlockId) -> bool {
+        let mut body: Vec<BlockId> = vec![h];
+        let mut size = 0;
+        let mut at = 0;
+        while let Some(&b) = body.get(at) {
+            at += 1;
+            let block = &self.f.blocks[b as usize];
+            size += block.insts.len() + 1;
+            if size > SHORT_LOOP
+                || matches!(block.term, Term::Call { .. })
+                || (b != h && self.t.blocks[b as usize].loop_header)
+            {
+                return false;
+            }
+            for &p in self.cfg.preds(b) {
+                if self.cfg.is_reachable(p) && (b != h || self.retreats(p, h)) && !body.contains(&p)
+                {
+                    body.push(p);
+                }
+            }
+        }
+        true
+    }
+
+    fn short_loop_polls(&self, h: BlockId) -> Polls {
+        let mut edges = self.cfg.retreating_into(h);
+        if edges.any(|p| self.is_reentry_poll(p)) {
+            Polls::Reentry
+        } else if self
+            .cfg
+            .retreating_into(h)
+            .any(|p| self.resume_block(p, h).is_some())
+        {
+            Polls::Counted
+        } else {
+            Polls::Always
+        }
+    }
+
+    /// Whether `b` looks at the slice deadline for a loop with a re-entry
+    /// point.
+    fn is_reentry_poll(&self, b: BlockId) -> bool {
+        self.osr_reentry
+            .as_ref()
+            .is_some_and(|reentry| reentry.latches.contains(&b))
     }
 
     fn emit_body(&mut self) {
@@ -2222,6 +2302,16 @@ impl<'g, 'a> FnGen<'g, 'a> {
             aliases: self.t.alias.len(),
         });
         if loop_header {
+            let polls = self.t.blocks[x as usize].polls;
+            if polls != Polls::Always {
+                self.emit(W::Loop(BlockType::Empty));
+                self.t.blocks[x as usize].around_label = self.open_labels;
+                self.t.steps.push(BodyStep::End);
+            }
+            if polls == Polls::Counted {
+                self.emit(W::I32Const(ROUNDS));
+                self.local_set(self.label_local);
+            }
             self.emit(W::Loop(BlockType::Empty));
             self.t.blocks[x as usize].loop_label = self.open_labels;
             self.t.steps.push(BodyStep::End);
@@ -2373,13 +2463,43 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if !self.structured {
             self.dispatch_branch(src, tgt);
         } else if self.retreats(src, tgt) {
-            self.preempt_check(src, tgt);
-            self.emit(W::Br(self.label(src, tgt)));
+            self.back_edge(src, tgt);
         } else if self.t.blocks[tgt as usize].merge {
             self.emit(W::Br(self.label(src, tgt)));
         } else {
             self.t.steps.push(BodyStep::Block(tgt));
         }
+    }
+
+    fn back_edge(&mut self, src: BlockId, tgt: BlockId) {
+        let BlockState {
+            polls,
+            around_label,
+            ..
+        } = self.t.blocks[tgt as usize];
+        match polls {
+            Polls::Always => self.preempt_check(src, tgt),
+            Polls::Counted => {
+                if self.resume_block(src, tgt).is_some() {
+                    self.local_get(self.label_local);
+                    self.emit(W::I32Const(1));
+                    self.emit(W::I32Sub);
+                    self.emit(W::LocalTee(self.label_local));
+                    self.emit(W::I32Eqz);
+                    self.if_unlikely();
+                    self.preempt_check(src, tgt);
+                    self.emit(W::Br(self.open_labels - around_label));
+                    self.emit(W::End);
+                }
+            }
+            Polls::Reentry => {
+                if self.is_reentry_poll(src) {
+                    self.emit(W::Br(self.open_labels - around_label));
+                    return;
+                }
+            }
+        }
+        self.emit(W::Br(self.label(src, tgt)));
     }
 
     /// A non-merge successor whose code always leaves the function.
@@ -2396,11 +2516,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let f = self.f;
         let blk = &f.blocks[x as usize];
         let dirty = self.a.dirty_end(x) & self.cfg.sync(self.f, x);
-        if self
-            .osr_reentry
-            .as_ref()
-            .is_some_and(|reentry| reentry.latches.contains(&x))
-        {
+        if self.is_reentry_poll(x) {
             // The synthetic latch replaced a checked x86 back edge. At this
             // point RESUME is still clear and blk.addr is the x86 loop header.
             self.preempt_at(blk.addr, self.a.dirty_end(x));
