@@ -103,7 +103,10 @@ struct Host {
     /// The polls after which a slice ends.
     slice: Option<u32>,
     polls: u32,
-    /// Where the thread whose slice ended goes on.
+    /// The poll during which something else writes to `WRITABLE`. The code
+    /// that notices loses the CPU.
+    write_at: Option<u32>,
+    /// Where the thread that lost the CPU goes on.
     resume: u32,
     /// Where an exception goes on, and with which stack pointer.
     handler: Option<(u32, u32)>,
@@ -225,6 +228,7 @@ impl Machine {
             memory: memory.clone(),
             slice: None,
             polls: 0,
+            write_at: None,
             resume: 0,
             handler: None,
             exceptions: 0,
@@ -430,9 +434,15 @@ impl Machine {
     }
 }
 
-fn on_preempt(mut caller: Caller<'_, Host>, _: i32, eip: i32) -> i32 {
+fn on_preempt(mut caller: Caller<'_, Host>, cpu_ptr: i32, eip: i32) -> i32 {
     let host = caller.data_mut();
     host.polls += 1;
+    if host.write_at == Some(host.polls) {
+        let marks = STORE_MAP + (WRITABLE >> 12);
+        let marked = read(&host.memory, marks) as u8 | store_map::WRITTEN;
+        write(&host.memory, marks, &[marked]);
+        poke(&host.memory, cpu_ptr as u32 + cpu::SMC_WRITTEN, 1);
+    }
     match host.slice {
         Some(slice) if host.polls >= slice => {
             (host.polls, host.resume) = (0, eip as u32);
@@ -452,6 +462,10 @@ fn on_fault(
     let (host, cpu_ptr) = (caller.data_mut(), cpu_ptr as u32);
     if code as u32 == fault::SMC_RESUME {
         let written = host.look_at_writes(cpu_ptr);
+        if written && host.write_at.take().is_some() {
+            host.resume = eip as u32;
+            return Ok(addr::YIELD as i32);
+        }
         return Ok(if written { eip } else { 0 });
     }
     let Some((handler, esp)) = host.handler else {
@@ -529,16 +543,17 @@ fn nested_loops() -> Vec<Image> {
     ]
 }
 
+fn leaf_result(n: u32) -> u32 {
+    (1..=n)
+        .rev()
+        .fold(0u32, |a, c| a.wrapping_add(c).rotate_left(3))
+}
+
 fn nested_loops_result(n: u32) -> u32 {
-    let leaf = |n: u32| {
-        (1..=n)
-            .rev()
-            .fold(0u32, |a, c| a.wrapping_add(c).rotate_left(3))
-    };
     let work = |n: u32| {
         (1..=n)
             .rev()
-            .fold(0u32, |a, d| (a ^ leaf(d + 5)).wrapping_add(d))
+            .fold(0u32, |a, d| (a ^ leaf_result(d + 5)).wrapping_add(d))
     };
     (1..=n)
         .rev()
@@ -574,6 +589,72 @@ fn threads_go_on_in_the_middle_of_functions() {
         }
     };
     twice(nested_loops, || None, test);
+}
+
+/// Runs the inner function of `nested_loops` at `f` for so long that it
+/// enters itself again. Whenever it loses the CPU, another thread runs `f` on
+/// it, which has to start at its beginning. Returns how often.
+fn share_a_cpu(machine: &mut Machine, f: u32) -> u32 {
+    let registers: Vec<u32> = (0..8)
+        .map(cpu::gpr)
+        .chain([cpu::FK, cpu::FR, cpu::FA, cpu::FB, cpu::FC])
+        .map(|field| CPUS[0] + field)
+        .collect();
+    let (long, short) = (2 * wwt::osr::PERIOD + 5, 5);
+    machine.store.data_mut().polls = 0;
+    machine.start(0, long);
+    let (mut eip, mut left) = (f, 0);
+    loop {
+        poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+        if machine.run(0, eip) == addr::STOP {
+            break;
+        }
+        (eip, left) = (machine.store.data().resume, left + 1);
+        let kept = registers.iter().map(|&r| read(&machine.memory, r));
+        let kept: Vec<u32> = kept.collect();
+        poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, u32::MAX);
+        poke(&machine.memory, STACKS[1], addr::STOP);
+        poke(&machine.memory, STACKS[1] + 4, short);
+        poke(&machine.memory, CPUS[0] + cpu::gpr(ESP), STACKS[1]);
+        assert_eq!(machine.run(0, f), addr::STOP);
+        assert_eq!(machine.eax(0), leaf_result(short));
+        for (&r, v) in registers.iter().zip(kept) {
+            poke(&machine.memory, r, v);
+        }
+    }
+    assert_eq!(machine.eax(0), leaf_result(long));
+    assert!(machine.returned(0));
+    left
+}
+
+/// Looks at the deadline before a long loop enters its function again.
+const LOOKS: u32 = wwt::osr::PERIOD / 256 + 1;
+
+#[test]
+fn a_slice_ends_where_a_long_loop_enters_its_function_again() {
+    let images = || nested_loops().split_off(1);
+    let test = |machine: &mut Machine| {
+        for slice in LOOKS - 3..LOOKS + 5 {
+            machine.store.data_mut().slice = Some(slice);
+            assert_ne!(share_a_cpu(machine, B), 0);
+        }
+    };
+    twice(images, || None, test);
+}
+
+#[test]
+fn a_long_loop_enters_its_function_again_after_its_code_was_written() {
+    let code = || {
+        let Image { mut code, .. } = nested_loops().remove(1);
+        code.base = WRITABLE;
+        Some(code)
+    };
+    twice(Vec::new, code, |machine| {
+        for poll in [1, LOOKS - 1, LOOKS, LOOKS + 1] {
+            machine.store.data_mut().write_at = Some(poll);
+            assert_eq!(share_a_cpu(machine, WRITABLE), 1, "poll {poll}");
+        }
+    });
 }
 
 /// The addresses at which threads went on stay inside the functions around

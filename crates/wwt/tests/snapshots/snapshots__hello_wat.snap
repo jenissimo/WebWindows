@@ -1950,7 +1950,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
             local.get 23
             if ;; label = @5
               local.get 23
-              i32.const 1
+              i32.const 50
               i32.eq
               if ;; label = @6
                 local.get 0
@@ -3614,7 +3614,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   i32.eqz
                   if ;; label = @8
                     local.get 0
-                    i32.const 1
+                    i32.const 50
                     i32.store offset=364 align=1
                     global.get 5
                     i32.load
@@ -3649,8 +3649,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                       i32.store offset=28
                       local.get 0
                       i32.const 4198400
+                      local.get 0
+                      i32.load offset=364
+                      i32.add
                       call 4
                       if ;; label = @10
+                        local.get 0
+                        i32.const 0
+                        i32.store offset=364
                         i32.const -32
                         return
                       end
@@ -3889,7 +3895,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                   local.get 15
                   if ;; label = @8
                     local.get 15
-                    i32.const 1
+                    i32.const 208
                     i32.eq
                     if ;; label = @9
                       local.get 0
@@ -4599,7 +4605,7 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                     i32.eqz
                     if ;; label = @9
                       local.get 0
-                      i32.const 1
+                      i32.const 208
                       i32.store offset=364 align=1
                       global.get 5
                       i32.load
@@ -4628,8 +4634,14 @@ expression: "wasmprinter::print_bytes(&t.wasm).unwrap()"
                         i32.store offset=28
                         local.get 0
                         i32.const 4199200
+                        local.get 0
+                        i32.load offset=364
+                        i32.add
                         call 4
                         if ;; label = @11
+                          local.get 0
+                          i32.const 0
+                          i32.store offset=364
                           i32.const -32
                           return
                         end

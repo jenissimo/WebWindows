@@ -59,6 +59,8 @@ struct Seen {
     accesses: Vec<Access>,
     /// What `hle_out32` answers.
     port: i32,
+    /// Times `preempt` lets the thread go on past the same deadline.
+    patience: u32,
     /// Times `preempt` lets the thread go on, with a new deadline.
     extensions: u32,
 }
@@ -196,6 +198,10 @@ impl Machine {
                 let preempt = move |mut caller: Caller<'_, Seen>, cpu_ptr: i32, eip: i32| {
                     let seen = caller.data_mut();
                     seen.preempted_at = Some(eip as u32);
+                    if seen.patience != 0 {
+                        seen.patience -= 1;
+                        return 0;
+                    }
                     if seen.extensions == 0 {
                         return 1;
                     }
@@ -656,6 +662,67 @@ fn a_thread_that_may_go_on_keeps_its_state() {
             ([EAX, EBX, ECX, EDX].map(|r| m.reg(r)), m.eflags())
         };
         assert_eq!(run(1000), run(0));
+    }
+}
+
+/// A thread that is stopped where a long loop enters its function again goes
+/// on in the loop, and what runs next starts at the beginning.
+#[test]
+fn a_long_loop_is_left_on_the_way_into_its_function() {
+    // xor eax, eax; again: add eax, ecx; rol eax, 3; dec ecx; jnz again; ret
+    let code = [
+        0x31, 0xc0, 0x01, 0xc8, 0xc1, 0xc0, 0x03, 0x49, 0x75, 0xf8, 0xc3,
+    ];
+    let again = CODE + 2;
+    let sum = |from: u32, left: u32| {
+        (left + 1..=from)
+            .rev()
+            .fold(0u32, |a, c| a.wrapping_add(c).rotate_left(3))
+    };
+    use wwt::osr::PERIOD;
+    let [checked, fast] = configs(PAGED);
+    for (kind, cfg) in [checked, fast, Config::default(), Config::fast()]
+        .into_iter()
+        .enumerate()
+    {
+        let mut m = Machine::new(&code, &cfg);
+        let mut start = |patience: u32, n: u32| {
+            m.store.data_mut().patience = patience;
+            let deadline = if cfg.lift.protected.is_some() {
+                m.retired()
+            } else {
+                0
+            };
+            m.set(cpu::PREEMPT_AT, deadline);
+            m.set_reg(ESP, STACK_TOP);
+            m.set_reg(ECX, n);
+            let to = m.run(CODE);
+            (to, m.store.data().preempted_at, m.reg(EAX), m.reg(ECX))
+        };
+        // Fast code looks at the deadline every 256 rounds, protected code in
+        // each and at the entry.
+        let mut stopped = 0;
+        for patience in (250..262).chain(PERIOD - 4..PERIOD + 8) {
+            let (to, at, eax, left) = start(patience, PERIOD + 100);
+            assert_eq!(eax, sum(PERIOD + 100, left), "{kind}: {patience}");
+            if to == Some(RETURN) {
+                assert_eq!(left, 0);
+                continue;
+            }
+            assert_eq!(
+                (to, at),
+                (Some(addr::YIELD), Some(again)),
+                "{kind}: {patience}"
+            );
+            stopped += 1;
+            let (to, _, eax, left) = start(u32::MAX, 5);
+            assert_eq!(
+                (to, eax, left),
+                (Some(RETURN), sum(5, 0), 0),
+                "{kind}: {patience}"
+            );
+        }
+        assert!(stopped > 5);
     }
 }
 
