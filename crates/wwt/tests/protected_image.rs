@@ -38,7 +38,8 @@ fn pages_and_calls(t: &Translation) -> (Option<BTreeSet<u32>>, usize) {
                     .filter(|i| matches!(i.ty, wasmparser::TypeRef::Func(_)))
                     .count() as u32;
             }
-            Payload::FunctionSection(section) => functions = section.count(),
+            // The second half are the small functions that nobody calls.
+            Payload::FunctionSection(section) => functions = section.count() / 2,
             Payload::CodeSectionEntry(body) => {
                 let first = imports + functions - entries;
                 for op in body.get_operators_reader().unwrap() {

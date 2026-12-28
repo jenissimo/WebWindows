@@ -182,6 +182,16 @@ const G_HLE_OUT32_CONFIG: u32 = 6;
 /// about 1 MB of stack; translated frames take up to a few hundred bytes.
 const MAX_CALL_DEPTH: u32 = 1000;
 
+/// A function with its length in front: no locals, `unreachable`, `end`.
+///
+/// V8 inlines by call counts, but takes a module with few small functions for
+/// one whose compiler has inlined already, and then lets a function grow to
+/// twice its size or 600 bytes instead of five times or 6000
+/// (`BudgetScaleFactor` in its `wasm/inlining-tree.h`). Translated functions
+/// are hardly ever under the 50 bytes it calls small. With one of these for
+/// each of them, half of a module is.
+const SMALL_FUNCTION: [u8; 4] = [3, 0, 0x00, 0x0b];
+
 /// How far (bytes) a load may be from an address that passed a check and
 /// still skip its own (see `check_covered`).
 const CHECK_WINDOW: u32 = 0x8000 - 16;
@@ -659,6 +669,11 @@ impl<'a> ModuleGen<'a> {
         for _ in entries {
             fsec.function(T_FN);
         }
+        // As many again that nobody calls (see `SMALL_FUNCTION`).
+        let count = needs.helpers.len() + usize::from(needs.page_walk) + entries.len();
+        for _ in 0..count {
+            fsec.function(T_FN);
+        }
         module.section(&fsec);
 
         // Element segment placing translated functions at table_base.
@@ -774,17 +789,17 @@ impl<'a> ModuleGen<'a> {
 
         // The module may be large: it is allocated once, with four bytes to
         // spare, so that a host can put the length in front without a copy.
-        let count = needs.helpers.len() + usize::from(needs.page_walk) + entries.len();
+        let small = SMALL_FUNCTION.repeat(count);
         let sizes: Vec<usize> = bodies.iter().map(|b| b.size(&needs)).collect();
         let entry_bytes: usize = sizes.iter().map(|&size| leb_len(size) + size).sum();
-        let code = leb_len(count) + helpers.len() + entry_bytes;
+        let code = leb_len(2 * count) + helpers.len() + entry_bytes + small.len();
         let size = start.len() + hints.len() + 1 + leb_len(code) + code + end.len() + traps;
         let mut out = Vec::with_capacity(size + 4);
         out.extend_from_slice(&start);
         out.extend_from_slice(&hints);
         out.push(SectionId::Code as u8);
         code.encode(&mut out);
-        count.encode(&mut out);
+        (2 * count).encode(&mut out);
         out.extend_from_slice(&helpers);
         let mut at = out.len();
         for (body, &size) in bodies.iter().zip(&sizes) {
@@ -797,6 +812,7 @@ impl<'a> ModuleGen<'a> {
             }
             out.extend_from_slice(&body.code()[copied..]);
         }
+        out.extend_from_slice(&small);
         out.extend_from_slice(&end);
         for (body, &size) in bodies.iter().zip(&sizes) {
             at += leb_len(size);

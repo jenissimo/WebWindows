@@ -157,7 +157,9 @@ fn code_is_the_same_in_any_order() {
             _ => {}
         }
     }
-    let called = &called[called.len() - FUNCTIONS..];
+    // The second half are the small functions that nobody calls.
+    let own = called.len() / 2;
+    let called = &called[own - FUNCTIONS..own];
     for (i, (called, expected)) in called.iter().zip(&calls).enumerate() {
         let mut called: Vec<&String> = called.iter().map(|&n| &names[n as usize]).collect();
         // A jump back asks whether to yield.
