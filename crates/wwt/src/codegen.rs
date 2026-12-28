@@ -179,8 +179,9 @@ const G_ZERO_L2: u32 = 4;
 const G_TICK: u32 = 5;
 /// 64-bit code only.
 const G_CODE_PAGES: u32 = 6;
-/// Protected mode, with `Needs::port_out32`.
-const G_HLE_OUT32_CONFIG: u32 = 6;
+/// 32-bit code: `CELLS` if the module has any, then `HLE_OUT32_CONFIG` with
+/// `Needs::port_out32`.
+const G_FIRST_OPTIONAL: u32 = 6;
 
 /// Translated calls nested in WebAssembly calls before one returns to the
 /// dispatch loop instead (`call_depth_enter`). Browsers give a worker
@@ -259,6 +260,9 @@ pub struct ModuleGen<'a> {
     smc_pages: Option<Vec<u32>>,
     /// See `with_usual_targets`.
     usual_targets: HashMap<u64, u64, BuildHasherDefault<AddrHasher>>,
+    /// Those of them that are in other modules, in the order of their cells
+    /// (`abi::CELLS_SECTION`).
+    far_targets: Vec<u64>,
 }
 
 /// What functions need of their module, each in the order of its first use.
@@ -429,6 +433,7 @@ impl<'a> ModuleGen<'a> {
             smc_ranges: Vec::new(),
             smc_pages: None,
             usual_targets: HashMap::default(),
+            far_targets: Vec::new(),
         }
     }
 
@@ -460,10 +465,19 @@ impl<'a> ModuleGen<'a> {
     }
 
     /// Where indirect calls mostly go, by return address: these compare and
-    /// call the function directly when it is one of the module's. Otherwise
-    /// the host knows that call, and it is not recorded either.
+    /// call the function directly when it is one of the module's, or take its
+    /// table index from a cell that the host fills. With target 0 the host
+    /// knows the call as one without a usual target. None of them is recorded.
     pub fn with_usual_targets(mut self, calls: &[(u64, u64)]) -> Self {
         self.usual_targets = calls.iter().copied().collect();
+        if !self.cfg.mem64 && !self.code64 {
+            let targets = self.usual_targets.values().copied();
+            self.far_targets = targets
+                .filter(|&addr| addr != 0 && self.direct_target(addr).is_none())
+                .collect();
+            self.far_targets.sort_unstable();
+            self.far_targets.dedup();
+        }
         self
     }
 
@@ -475,6 +489,13 @@ impl<'a> ModuleGen<'a> {
     fn usual_target(&self, ret: u64) -> Option<(u64, Callee)> {
         let addr = *self.usual_targets.get(&ret)?;
         Some((addr, self.direct_target(addr)?))
+    }
+
+    /// The same for one in another module, with the number of its cell.
+    fn far_target(&self, ret: u64) -> Option<(u64, u32)> {
+        let addr = *self.usual_targets.get(&ret)?;
+        let cell = self.far_targets.binary_search(&addr).ok()?;
+        Some((addr, cell as u32))
     }
 
     /// Type of the CPU pointer and of addresses into the memory.
@@ -660,6 +681,9 @@ impl<'a> ModuleGen<'a> {
         if self.code64 {
             globals.push(imports::CODE_PAGES);
         }
+        if !self.far_targets.is_empty() {
+            globals.push(imports::CELLS);
+        }
         if needs.port_out32 {
             globals.push(imports::HLE_OUT32_CONFIG);
         }
@@ -785,6 +809,11 @@ impl<'a> ModuleGen<'a> {
         };
         custom_section(&mut end, name, &map);
         custom_section(&mut end, abi::META_SECTION, meta_json.as_bytes());
+        if !self.far_targets.is_empty() {
+            let targets = self.far_targets.iter();
+            let data: Vec<u8> = targets.flat_map(|&t| (t as u32).to_le_bytes()).collect();
+            custom_section(&mut end, abi::CELLS_SECTION, &data);
+        }
         if !self.smc_ranges.is_empty() {
             let mut data = Vec::with_capacity(self.smc_ranges.len() * 8);
             for (start, end) in &self.smc_ranges {
@@ -1981,7 +2010,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// that declined, which changed nothing.
     fn port_out32(&mut self) -> u32 {
         let answer = self.tmp_i32;
-        self.emit(W::GlobalGet(G_HLE_OUT32_CONFIG));
+        let config = G_FIRST_OPTIONAL + u32::from(!self.m.far_targets.is_empty());
+        self.emit(W::GlobalGet(config));
         self.emit(W::LocalGet(0));
         self.emit(W::Call(F_FIRST_OPTIONAL + u32::from(self.m.has_mmio())));
         self.emit(W::LocalTee(answer));
@@ -2142,6 +2172,30 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 table_index: 0,
             });
         }
+    }
+
+    /// Calls the function at the address in `t`, whose table index is in
+    /// `cell` if it is the usual one at `addr`. Nothing that leads to the
+    /// index then depends on `t`, so the processor does not wait for it.
+    fn call_far(&mut self, t: u32, addr: u64, cell: u32) {
+        self.residue.lookups += 1;
+        self.emit(W::LocalGet(0));
+        self.local_get(t);
+        self.store_eip();
+        self.emit(W::LocalGet(0));
+        self.local_get(t);
+        self.code_const(addr);
+        self.emit(W::I32Ne);
+        self.if_unlikely_to(BlockType::Result(ValType::I32));
+        self.lookup_index(t);
+        self.emit(W::Else);
+        self.emit(W::GlobalGet(G_FIRST_OPTIONAL));
+        self.emit(W::I32Load(memarg(cell * 4, 2)));
+        self.emit(W::End);
+        self.emit(W::CallIndirect {
+            type_index: T_FN,
+            table_index: 0,
+        });
     }
 
     // ---- Structure -----------------------------------------------------------
@@ -2642,10 +2696,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
                                 self.call(callee, false);
                                 self.emit(W::End);
                             }
-                            None => {
-                                self.record_call(t, ret);
-                                self.call_lookup(t, false);
-                            }
+                            None => match self.m.far_target(ret) {
+                                Some((addr, cell)) => self.call_far(t, addr, cell),
+                                None => {
+                                    self.record_call(t, ret);
+                                    self.call_lookup(t, false);
+                                }
+                            },
                         }
                     }
                 }

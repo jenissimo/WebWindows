@@ -2218,6 +2218,7 @@ dependencies = [
  "iced-x86",
  "serde",
  "serde_json",
+ "wasmparser 0.261.0",
  "wasmtime",
  "wwt",
 ]

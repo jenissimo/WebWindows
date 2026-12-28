@@ -401,6 +401,8 @@ pub mod imports {
     /// `preempt(cpu, eip) -> yield?`: a loop's slice deadline passed; non-zero
     /// when the host switches threads (the thread resumes at `eip`).
     pub const PREEMPT: &str = "preempt";
+    /// Address of the cells of a module with a `CELLS_SECTION`.
+    pub const CELLS: &str = "cells";
     /// Address of a u32 millisecond counter the host keeps current.
     pub const TICK: &str = "tick";
 }
@@ -421,6 +423,11 @@ pub const RESIDUE_SECTION: &str = "wwt.residue";
 /// instruction (the position engines give for a trap there), its x86
 /// address, flags (`trap`) and the x86 memory operand's displacement.
 pub const TRAPS_SECTION: &str = "wwt.traps";
+/// Custom section with the x86 addresses of functions in other modules that
+/// this one mostly calls, as little-endian u32s. For each the host keeps a u32
+/// up to date, in this order from `imports::CELLS` on: what the lookup has for
+/// that address, so 0 when it has nothing.
+pub const CELLS_SECTION: &str = "wwt.cells";
 /// Protected mode: custom section with the pages a linked PE has code or jump
 /// tables on, as little-endian u32s.
 pub const SMC_PAGES_SECTION: &str = "wwt.smc_pages";
@@ -457,6 +464,7 @@ struct AbiJson {
     funcs64_section: &'static str,
     meta_section: &'static str,
     traps_section: &'static str,
+    cells_section: &'static str,
     trap: std::collections::BTreeMap<&'static str, u32>,
 }
 
@@ -607,6 +615,7 @@ fn abi() -> AbiJson {
         funcs64_section: FUNCS64_SECTION,
         meta_section: META_SECTION,
         traps_section: TRAPS_SECTION,
+        cells_section: CELLS_SECTION,
         trap: [
             ("WRITE", trap::WRITE),
             ("OPERAND", trap::OPERAND),
