@@ -24,6 +24,7 @@ mod bits;
 pub(crate) mod cfg;
 mod copies;
 mod fcmp;
+mod lanes;
 mod live;
 pub(crate) mod maskmem;
 mod memfwd;
@@ -48,6 +49,7 @@ struct Scratch {
     branches: fcmp::Tables,
     demand: bits::Demand,
     addresses: memfwd::Addresses,
+    low_bytes: Vec<u8>,
     defs: narrow::Defs,
     /// Instructions of a block being rebuilt.
     insts: Vec<Inst>,
@@ -538,6 +540,12 @@ pub fn forward_memory(f: &mut Function) -> usize {
     })
 }
 
+/// Drops the shuffles of scalar SSE operations that put a lane where it is
+/// already (see the `lanes` module). Returns how many.
+pub fn drop_lane_merges(f: &mut Function) -> usize {
+    with_scratch(|s| lanes::drop_merges(f, &mut s.low_bytes))
+}
+
 /// Branches on one floating-point comparison instead of the x87 status word
 /// it was copied into (see the `fcmp` module). Returns how many.
 pub fn fuse_fcmp(f: &mut Function) -> usize {
@@ -577,6 +585,9 @@ impl Scratch {
             self.copies.defs.resize(f.vtypes.len(), 1);
         }
         bits::demanded_bits(f, &self.cfg, &self.copies.defs, &mut self.demand);
+        if seen.shuffles {
+            lanes::drop_merges(f, &mut self.low_bytes);
+        }
         self.simplify(f, false);
         if memfwd::forward_memory(f, &self.values, &mut self.addresses) > 0 {
             self.simplify(f, false);
