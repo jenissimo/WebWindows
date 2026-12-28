@@ -8,6 +8,7 @@ use wasm_encoder::ValType;
 
 use super::val_type;
 use crate::ir::*;
+use crate::opt::StateMask;
 
 /// No local.
 pub const UNASSIGNED: u32 = u32::MAX;
@@ -34,6 +35,12 @@ const PURE: u8 = 4;
 const EFFECTS: u8 = 8;
 /// It is emitted at its use.
 const DEFERRED: u8 = 16;
+/// The use is the write-back at the block's end (see `Registers::sink`).
+const SUNK: u8 = 32;
+/// It neither writes state back nor faults.
+const QUIET: u8 = 64;
+/// It only copies a register or a constant.
+const SINKS: u8 = 128;
 
 /// An instruction or terminator as its registers.
 #[derive(Clone, Copy)]
@@ -141,6 +148,8 @@ pub struct Vreg {
     pub deferred: u32,
     /// Live across a block boundary.
     pub global: bool,
+    /// A temporary that one instruction uses, in its block.
+    pub used_once: bool,
 }
 
 /// Kinds of instructions in a function.
@@ -192,6 +201,18 @@ pub struct Registers {
     done: Vec<(u32, V)>,
     /// For `Stackifier::claim`.
     unclaimed: Vec<Reads>,
+    /// The state that is written back without a local, with the instruction
+    /// that defines it, in the order of the blocks (see `sink`).
+    sunk: Vec<(BlockId, V, u32)>,
+}
+
+/// What `Registers::assign` has to know about write-backs.
+pub struct WriteBacks<F> {
+    /// The state a block writes back at its end, of which nothing reads the
+    /// locals after that.
+    pub last: F,
+    /// Whether loads and stores can write state back, to fault.
+    pub checks: bool,
 }
 
 impl Registers {
@@ -322,7 +343,12 @@ impl Registers {
     /// boundary. Temporaries that live within one block share locals (per
     /// type) once their last use has passed; state and the other
     /// temporaries get dedicated ones.
-    pub fn assign(&mut self, f: &Function, global: &[V]) {
+    pub fn assign(
+        &mut self,
+        f: &Function,
+        global: &[V],
+        write_backs: WriteBacks<impl Fn(BlockId) -> StateMask>,
+    ) {
         let Registers {
             steps,
             reads,
@@ -333,8 +359,10 @@ impl Registers {
             pools,
             done,
             unclaimed,
+            sunk,
             ..
         } = self;
+        sunk.clear();
         locals.runs.clear();
         locals.count = 0;
         pools.iter_mut().for_each(Vec::clear);
@@ -368,9 +396,24 @@ impl Registers {
                 since: 0,
                 deferred: NOT_DEFERRED,
                 global: span.global,
+                used_once: span.used_once(v as V),
             });
         }
-        for b in &*blocks {
+        for (id, b) in blocks.iter().enumerate() {
+            let id = id as BlockId;
+            let first_sunk = sunk.len();
+            let last = (write_backs.last)(id);
+            if last != 0 {
+                sink(
+                    steps,
+                    reads,
+                    spans,
+                    (id, *b),
+                    last,
+                    write_backs.checks,
+                    sunk,
+                );
+            }
             for place in b.first..=b.last {
                 let before = steps[place as usize - 1].end as usize;
                 let Step { dst, end, .. } = steps[place as usize];
@@ -403,6 +446,16 @@ impl Registers {
                     pool.push(local);
                 }
             }
+            for &(.., k) in &sunk[first_sunk..] {
+                let place = (b.first + k) as usize;
+                for &v in &reads[steps[place - 1].end as usize..steps[place].end as usize] {
+                    if std::mem::replace(&mut spans[v as usize].first_def, NOT_SHARING)
+                        != NOT_SHARING
+                    {
+                        pools[f.vtypes[v as usize] as usize].push(vregs[v as usize].local);
+                    }
+                }
+            }
             let mut stack = Stackifier {
                 steps: &mut *steps,
                 reads: &*reads,
@@ -424,6 +477,72 @@ impl Registers {
     pub fn is_deferred(&self, b: BlockId, k: usize) -> bool {
         self.steps[self.blocks[b as usize].first as usize + k].role & DEFERRED != 0
     }
+
+    /// Whether block `b`'s write-back reads state where it was defined
+    /// (`sunk`) or, after it, from its local again.
+    pub fn write_back(&mut self, b: BlockId, sunk: bool) {
+        let first = self.sunk.partition_point(|s| s.0 < b);
+        for &(block, v, k) in &self.sunk[first..] {
+            if block != b {
+                break;
+            }
+            self.vregs[v as usize].deferred = if sunk { k } else { NOT_DEFERRED };
+        }
+    }
+}
+
+/// Finds the state among `rest` whose last definition in `block` only copies
+/// a register or a constant. The write-back at the block's end takes it from
+/// there, saving a local.set/local.get pair: V8 inlines by the length of a
+/// function's code.
+fn sink(
+    steps: &mut [Step],
+    reads: &[V],
+    spans: &mut [Span],
+    (block, b): (BlockId, Steps),
+    mut rest: StateMask,
+    checks: bool,
+    sunk: &mut Vec<(BlockId, V, u32)>,
+) {
+    let state_bit = |v: V| if v < NUM_STATE { 1u64 << v } else { 0 };
+    // The state defined after the current step.
+    let mut defined = 0;
+    let first = sunk.len();
+    for place in (b.first as usize..=b.last as usize).rev() {
+        if rest == 0 {
+            break;
+        }
+        let Step { dst, end, role } = steps[place];
+        let operands = &reads[steps[place - 1].end as usize..end as usize];
+        if dst != NOTHING && dst < NUM_STATE {
+            let bit = state_bit(dst);
+            let source = match operands {
+                _ if rest & bit == 0 || role & SINKS == 0 => false,
+                [] => true,
+                &[v] if v < NUM_STATE => defined & state_bit(v) == 0,
+                &[v] => spans[v as usize].defs == 1 && !spans[v as usize].used_once(v),
+                _ => false,
+            };
+            if source {
+                steps[place].role |= DEFERRED | SUNK;
+                sunk.push((block, dst, place as u32 - b.first));
+                if let &[v] = operands {
+                    spans[v as usize].last_use = b.last;
+                }
+            }
+            rest &= !bit;
+            defined |= bit;
+        }
+        if place != b.last as usize {
+            if role & (PURE | QUIET) == 0 && (role & (EFFECTS | LAST) == 0 || checks) {
+                rest = 0;
+            }
+        }
+        for &v in operands {
+            rest &= !state_bit(v);
+        }
+    }
+    sunk[first..].reverse();
 }
 
 // A temporary used once, in the same block, by an instruction that reads
@@ -467,6 +586,9 @@ impl Stackifier<'_> {
         let mut cursor = user;
         self.operands_of(user, PURE | EFFECTS);
         while let Some(reads) = self.unclaimed.last_mut() {
+            while cursor != self.first && self.steps[cursor - 1].role & SUNK != 0 {
+                cursor -= 1;
+            }
             if reads.start == reads.end || cursor == self.first {
                 self.unclaimed.pop();
                 continue;
@@ -526,8 +648,12 @@ pub fn in_order<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> Option<&'a [V]> {
 #[inline(always)]
 fn operands<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> (&'a [V], u8) {
     let (n, role) = match op {
-        Op::Const(_) => (0, PURE),
-        Op::Copy(a) | Op::Un(_, a) => {
+        Op::Const(_) => (0, PURE | SINKS),
+        Op::Copy(a) => {
+            buf[0] = *a;
+            (1, IN_ORDER | PURE | SINKS)
+        }
+        Op::Un(_, a) => {
             buf[0] = *a;
             (1, IN_ORDER | PURE)
         }
@@ -601,7 +727,8 @@ fn operands<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> (&'a [V], u8) {
             *buf = [*a, *b, *c];
             (3, 0)
         }
-        Op::CallHelper(_, args) | Op::Vec(_, args) => return (args, 0),
+        Op::CallHelper(_, args) => return (args, 0),
+        Op::Vec(_, args) => return (args, QUIET),
         Op::Cond(_) | Op::Eflags | Op::Fence | Op::CheckFetch { .. } => (0, 0),
     };
     (&buf[..n], role)
@@ -610,6 +737,104 @@ fn operands<'a>(op: &'a Op, buf: &'a mut [V; 3]) -> (&'a [V], u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STATE: StateMask = 1 << EAX | 1 << ECX | 1 << EDX;
+
+    /// The state of block 0 that `code` leaves to the write-back at its end.
+    fn sunk(checks: bool, code: impl FnOnce(&mut dyn FnMut(Option<V>, Op) -> V)) -> Vec<(V, u32)> {
+        let mut f = Function::new(0x1000);
+        f.new_block(0x1000);
+        code(&mut |dst, op| {
+            let dst = dst.unwrap_or_else(|| f.new_vreg(Ty::I32));
+            f.blocks[0].insts.push(Inst {
+                dst: (!matches!(op, Op::Store { .. })).then_some(dst),
+                op,
+                eip: 0x1000,
+            });
+            dst
+        });
+        f.blocks[0].term = Term::Exit(0x2000);
+        let mut regs = Registers::default();
+        regs.read(&f);
+        let last = |_| STATE;
+        regs.assign(&f, &[], WriteBacks { last, checks });
+        for (k, inst) in f.blocks[0].insts.iter().enumerate() {
+            let left = regs
+                .sunk
+                .contains(&(0, inst.dst.unwrap_or(NOTHING), k as u32));
+            assert!(!left || regs.is_deferred(0, k));
+        }
+        regs.sunk.iter().map(|&(_, v, k)| (v, k)).collect()
+    }
+
+    #[test]
+    fn the_last_write_back_takes_copies_from_their_source() {
+        let mem = Mem::guest(4);
+        let load = |addr| Op::Load { addr, mem };
+        let sum = |v| Op::Bin(BinOp::I32Add, v, v);
+        let code = |inst: &mut dyn FnMut(Option<V>, Op) -> V| {
+            let t = inst(None, load(ESP));
+            inst(Some(EAX), Op::Copy(t));
+            inst(Some(ECX), Op::Const(5));
+            inst(None, sum(t));
+            inst(None, load(ESP));
+        };
+        assert_eq!(sunk(false, code), [(EAX, 1), (ECX, 2)]);
+        // The load after them can fault and writes them back.
+        assert_eq!(sunk(true, code), []);
+        let read_later = |inst: &mut dyn FnMut(Option<V>, Op) -> V| {
+            let t = inst(None, load(ESP));
+            inst(Some(EAX), Op::Copy(t));
+            inst(Some(ECX), Op::Copy(EAX));
+            inst(None, sum(t));
+        };
+        assert_eq!(sunk(false, read_later), [(ECX, 2)]);
+        let source_changes = |inst: &mut dyn FnMut(Option<V>, Op) -> V| {
+            inst(Some(ECX), Op::Copy(EAX));
+            inst(Some(EAX), Op::Const(1));
+            inst(Some(EDX), sum(EAX));
+        };
+        assert_eq!(sunk(false, source_changes), []);
+        // It would move the local, not save one.
+        let used_once = |inst: &mut dyn FnMut(Option<V>, Op) -> V| {
+            let t = inst(None, load(ESP));
+            inst(Some(EAX), Op::Copy(t));
+        };
+        assert_eq!(sunk(false, used_once), []);
+    }
+
+    #[test]
+    fn a_source_keeps_its_local_until_the_write_back() {
+        let mut f = Function::new(0x1000);
+        f.new_block(0x1000);
+        let (t, u) = (f.new_vreg(Ty::I32), f.new_vreg(Ty::I32));
+        let sum = |v| Op::Bin(BinOp::I32Add, v, v);
+        for (dst, op) in [
+            (t, sum(ESP)),
+            (EAX, Op::Copy(t)),
+            (ECX, sum(t)),
+            (u, sum(ESP)),
+            (EDX, sum(u)),
+        ] {
+            let (dst, eip) = (Some(dst), 0x1000);
+            f.blocks[0].insts.push(Inst { dst, op, eip });
+        }
+        let mut regs = Registers::default();
+        regs.read(&f);
+        let local = |regs: &Registers, v: V| regs.vregs[v as usize].local;
+        let (last, checks) = (|_| 0, false);
+        regs.assign(&f, &[], WriteBacks { last, checks });
+        assert_eq!(local(&regs, t), local(&regs, u));
+        let last = |_| STATE;
+        regs.read(&f);
+        regs.assign(&f, &[], WriteBacks { last, checks });
+        assert_ne!(local(&regs, t), local(&regs, u));
+        assert_eq!(regs.vregs[EAX as usize].deferred, NOT_DEFERRED);
+        regs.write_back(0, true);
+        assert_eq!(regs.vregs[EAX as usize].deferred, 1);
+        regs.write_back(0, false);
+        assert_eq!(regs.vregs[EAX as usize].deferred, NOT_DEFERRED);
+    }
 
     #[test]
     fn operands_are_those_the_operation_uses() {

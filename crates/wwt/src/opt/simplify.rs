@@ -54,6 +54,8 @@ pub(super) struct Seen {
     pub cpu_offsets: bool,
     /// Comparisons of f64 values.
     pub f64_compares: bool,
+    /// Shuffles of vectors.
+    pub shuffles: bool,
 }
 
 impl Values {
@@ -177,6 +179,10 @@ pub(super) fn simplify(f: &mut Function, values: &mut Values) -> Seen {
                     None => None,
                 },
                 Op::Copy(s) => cst(*s).map(Op::Const),
+                Op::Vec(VecOp::Shuffle(_), _) => {
+                    seen.shuffles = true;
+                    None
+                }
                 _ => None,
             };
             if let Some(op) = new {

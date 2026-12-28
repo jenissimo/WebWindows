@@ -43,6 +43,8 @@ pub struct Reentry {
     /// The lifted entry after block zero is replaced by the OSR dispatcher.
     pub moved_entry: BlockId,
     pub latches: Vec<BlockId>,
+    /// Where the function enters itself again, right behind a latch.
+    pub exits: Vec<BlockId>,
 }
 
 /// The headers of `f` that get a re-entry point, and whether it took an
@@ -230,10 +232,12 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     f.blocks[cur as usize].term = Term::Jump(old_entry);
     // Back edges: count, and re-enter when the count runs out.
     let mut latches = Vec::with_capacity(headers.len());
+    let mut exits = Vec::with_capacity(headers.len());
     for &h in headers {
         let addr = f.blocks[h as usize].addr;
         let latch = f.new_block(addr);
         let exit = f.new_block(addr);
+        exits.push(exit);
         // When the counter runs out: look at the deadline, and re-enter
         // every PERIOD back edges.
         let slow = f.new_block(addr);
@@ -320,5 +324,6 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     Reentry {
         moved_entry: old_entry,
         latches,
+        exits,
     }
 }
