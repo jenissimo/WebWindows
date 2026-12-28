@@ -2549,8 +2549,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let addr = *addr;
                 // Demand translation can split a loop across modules at a
                 // known code entry. Its backward exit is still a back edge.
-                // (In protected mode every function's entry checks.)
-                if addr <= blk.addr && !f.protected {
+                // (In protected mode every function's entry checks, and a loop
+                // that enters its function again has just checked.)
+                let checked = f.protected
+                    || self
+                        .osr_reentry
+                        .as_ref()
+                        .is_some_and(|reentry| reentry.exits.contains(&x));
+                if addr <= blk.addr && !checked {
                     self.preempt_at(addr, dirty);
                 }
                 self.write_back(x, dirty);

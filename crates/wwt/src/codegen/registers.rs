@@ -404,7 +404,15 @@ impl Registers {
             let first_sunk = sunk.len();
             let last = (write_backs.last)(id);
             if last != 0 {
-                sink(steps, reads, spans, (id, *b), last, write_backs.checks, sunk);
+                sink(
+                    steps,
+                    reads,
+                    spans,
+                    (id, *b),
+                    last,
+                    write_backs.checks,
+                    sunk,
+                );
             }
             for place in b.first..=b.last {
                 let before = steps[place as usize - 1].end as usize;
@@ -751,7 +759,9 @@ mod tests {
         let last = |_| STATE;
         regs.assign(&f, &[], WriteBacks { last, checks });
         for (k, inst) in f.blocks[0].insts.iter().enumerate() {
-            let left = regs.sunk.contains(&(0, inst.dst.unwrap_or(NOTHING), k as u32));
+            let left = regs
+                .sunk
+                .contains(&(0, inst.dst.unwrap_or(NOTHING), k as u32));
             assert!(!left || regs.is_deferred(0, k));
         }
         regs.sunk.iter().map(|&(_, v, k)| (v, k)).collect()
