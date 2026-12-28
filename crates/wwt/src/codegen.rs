@@ -39,7 +39,7 @@ mod registers;
 mod store_spans;
 
 pub(crate) use registers::Registers;
-use registers::{in_order, NOT_DEFERRED, NO_BLOCK, UNASSIGNED};
+use registers::{in_order, WriteBacks, NOT_DEFERRED, NO_BLOCK, UNASSIGNED};
 use store_spans::StoreSpans;
 
 /// Append-only order for the x86 per-CPU event snapshot. Counts wrap at 2^32.
@@ -1375,7 +1375,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
             pc_mode: None,
             rounding: None,
         };
-        g.t.regs.assign(f, a.global());
+        let mut regs = std::mem::take(&mut g.t.regs);
+        let write_backs = WriteBacks {
+            last: |b| g.last_write_back(b),
+            checks: m.cfg.mem_checks && !m.cfg.mem_traps,
+        };
+        regs.assign(f, a.global(), write_backs);
+        g.t.regs = regs;
         g.bound_values();
         let occurs = g.t.regs.occurs;
         g.tmp_i32 = g.new_local(ValType::I32);
@@ -1572,6 +1578,24 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
+    /// Pushes the address `v`, which the code of its use reads nowhere else.
+    /// If the instruction before puts it into its local, it stays on the
+    /// stack instead, unless something else uses it.
+    fn get_address(&mut self, v: V, local: u32) {
+        let vreg = &self.t.regs.vregs[v as usize];
+        match self.t.last_set {
+            Some((at, end, set))
+                if vreg.used_once
+                    && vreg.local == local
+                    && (end, set) == (self.t.out.len(), local) =>
+            {
+                self.t.last_set = None;
+                self.t.out.truncate(at);
+            }
+            _ => self.emit(W::LocalGet(local)),
+        }
+    }
+
     /// Emits `i`, which owns no memory (see `branch_table`).
     #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
@@ -1716,6 +1740,37 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.count(Event::StateStore, stores);
         self.count(Event::FlagStore, flags);
+    }
+
+    /// The state block `b` writes back before it leaves the function or calls
+    /// another, as far as no code reads its locals after that.
+    fn last_write_back(&self, b: BlockId) -> StateMask {
+        let f = self.f;
+        if f.protected || f.mode != Mode::X86 || self.mem64() {
+            return 0;
+        }
+        if let Some(reentry) = &self.osr_reentry {
+            if reentry.latches.contains(&b) {
+                return 0;
+            }
+        }
+        let block = &f.blocks[b as usize];
+        let kept = match block.term {
+            Term::Ret(_) | Term::JmpInd(..) | Term::Native(_) => 0,
+            Term::Exit(addr) if addr > block.addr => 0,
+            Term::Call { cont, .. } if !self.retreats(b, cont) => {
+                self.a.state_live_in(cont) & opt::call_preserved(f)
+            }
+            _ => return 0,
+        };
+        self.a.dirty_end(b) & self.cfg.sync(f, b) & !kept
+    }
+
+    /// The write-back at the end of block `b`.
+    fn write_back(&mut self, b: BlockId, mask: StateMask) {
+        self.t.regs.write_back(b, true);
+        self.sync(mask);
+        self.t.regs.write_back(b, false);
     }
 
     fn reload(&mut self, mask: StateMask) {
@@ -2358,6 +2413,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 } else {
                     None
                 };
+                // To a block that has a label it is one instruction.
+                let jumps = |b: BlockId| {
+                    self.structured && !self.retreats(x, b) && self.t.blocks[b as usize].merge
+                };
+                if dead_end.is_none() && (jumps(t) || jumps(f)) {
+                    let (taken, next) = if jumps(t) { (t, f) } else { (f, t) };
+                    self.get(cond);
+                    if taken == f {
+                        self.emit(W::I32Eqz);
+                    }
+                    self.emit(W::BrIf(self.label(x, taken)));
+                    self.t.steps.push(BodyStep::Branch(x, next));
+                    return;
+                }
                 self.get(cond);
                 if dead_end.is_some_and(|(first, _)| first == f) {
                     self.emit(W::I32Eqz);
@@ -2412,7 +2481,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             Term::Call { target, ret, cont } => {
                 let (ret, cont) = (*ret, *cont);
-                self.sync(dirty);
+                self.write_back(x, dirty);
                 self.call_depth_enter(target);
                 match target {
                     CallTarget::Direct(addr) => match self.m.direct_target(*addr) {
@@ -2484,7 +2553,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 if addr <= blk.addr && !f.protected {
                     self.preempt_at(addr, dirty);
                 }
-                self.sync(dirty);
+                self.write_back(x, dirty);
                 match self.m.direct_target(addr) {
                     Some(callee) => {
                         self.count(Event::DirectExit, 1);
@@ -2508,12 +2577,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             Term::Ret(v) => {
                 self.count(Event::Return, 1);
-                self.sync(dirty);
+                self.write_back(x, dirty);
                 self.get_code(*v);
                 self.emit(W::Return);
             }
             Term::JmpInd(v, _) => {
-                self.sync(dirty);
+                self.write_back(x, dirty);
                 self.get_code(*v);
                 let t = self.tmp_code();
                 self.emit(W::LocalSet(t));
@@ -2525,7 +2594,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.raise(dirty, *code, *eip);
             }
             Term::Native(n) => {
-                self.sync(dirty);
+                self.write_back(x, dirty);
                 self.emit(W::LocalGet(0));
                 self.call_native(n, true);
             }
@@ -3684,10 +3753,15 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.t.trap_sites.push(TrapSite { at, eip, write });
     }
 
-    /// Pushes the address of a trapping access (see `trap_access`).
-    fn trap_addr(&mut self, la: u32, off: u32) {
+    /// Pushes the address of a trapping access (see `trap_access`): `v`, which
+    /// is in local `la`.
+    fn trap_addr(&mut self, v: V, la: u32, off: u32) {
         self.residue.traps += 1;
-        self.emit(W::LocalGet(la));
+        if self.record_span.is_some() {
+            self.emit(W::LocalGet(la));
+        } else {
+            self.get_address(v, la);
+        }
         self.emit(W::I32Const(off.wrapping_sub(NULL_LIMIT) as i32));
         self.emit(W::I32Add);
     }
@@ -3715,7 +3789,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(load_instr(ty, mem, true));
             self.emit(W::End);
         } else {
-            self.emit(W::LocalGet(la));
+            self.get_address(addr, la);
             self.covered_trap_site(addr, mem, inst.eip, false);
             self.emit(load_instr(ty, mem, mem.atomic));
         }
@@ -3750,7 +3824,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(store_instr(vty, mem, true));
             self.emit(W::End);
         } else {
-            self.emit(W::LocalGet(la));
+            if self.record_span.is_some() {
+                self.emit(W::LocalGet(la));
+            } else {
+                self.get_address(addr, la);
+            }
             self.get(val);
             self.covered_trap_site(addr, mem, eip, true);
             self.emit(store_instr(vty, mem, mem.atomic));
@@ -3798,7 +3876,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 let checks = self.needs_check(mem) && !self.check_covered(*addr, mem.offset);
                 if checks && self.trap_access(*addr, mem) {
                     let la = self.addr_local(*addr);
-                    self.trap_addr(la, mem.offset);
+                    self.trap_addr(*addr, la, mem.offset);
                     self.trap_site(inst.eip, false);
                     self.emit(load_instr(ty.unwrap(), &trap_mem(mem), false));
                     self.checked(*addr, mem.offset);
@@ -3815,7 +3893,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.check_store(*addr, mem.offset, mem.size, true, dirty, inst.eip);
                     let la = self.addr_local(*addr);
                     self.record_code_write(la, mem.offset, false);
-                    self.trap_addr(la, mem.offset);
+                    self.trap_addr(*addr, la, mem.offset);
                     self.get(*val);
                     self.trap_site(inst.eip, true);
                     self.emit(store_instr(self.f.ty(*val), &trap_mem(mem), false));
