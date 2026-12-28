@@ -16,7 +16,7 @@ use wasmtime::{
     MemoryTypeBuilder, Module, Mutability, Ref, RefType, SharedMemory, Store, Table, TableType,
     Val, ValType,
 };
-use wwt::abi::{addr, cpu, fault, store_map};
+use wwt::abi::{addr, cpu, fault, store_map, CELLS_SECTION};
 use wwt::discover::{Discovery, FlatCode, SeedKind};
 use wwt::ir::Term;
 use wwt::pe::PeFile;
@@ -40,7 +40,8 @@ const EAX: u32 = 0;
 const ESP: u32 = 4;
 
 /// Second levels of the lookup, one for each page with translations.
-const L2: u32 = PAGE_TLB + 0x10_0000;
+const CELLS: u32 = PAGE_TLB + 0x10_0000;
+const L2: u32 = CELLS + 0x1000;
 const L2_TABLES: u32 = 128;
 const SLOTS: u32 = 4096;
 
@@ -164,6 +165,8 @@ struct Machine {
     store: Store<Host>,
     table: Table,
     slots: u32,
+    /// The targets of the modules' cells, which follow one another.
+    cells: Vec<u32>,
     tables: u32,
     /// The entries of all translations, and the code outside the images.
     known: BTreeSet<u64>,
@@ -267,6 +270,7 @@ impl Machine {
             store,
             table,
             slots: 1,
+            cells: vec![],
             tables: 0,
             known: BTreeSet::new(),
             code: vec![],
@@ -326,6 +330,7 @@ impl Machine {
             "memory" => self.memory.clone().into(),
             "table" => self.table.into(),
             "table_base" => global(self.slots)?.into(),
+            "cells" => global(CELLS + self.cells.len() as u32 * 4)?.into(),
             "lookup_l1" => global(L1)?.into(),
             "guest_limit" => global(NATIVE_BASE - 16)?.into(),
             "store_map" => global(STORE_MAP)?.into(),
@@ -345,6 +350,14 @@ impl Machine {
         let names: Vec<String> = module.imports().map(|i| i.name().to_string()).collect();
         let imports: Vec<Extern> = names.iter().map(|n| self.import(n).unwrap()).collect();
         Instance::new(&mut self.store, &module, &imports).unwrap();
+        for payload in wasmparser::Parser::new(0).parse_all(&translation.wasm) {
+            if let wasmparser::Payload::CustomSection(c) = payload.unwrap() {
+                if c.name() == CELLS_SECTION {
+                    let targets = c.data().as_chunks().0.iter();
+                    self.cells.extend(targets.map(|&t| u32::from_le_bytes(t)));
+                }
+            }
+        }
         for &entry in &translation.entries {
             let (page, slot) = (entry as u32 >> 12, self.slots);
             self.slots += 1;
@@ -362,6 +375,13 @@ impl Machine {
             let byte = read(&self.memory, map) as u8 | store_map::CODE;
             write(&self.memory, map, &[byte]);
             self.known.insert(entry);
+        }
+        self.fill_cells();
+    }
+
+    fn fill_cells(&self) {
+        for (i, &target) in self.cells.iter().enumerate() {
+            poke(&self.memory, CELLS + i as u32 * 4, self.lookup(target));
         }
     }
 
@@ -853,23 +873,35 @@ fn a_call_goes_where_its_pointer_leads() {
     }
 }
 
+/// Its table index is in the module or in a cell, which the host empties when
+/// the function is gone.
 #[test]
 fn a_call_of_its_usual_target_needs_no_lookup() {
     let (images, ret) = calls_through_pointers();
-    for (usual, entered) in [(vec![(ret, ADD)], 1), (vec![], 1 + 2 * 50)] {
+    let often = 1 + 2 * 50;
+    for (f, usual, emptied, entered) in [
+        (ADD, vec![(ret, ADD)], false, 1),
+        (ADD, vec![], false, often),
+        (B, vec![(ret, B)], false, 1),
+        (B, vec![(ret, B)], true, often),
+        (B, vec![(ret, 0)], false, often),
+    ] {
         let mut machine = Machine::with_usual_targets(&images, None, &[], &usual, false);
         for i in 0..4 {
-            poke(&machine.memory, DATA + i * 4, ADD);
+            poke(&machine.memory, DATA + i * 4, f);
         }
-        let table = read(&machine.memory, L1 + (ADD >> 12) * 4);
-        let slot = table + (ADD & 0xfff) * 4;
+        let table = read(&machine.memory, L1 + (f >> 12) * 4);
+        let slot = table + (f & 0xfff) * 4;
         // With the dispatcher's slot, every lookup of it unwinds.
         let known = read(&machine.memory, slot);
         poke(&machine.memory, slot, 0);
+        if emptied {
+            machine.fill_cells();
+        }
         machine.start(0, 50);
         let mut eip = A;
         while eip != addr::STOP {
-            if eip == ADD {
+            if eip == f {
                 poke(&machine.memory, slot, known);
             }
             eip = machine.step(0, eip);
