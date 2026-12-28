@@ -161,7 +161,8 @@ fn branch_hints_name_the_checks() {
                 _ => {}
             }
         }
-        for own in [bodies.len() - 2, bodies.len() - 1] {
+        // The second half are the small functions that nobody calls.
+        for own in [bodies.len() / 2 - 2, bodies.len() / 2 - 1] {
             let count = hints
                 .iter()
                 .filter(|h| h.0 as usize == imported + own)
