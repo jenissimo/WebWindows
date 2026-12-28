@@ -6,13 +6,16 @@
 
 use wasm_encoder::{BlockType, Encode, Instruction as W, MemArg};
 
+/// As long as a `local.set` of the same local.
+pub const LOCAL_TEE: u8 = 0x22;
+
 /// Appends `i` as `Instruction::encode` does.
 #[inline(always)]
 pub fn put(out: &mut Vec<u8>, i: &W) {
     match i {
         W::LocalGet(n) => op_index(out, 0x20, *n),
         W::LocalSet(n) => op_index(out, 0x21, *n),
-        W::LocalTee(n) => op_index(out, 0x22, *n),
+        W::LocalTee(n) => op_index(out, LOCAL_TEE, *n),
         W::GlobalGet(n) => op_index(out, 0x23, *n),
         W::I32Const(n) => op_signed(out, 0x41, *n as i64),
         W::I64Const(n) => op_signed(out, 0x42, *n),

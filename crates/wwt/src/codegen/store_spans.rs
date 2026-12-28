@@ -241,13 +241,17 @@ impl StoreSpans {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Registers;
+    use super::super::{Registers, WriteBacks};
     use super::*;
 
     fn read(f: &Function, last: bool) -> StoreSpans {
         let mut regs = Registers::default();
         regs.read(f);
-        regs.assign(f, &[]);
+        let write_backs = WriteBacks {
+            last: |_| 0,
+            checks: false,
+        };
+        regs.assign(f, &[], write_backs);
         let mut spans = StoreSpans::default();
         spans.read(&f.blocks[0], &regs.vregs, last);
         spans
