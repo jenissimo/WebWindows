@@ -121,6 +121,10 @@ pub struct CodegenConfig {
     /// consistent atomics on shared memory. Two kinds of `lock`ed operations
     /// stay plain: misaligned ones on a 64-bit memory, and `cmpxchg16b`.
     pub atomics: bool,
+    /// 32-bit x86 on a 32-bit memory: indirect calls the host does not know
+    /// (see `ModuleGen::with_usual_targets`) note where they go in the CPU
+    /// struct (`cpu::CALL_TARGETS`), for the host to learn those targets.
+    pub record_calls: bool,
 }
 
 impl Default for CodegenConfig {
@@ -137,6 +141,7 @@ impl Default for CodegenConfig {
             guest_limit: None,
             osr: true,
             atomics: false,
+            record_calls: false,
         }
     }
 }
@@ -252,6 +257,8 @@ pub struct ModuleGen<'a> {
     code: Option<&'a dyn CodeSource>,
     smc_ranges: Vec<(u32, u32)>,
     smc_pages: Option<Vec<u32>>,
+    /// See `with_usual_targets`.
+    usual_targets: HashMap<u64, u64, BuildHasherDefault<AddrHasher>>,
 }
 
 /// What functions need of their module, each in the order of its first use.
@@ -421,6 +428,7 @@ impl<'a> ModuleGen<'a> {
             code: None,
             smc_ranges: Vec::new(),
             smc_pages: None,
+            usual_targets: HashMap::default(),
         }
     }
 
@@ -451,8 +459,22 @@ impl<'a> ModuleGen<'a> {
         self
     }
 
+    /// Where indirect calls mostly go, by return address: these compare and
+    /// call the function directly when it is one of the module's. Otherwise
+    /// the host knows that call, and it is not recorded either.
+    pub fn with_usual_targets(mut self, calls: &[(u64, u64)]) -> Self {
+        self.usual_targets = calls.iter().copied().collect();
+        self
+    }
+
     fn direct_target(&self, addr: u64) -> Option<Callee> {
         self.func_index.get(&addr).map(|&i| Callee::Function(i))
+    }
+
+    /// Of the indirect call that returns to `ret`.
+    fn usual_target(&self, ret: u64) -> Option<(u64, Callee)> {
+        let addr = *self.usual_targets.get(&ret)?;
+        Some((addr, self.direct_target(addr)?))
     }
 
     /// Type of the CPU pointer and of addresses into the memory.
@@ -1513,6 +1535,26 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::End);
     }
 
+    /// Notes an indirect call and where it goes (`CodegenConfig::record_calls`).
+    fn record_call(&mut self, target: u32, ret: u64) {
+        if !self.m.cfg.record_calls
+            || self.m.usual_targets.contains_key(&ret)
+            || self.mem64()
+            || self.f.mode != Mode::X86
+        {
+            return;
+        }
+        let slot = cpu::call_target_slot(ret as u32);
+        for (at, value) in [
+            (slot, W::I32Const(ret as i32)),
+            (slot + 4, W::LocalGet(target)),
+        ] {
+            self.emit(W::LocalGet(0));
+            self.emit(value);
+            self.emit(W::I32Store(memarg(at, 2)));
+        }
+    }
+
     /// Emits `i`, which owns no memory (see `branch_table`).
     #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
@@ -1529,8 +1571,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// An `if` whose code hardly ever runs: checks that fail, calls to the
     /// host.
     fn if_unlikely(&mut self) {
+        self.if_unlikely_to(BlockType::Empty);
+    }
+
+    fn if_unlikely_to(&mut self, result: BlockType) {
         self.t.unlikely.push(self.t.out.len() as u32);
-        self.emit(W::If(BlockType::Empty));
+        self.emit(W::If(result));
     }
 
     /// Emits a call or, with `tail`, a tail call.
@@ -2366,7 +2412,25 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.count(Event::IndirectCall, 1);
                         #[cfg(feature = "call-samples")]
                         self.sample_call(t, ret, dirty, cont);
-                        self.call_lookup(t, false);
+                        match self.m.usual_target(ret) {
+                            Some((addr, callee)) => {
+                                self.emit(W::LocalGet(t));
+                                self.code_const(addr);
+                                self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
+                                self.if_unlikely_to(BlockType::Result(self.m.code_type()));
+                                self.call_lookup(t, false);
+                                self.emit(W::Else);
+                                self.count(Event::DirectCall, 1);
+                                self.residue.calls += 1;
+                                self.emit(W::LocalGet(0));
+                                self.call(callee, false);
+                                self.emit(W::End);
+                            }
+                            None => {
+                                self.record_call(t, ret);
+                                self.call_lookup(t, false);
+                            }
+                        }
                     }
                 }
                 // Continue inline only if the callee returned to us.

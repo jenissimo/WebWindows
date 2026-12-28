@@ -34,7 +34,7 @@ const WRITABLE: u32 = 0x0050_0000;
 const DATA: u32 = 0x0060_0000;
 /// The stacks of two threads.
 const STACKS: [u32; 2] = [0x0070_0000, 0x0071_0000];
-const CPUS: [u32; 2] = [CPU, CPU + 0x1000];
+const CPUS: [u32; 2] = [CPU, CPU + 0x8000];
 
 const EAX: u32 = 0;
 const ESP: u32 = 4;
@@ -199,6 +199,7 @@ fn image_config(whole: bool, parallel: bool) -> Config {
     cfg.lift.define_all_flags = whole;
     (cfg.lift.smc_checks, cfg.codegen.smc_checks) = (true, true);
     (cfg.lift.smc_record, cfg.codegen.smc_record) = (true, true);
+    cfg.codegen.record_calls = true;
     cfg
 }
 
@@ -212,6 +213,16 @@ fn writable_config(parallel: bool) -> Config {
 
 impl Machine {
     fn new(images: &[Image], writable: Option<Code>, profile: &[u32], parallel: bool) -> Machine {
+        Machine::with_usual_targets(images, writable, profile, &[], parallel)
+    }
+
+    fn with_usual_targets(
+        images: &[Image],
+        writable: Option<Code>,
+        profile: &[u32],
+        usual_targets: &[(u32, u32)],
+        parallel: bool,
+    ) -> Machine {
         let mut engine = EngineConfig::new();
         engine.wasm_threads(true).wasm_tail_call(true);
         engine.wasm_simd(true).wasm_bulk_memory(true);
@@ -263,7 +274,9 @@ impl Machine {
             entered: 0,
             images: vec![],
         };
-        let cfg = image_config(true, parallel);
+        let mut cfg = image_config(true, parallel);
+        let wide = |&(ret, to): &(u32, u32)| (ret as u64, to as u64);
+        cfg.usual_targets = usual_targets.iter().map(wide).collect();
         for Image { code, functions } in images {
             let src = FlatCode {
                 base: code.base as u64,
@@ -384,18 +397,23 @@ impl Machine {
     /// its slice ends, and returns where it went.
     fn run(&mut self, thread: usize, mut eip: u32) -> u32 {
         while eip != addr::STOP && eip != addr::YIELD {
-            if self.lookup(eip) == 0 {
-                self.translate(eip);
-            }
-            let slot = self.lookup(eip) as u64;
-            let f = self.table.get(&mut self.store, slot);
-            let f = *f.unwrap().as_func().flatten().unwrap();
-            let f = f.typed::<i32, i32>(&self.store).unwrap();
-            poke(&self.memory, CPUS[thread] + cpu::EIP, eip);
-            eip = f.call(&mut self.store, CPUS[thread] as i32).unwrap() as u32;
-            self.entered += 1;
+            eip = self.step(thread, eip);
         }
         eip
+    }
+
+    /// Runs the thread from `eip` until the dispatcher has to go on.
+    fn step(&mut self, thread: usize, eip: u32) -> u32 {
+        if self.lookup(eip) == 0 {
+            self.translate(eip);
+        }
+        let slot = self.lookup(eip) as u64;
+        let f = self.table.get(&mut self.store, slot);
+        let f = *f.unwrap().as_func().flatten().unwrap();
+        let f = f.typed::<i32, i32>(&self.store).unwrap();
+        poke(&self.memory, CPUS[thread] + cpu::EIP, eip);
+        self.entered += 1;
+        f.call(&mut self.store, CPUS[thread] as i32).unwrap() as u32
     }
 
     /// Has the thread call `f(argument)`.
@@ -709,6 +727,109 @@ fn jumps_between_images_need_no_stack() {
             assert_eq!(machine.entered, 1);
         },
     );
+}
+
+const ADD: u32 = A + 0x100;
+const ROTATE: u32 = A + 0x120;
+
+/// `main(n)` calls what one of four pointers leads to, in a loop. Also returns
+/// where the call returns to.
+fn calls_through_pointers() -> (Vec<Image>, u32) {
+    // push esi; push ebx; xor ebx, ebx; mov esi, [esp+12]
+    let main = Code::at(A).raw(&[0x56, 0x53, 0x31, 0xdb, 0x8b, 0x74, 0x24, 0x0c]);
+    let again = main.here();
+    let main = main
+        // mov eax, esi; and eax, 3; push esi; call [DATA+eax*4]
+        .raw(&[0x89, 0xf0, 0x83, 0xe0, 0x03, 0x56, 0xff, 0x14, 0x85])
+        .word(DATA);
+    let ret = main.here();
+    let main = main
+        // pop ecx; lea ebx, [ebx+ebx*2]; add ebx, eax; dec esi
+        .raw(&[0x59, 0x8d, 0x1c, 0x5b, 0x01, 0xc3, 0x4e])
+        .jnz(again)
+        .raw(&[0x89, 0xd8, 0x5b, 0x5e, 0xc3]) // mov eax, ebx; pop ebx; pop esi; ret
+        .org(ADD - A)
+        .raw(&[0x8b, 0x44, 0x24, 0x04, 0x83, 0xc0, 0x0b, 0xc3]) // mov eax, [esp+4]; add eax, 11; ret
+        .org(ROTATE - A)
+        .raw(&[0x8b, 0x44, 0x24, 0x04, 0xc1, 0xc0, 0x05, 0xc3]); // mov eax, [esp+4]; rol eax, 5; ret
+                                                                 // mov eax, [esp+4]; xor eax, 0x55; ret
+    let other = Code::at(B).raw(&[0x8b, 0x44, 0x24, 0x04, 0x83, 0xf0, 0x55, 0xc3]);
+    let images = vec![
+        Image {
+            code: main,
+            functions: vec![A, ADD, ROTATE],
+        },
+        Image {
+            code: other,
+            functions: vec![B],
+        },
+    ];
+    (images, ret)
+}
+
+/// A usual target is only a guess: the pointer decides.
+#[test]
+fn a_call_goes_where_its_pointer_leads() {
+    let (images, ret) = calls_through_pointers();
+    let pointers = [ADD, B, ROTATE, ADD];
+    let callee = |f: u32, v: u32| match f {
+        ADD => v.wrapping_add(11),
+        ROTATE => v.rotate_left(5),
+        _ => v ^ 0x55,
+    };
+    let step = |a: u32, i: u32| {
+        let v = callee(pointers[i as usize % 4], i);
+        a.wrapping_mul(3).wrapping_add(v)
+    };
+    let expected = (1..=50).rev().fold(0, step);
+    // Right, wrong, in another image, in the middle of a function, none, and
+    // of no call. A call without a guess notes where it went last.
+    for (guess, noted) in [
+        ((ret, ADD), [0, 0]),
+        ((ret, ROTATE), [0, 0]),
+        ((ret, B), [0, 0]),
+        ((ret, ADD + 4), [0, 0]),
+        ((ret, 0), [0, 0]),
+        ((ret + 1, ADD), [ret, B]),
+    ] {
+        for parallel in [false, true] {
+            let mut machine = Machine::with_usual_targets(&images, None, &[], &[guess], parallel);
+            for (i, f) in pointers.into_iter().enumerate() {
+                poke(&machine.memory, DATA + i as u32 * 4, f);
+            }
+            assert_eq!(machine.call(A, 50), expected, "{guess:x?}");
+            assert_eq!(machine.entered, 1);
+            let slot = CPUS[0] + cpu::call_target_slot(ret);
+            let words = [slot, slot + 4].map(|at| read(&machine.memory, at));
+            assert_eq!(words, noted, "{guess:x?}");
+        }
+    }
+}
+
+#[test]
+fn a_call_of_its_usual_target_needs_no_lookup() {
+    let (images, ret) = calls_through_pointers();
+    for (usual, entered) in [(vec![(ret, ADD)], 1), (vec![], 1 + 2 * 50)] {
+        let mut machine = Machine::with_usual_targets(&images, None, &[], &usual, false);
+        for i in 0..4 {
+            poke(&machine.memory, DATA + i * 4, ADD);
+        }
+        let table = read(&machine.memory, L1 + (ADD >> 12) * 4);
+        let slot = table + (ADD & 0xfff) * 4;
+        // With the dispatcher's slot, every lookup of it unwinds.
+        let known = read(&machine.memory, slot);
+        poke(&machine.memory, slot, 0);
+        machine.start(0, 50);
+        let mut eip = A;
+        while eip != addr::STOP {
+            if eip == ADD {
+                poke(&machine.memory, slot, known);
+            }
+            eip = machine.step(0, eip);
+            poke(&machine.memory, slot, 0);
+        }
+        assert_eq!(machine.entered, entered);
+    }
 }
 
 /// Code of the host may end with a jump to where its thread stops.

@@ -41,6 +41,9 @@ pub struct Config {
     pub inline: bool,
     /// Direct (caller, callee) addresses in descending profile priority.
     pub inline_profile: Vec<(u64, u64)>,
+    /// Where indirect calls mostly go: the address each returns to, and the
+    /// function, or 0 (see `ModuleGen::with_usual_targets`).
+    pub usual_targets: Vec<(u64, u64)>,
     /// Give exported memory functions (`memmove`, `memset`, ...) built-in
     /// bodies using WebAssembly's bulk memory operations.
     pub builtins: bool,
@@ -81,6 +84,7 @@ impl Default for Config {
             scan_data: true,
             inline: true,
             inline_profile: Vec::new(),
+            usual_targets: Vec::new(),
             builtins: true,
             c_abi: None,
             prove_flags_abi: false,
@@ -801,6 +805,7 @@ pub fn translate_discovered_on(
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src)
+        .with_usual_targets(&cfg.usual_targets)
         .with_smc_ranges(sources);
     if let Some(pages) = pages {
         gen = gen.with_smc_pages(pages);

@@ -113,6 +113,23 @@ pub mod cpu {
             && CALL_SAMPLE_PERIOD.is_power_of_two()
             && CALL_SAMPLE_PERIOD >= 16
     );
+    /// Where code translated with `CodegenConfig::record_calls` notes its
+    /// indirect calls, past the structs of both modes: slots of two words, the
+    /// address the call returns to and its target. Only a host that asks for
+    /// it has to allocate them.
+    #[cfg(not(feature = "call-samples"))]
+    pub const CALL_TARGETS: u32 = 1024;
+    #[cfg(feature = "call-samples")]
+    pub const CALL_TARGETS: u32 = SIZE;
+    pub const CALL_TARGET_SLOTS: u32 = 512;
+    const _: () = assert!(CALL_TARGETS >= SIZE && CALL_TARGETS >= super::cpu64::SIZE);
+
+    /// The slot of the call that returns to `ret`. Others may share it.
+    pub const fn call_target_slot(ret: u32) -> u32 {
+        let hash = ret.wrapping_mul(0x9e37_79b1);
+        CALL_TARGETS + 8 * (hash >> (32 - CALL_TARGET_SLOTS.trailing_zeros()))
+    }
+
     // Diagnostic x86 builds use the padding after the SMC range, and their
     // call samples the x64 extension, so the x64 emitter writes neither.
     #[cfg(feature = "event-counters")]
@@ -515,6 +532,8 @@ fn abi() -> AbiJson {
         ("CALL_SAMPLE_CAPACITY", CALL_SAMPLE_CAPACITY),
         #[cfg(feature = "call-samples")]
         ("CALL_SAMPLE_PERIOD", CALL_SAMPLE_PERIOD),
+        ("CALL_TARGETS", CALL_TARGETS),
+        ("CALL_TARGET_SLOTS", CALL_TARGET_SLOTS),
         ("SIZE", SIZE),
     ]
     .into_iter()

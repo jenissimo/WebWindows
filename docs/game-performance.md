@@ -219,3 +219,29 @@ with a growth allowance of 1,500 IR instructions per caller within the existing
 6,000-instruction limit. Stale pairs have no effect on indirect control flow.
 To evaluate a profile, train on one capture and time separate runs with
 profiling disabled, including a control without the extra hints.
+
+## Usual targets of indirect calls in PE32
+
+`wwt_translate_pe_with_call_profile` takes the same arguments with a second
+list before the progress flag: a byte pointer and a record count. Each record
+contains two little-endian u32 image addresses, the return address of an indirect
+call and the entry of the function it mostly goes to. The call then compares and
+calls that function directly, and goes through the lookup for any other target.
+A record for a target outside the image, for target 0 or for an unknown call
+does not change the calls.
+Such calls count in the events 1 and 3 when they go to the usual target.
+
+The list changes the speed of a module and nothing else. So a host can put it in
+its cache key, or keep it beside the module and translate again once it has
+learned enough new targets.
+
+Flag bit 14 of the translation functions (`CodegenConfig::record_calls`) lets the
+host learn these targets while the program runs: an indirect call without a
+record notes its return address and its target in the CPU struct before the
+lookup. `CALL_TARGETS` and `CALL_TARGET_SLOTS` in the ABI JSON give the place and
+the number of the slots, two u32 each. The host has to allocate them behind the
+struct and set them to zero. A slot belongs to a hash of the return address, so
+calls overwrite each other. A host that reads the slots now and then and clears
+them gets a fair sample. A call that has a record notes nothing, even when it
+goes elsewhere. So a host can pass the calls that have no usual target, too, with
+target 0, and only new ones still cost the two stores. x64 code and 64-bit memories ignore the flag.
