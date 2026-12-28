@@ -1596,6 +1596,18 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
+    fn local_get(&mut self, local: u32) {
+        if !self.keep_last_set(local) {
+            encode::put(&mut self.t.out, &W::LocalGet(local));
+        }
+    }
+
+    fn local_set(&mut self, local: u32) {
+        let at = self.t.out.len();
+        encode::put(&mut self.t.out, &W::LocalSet(local));
+        self.t.last_set = Some((at, self.t.out.len(), local));
+    }
+
     /// Emits `i`, which owns no memory (see `branch_table`).
     #[inline(always)]
     fn emit(&mut self, i: W<'static>) {
@@ -1604,13 +1616,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
             W::End => self.open_labels -= 1,
             _ => {}
         }
-        let at = self.t.out.len();
         match i {
-            W::LocalGet(local) if self.keep_last_set(local) => return,
-            W::LocalSet(local) => {
-                encode::put(&mut self.t.out, &i);
-                self.t.last_set = Some((at, self.t.out.len(), local));
-            }
+            W::LocalGet(local) => self.local_get(local),
+            W::LocalSet(local) => self.local_set(local),
             _ => encode::put(&mut self.t.out, &i),
         }
         // Dropping it would first find out that there is nothing to free.
