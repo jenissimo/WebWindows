@@ -2344,7 +2344,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 // Demand translation can split a loop across modules at a
                 // known code entry. Its backward exit is still a back edge.
                 // (In protected mode every function's entry checks.)
-                if addr <= blk.addr && !f.protected {
+                // A re-entry comes from a latch, which has checked. Its
+                // thread must not leave the CPU here: the next function
+                // entered on it would take cpu.RESUME for its own.
+                let reentry = self.osr_reentry.as_ref();
+                let reenters = reentry.is_some_and(|reentry| reentry.exits.contains(&x));
+                if addr <= blk.addr && !f.protected && !reenters {
                     self.preempt_at(addr, dirty);
                 }
                 self.sync(dirty);

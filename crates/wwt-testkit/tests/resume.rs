@@ -529,16 +529,17 @@ fn nested_loops() -> Vec<Image> {
     ]
 }
 
+fn leaf_result(n: u32) -> u32 {
+    (1..=n)
+        .rev()
+        .fold(0u32, |a, c| a.wrapping_add(c).rotate_left(3))
+}
+
 fn nested_loops_result(n: u32) -> u32 {
-    let leaf = |n: u32| {
-        (1..=n)
-            .rev()
-            .fold(0u32, |a, c| a.wrapping_add(c).rotate_left(3))
-    };
     let work = |n: u32| {
         (1..=n)
             .rev()
-            .fold(0u32, |a, d| (a ^ leaf(d + 5)).wrapping_add(d))
+            .fold(0u32, |a, d| (a ^ leaf_result(d + 5)).wrapping_add(d))
     };
     (1..=n)
         .rev()
@@ -574,6 +575,47 @@ fn threads_go_on_in_the_middle_of_functions() {
         }
     };
     twice(nested_loops, || None, test);
+}
+
+/// A thread that leaves the CPU in a long loop takes all of its state along:
+/// what the CPU runs next starts at its beginning.
+#[test]
+fn threads_share_a_cpu_during_long_loops() {
+    let images = || nested_loops().split_off(1);
+    let registers: Vec<u32> = (0..8)
+        .map(cpu::gpr)
+        .chain([cpu::FK, cpu::FR, cpu::FA, cpu::FB, cpu::FC])
+        .map(|field| CPUS[0] + field)
+        .collect();
+    let looks_before_reentry = wwt::osr::PERIOD / 256;
+    let (long, short) = (2 * wwt::osr::PERIOD + 5, 5);
+    twice(images, || None, |machine| {
+        for slice in looks_before_reentry - 3..looks_before_reentry + 5 {
+            machine.start(0, long);
+            machine.store.data_mut().slice = Some(slice);
+            poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+            let mut eip = B;
+            while machine.run(0, eip) != addr::STOP {
+                eip = machine.store.data().resume;
+                let kept = registers.iter().map(|&r| read(&machine.memory, r));
+                let kept: Vec<u32> = kept.collect();
+                // Another thread, to its end.
+                poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, u32::MAX);
+                poke(&machine.memory, STACKS[1], addr::STOP);
+                poke(&machine.memory, STACKS[1] + 4, short);
+                poke(&machine.memory, CPUS[0] + cpu::gpr(ESP), STACKS[1]);
+                assert_eq!(machine.run(0, B), addr::STOP);
+                assert_eq!(machine.eax(0), leaf_result(short), "slice {slice}");
+                poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+                for (&r, v) in registers.iter().zip(kept) {
+                    poke(&machine.memory, r, v);
+                }
+            }
+            assert_eq!(machine.eax(0), leaf_result(long), "slice {slice}");
+            assert!(machine.returned(0));
+            machine.store.data_mut().polls = 0;
+        }
+    });
 }
 
 /// The addresses at which threads went on stay inside the functions around
