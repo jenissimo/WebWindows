@@ -1519,13 +1519,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::If(BlockType::Empty));
         // Scale the sample number to a 16-byte offset in a single shift.
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(scratch));
+        self.local_get(scratch);
         self.emit(W::I32Const(period.trailing_zeros() as i32 - 4));
         self.emit(W::I32ShrU);
         self.emit(W::I32Const(((cpu::CALL_SAMPLE_CAPACITY - 1) * 16) as i32));
         self.emit(W::I32And);
         self.emit(W::I32Add);
-        self.emit(W::LocalSet(scratch));
+        self.local_set(scratch);
         let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
         let masks = (dirty & 0xff) | ((live & 0xff) << 16);
         for (i, value) in [
@@ -1537,7 +1537,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         .into_iter()
         .enumerate()
         {
-            self.emit(W::LocalGet(scratch));
+            self.local_get(scratch);
             self.emit(value);
             self.emit(W::I32Store(memarg(cpu::CALL_SAMPLES + i as u32 * 4, 2)));
         }
@@ -1592,7 +1592,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.t.last_set = None;
                 self.t.out.truncate(at);
             }
-            _ => self.emit(W::LocalGet(local)),
+            _ => self.local_get(local),
         }
     }
 
@@ -1616,11 +1616,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             W::End => self.open_labels -= 1,
             _ => {}
         }
-        match i {
-            W::LocalGet(local) => self.local_get(local),
-            W::LocalSet(local) => self.local_set(local),
-            _ => encode::put(&mut self.t.out, &i),
-        }
+        encode::put(&mut self.t.out, &i);
         // Dropping it would first find out that there is nothing to free.
         std::mem::forget(i);
     }
@@ -1669,7 +1665,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         debug_assert!(vreg.local != UNASSIGNED, "vreg {v} has no local");
         let l = vreg.local;
-        self.emit(W::LocalGet(l));
+        self.local_get(l);
     }
 
     /// Emits the deferred value `v` and those it is made of. They can be all
@@ -1716,7 +1712,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     fn set(&mut self, v: V) {
         let l = self.local_of(v);
-        self.emit(W::LocalSet(l));
+        self.local_set(l);
     }
 
     // ---- State write-back ----------------------------------------------------
@@ -1868,7 +1864,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::LocalTee(self.tmp_i64));
                 self.emit(W::I32WrapI64);
                 self.emit(W::I32Const(0));
-                self.emit(W::LocalGet(self.tmp_i64));
+                self.local_get(self.tmp_i64);
                 self.emit(W::I64Const(32));
                 self.emit(W::I64ShrU);
                 self.emit(W::I64Eqz);
@@ -1906,7 +1902,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         } else if t == Ty::I64 {
             self.emit(W::I32WrapI64);
         }
-        self.emit(W::LocalSet(self.fault_info()));
+        self.local_set(self.fault_info());
     }
 
     /// Raises a fault: branches to the function's shared fault block for
@@ -1930,7 +1926,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
         } as u32;
         self.code_const(eip);
-        self.emit(W::LocalSet(self.fault_eip));
+        self.local_set(self.fault_eip);
         self.emit(W::Br(self.open_labels + k));
     }
 
@@ -1942,7 +1938,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.in_fault = true;
         self.sync(mask);
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(self.fault_eip));
+        self.local_get(self.fault_eip);
         self.store_eip();
         let info = if code == fault::PORT_OUT32 {
             self.port_out32()
@@ -1951,8 +1947,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         };
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(code as i32));
-        self.emit(W::LocalGet(self.fault_eip));
-        self.emit(W::LocalGet(info));
+        self.local_get(self.fault_eip);
+        self.local_get(info);
         self.emit(W::Call(F_FAULT));
         self.emit(W::Return);
     }
@@ -1969,10 +1965,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Const(1));
         self.emit(W::I32Eq);
         self.emit(W::If(BlockType::Empty));
-        self.emit(W::LocalGet(self.fault_eip));
+        self.local_get(self.fault_eip);
         self.emit(W::I32Const(1));
         self.emit(W::I32Add);
-        self.emit(W::LocalSet(self.tmp_i32b));
+        self.local_set(self.tmp_i32b);
         self.call_lookup(self.tmp_i32b, true);
         self.emit(W::End);
         answer
@@ -2008,12 +2004,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // page = min(t >> 12, code_pages); L1 entries are 8-byte
             // pointers to the L2 pages.
             self.emit(W::GlobalGet(G_LOOKUP_L1));
-            self.emit(W::LocalGet(t));
+            self.local_get(t);
             self.emit(W::I64Const(12));
             self.emit(W::I64ShrU);
             self.emit(W::LocalTee(self.tmp_i64b));
             self.emit(W::GlobalGet(G_CODE_PAGES));
-            self.emit(W::LocalGet(self.tmp_i64b));
+            self.local_get(self.tmp_i64b);
             self.emit(W::GlobalGet(G_CODE_PAGES));
             self.emit(W::I64LtU);
             self.emit(W::Select);
@@ -2021,7 +2017,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I64Shl);
             self.emit(W::I64Add);
             self.emit(W::I64Load(memarg(0, 3)));
-            self.emit(W::LocalGet(t));
+            self.local_get(t);
             self.emit(W::I64Const(0xfff));
             self.emit(W::I64And);
             self.emit(W::I64Const(2));
@@ -2033,7 +2029,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if self.mem64() {
             // L1 entries are 8-byte pointers to the L2 pages.
             self.emit(W::GlobalGet(G_LOOKUP_L1));
-            self.emit(W::LocalGet(t));
+            self.local_get(t);
             self.emit(W::I32Const(12));
             self.emit(W::I32ShrU);
             self.emit(W::I64ExtendI32U);
@@ -2041,7 +2037,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I64Shl);
             self.emit(W::I64Add);
             self.emit(W::I64Load(memarg(0, 3)));
-            self.emit(W::LocalGet(t));
+            self.local_get(t);
             self.emit(W::I32Const(0xfff));
             self.emit(W::I32And);
             self.emit(W::I32Const(2));
@@ -2051,14 +2047,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I32Load(memarg(0, 2)));
             return;
         }
-        self.emit(W::LocalGet(t));
+        self.local_get(t);
         self.emit(W::I32Const(12));
         self.emit(W::I32ShrU);
         self.emit(W::I32Const(2));
         self.emit(W::I32Shl);
         let o = self.native_table(G_LOOKUP_L1);
         self.emit(W::I32Load(memarg(o, 2)));
-        self.emit(W::LocalGet(t));
+        self.local_get(t);
         self.emit(W::I32Const(0xfff));
         self.emit(W::I32And);
         self.emit(W::I32Const(2));
@@ -2088,7 +2084,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::Return);
         self.emit(W::End);
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(d));
+        self.local_get(d);
         self.emit(W::I32Const(1));
         self.emit(W::I32Add);
         self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
@@ -2098,7 +2094,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// below unwound without restoring theirs).
     fn call_depth_leave(&mut self) {
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(self.depth_local));
+        self.local_get(self.depth_local);
         self.emit(W::I32Store(memarg(cpu::CALL_DEPTH, 2)));
     }
 
@@ -2108,7 +2104,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.residue.lookups += 1;
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(t));
+        self.local_get(t);
         self.store_eip();
         self.emit(W::LocalGet(0));
         self.lookup_index(t);
@@ -2369,7 +2365,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.preempt_check(src, tgt);
         }
         self.emit(W::I32Const(tgt as i32));
-        self.emit(W::LocalSet(self.label_local));
+        self.local_set(self.label_local);
         self.emit(W::Br(self.open_labels - self.dispatch_label));
     }
 
@@ -2484,7 +2480,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.sync(dirty);
                 self.get_code(*fallback);
                 let t = self.tmp_code();
-                self.emit(W::LocalSet(t));
+                self.local_set(t);
                 self.call_lookup(t, true);
             }
             Term::Call { target, ret, cont } => {
@@ -2502,7 +2498,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         None => {
                             self.code_const(*addr);
                             let t = self.tmp_code();
-                            self.emit(W::LocalSet(t));
+                            self.local_set(t);
                             self.count(Event::ExternalCall, 1);
                             self.call_lookup(t, false);
                         }
@@ -2510,13 +2506,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     CallTarget::Indirect(v) => {
                         self.get_code(*v);
                         let t = self.tmp_code();
-                        self.emit(W::LocalSet(t));
+                        self.local_set(t);
                         self.count(Event::IndirectCall, 1);
                         #[cfg(feature = "call-samples")]
                         self.sample_call(t, ret, dirty, cont);
                         match self.m.usual_target(ret) {
                             Some((addr, callee)) => {
-                                self.emit(W::LocalGet(t));
+                                self.local_get(t);
                                 self.code_const(addr);
                                 self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
                                 self.if_unlikely_to(BlockType::Result(self.m.code_type()));
@@ -2537,13 +2533,13 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 }
                 // Continue inline only if the callee returned to us.
                 let t = self.tmp_code();
-                self.emit(W::LocalSet(t));
+                self.local_set(t);
                 self.call_depth_leave();
-                self.emit(W::LocalGet(t));
+                self.local_get(t);
                 self.code_const(ret);
                 self.emit(if self.code64() { W::I64Ne } else { W::I32Ne });
                 self.if_unlikely();
-                self.emit(W::LocalGet(t));
+                self.local_get(t);
                 self.emit(W::Return);
                 self.emit(W::End);
                 if !f.protected {
@@ -2584,7 +2580,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         self.count(Event::ExternalExit, 1);
                         self.code_const(addr);
                         let t = self.tmp_code();
-                        self.emit(W::LocalSet(t));
+                        self.local_set(t);
                         self.call_lookup(t, true);
                     }
                 }
@@ -2599,7 +2595,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.write_back(x, dirty);
                 self.get_code(*v);
                 let t = self.tmp_code();
-                self.emit(W::LocalSet(t));
+                self.local_set(t);
                 self.call_lookup(t, true);
             }
             Term::Fault { code, eip } => {
@@ -2628,7 +2624,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.call_native(name, false);
                 self.emit(W::LocalTee(self.tmp_i32));
                 self.emit(W::If(BlockType::Empty));
-                self.emit(W::LocalGet(self.tmp_i32));
+                self.local_get(self.tmp_i32);
                 self.emit(W::Return);
                 self.emit(W::End);
                 self.do_branch(x, *fallback);
@@ -2642,7 +2638,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn dispatch_loop(&mut self) {
         let order = &self.cfg.order;
         self.emit(W::I32Const(0));
-        self.emit(W::LocalSet(self.label_local));
+        self.local_set(self.label_local);
         self.emit(W::Loop(BlockType::Empty));
         self.dispatch_label = self.open_labels;
         for _ in order {
@@ -2656,7 +2652,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 case => case,
             })
             .collect();
-        self.emit(W::LocalGet(self.label_local));
+        self.local_get(self.label_local);
         self.branch_table(&table, 0);
         for &b in order {
             self.emit(W::End);
@@ -2886,7 +2882,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I64Const(52));
         self.emit(W::I64LtU);
         self.emit(W::If(BlockType::Result(ValType::F64)));
-        self.emit(W::LocalGet(bits));
+        self.local_get(bits);
         self.emit(W::I64Const(1));
         self.emit(W::I64Shl);
         self.emit(W::F32ConvertI64S);
@@ -2898,8 +2894,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::F64Copysign);
         self.emit(W::Else);
         self.get(value);
-        self.emit(W::LocalGet(bits));
-        self.emit(W::LocalGet(bits));
+        self.local_get(bits);
+        self.local_get(bits);
         self.emit(W::I64Const(29));
         self.emit(W::I64ShrU);
         self.emit(W::I64Const(1));
@@ -2917,7 +2913,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::Select);
         self.emit(W::End);
         self.emit(W::Else);
-        self.emit(W::LocalGet(single));
+        self.local_get(single);
         self.emit(W::F64PromoteF32);
         self.emit(W::End);
     }
@@ -3081,9 +3077,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if (t == Ty::I64) == self.mem64() {
             return la;
         }
-        self.emit(W::LocalGet(la));
+        self.local_get(la);
         self.conv_ma(t);
-        self.emit(W::LocalSet(self.tmp_ma));
+        self.local_set(self.tmp_ma);
         self.tmp_ma
     }
 
@@ -3104,7 +3100,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// Pushes `(addr + off) & (size - 1)` (non-zero when misaligned) for the
     /// memory-typed address in local `ma`.
     fn misaligned(&mut self, ma: u32, off: u32, size: u8) {
-        self.emit(W::LocalGet(ma));
+        self.local_get(ma);
         if self.mem64() {
             self.emit(W::I32WrapI64);
         }
@@ -3134,7 +3130,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.residue.checks += 1;
         let addr = self.local_of(v);
         if self.f.ty(v) == Ty::I64 || self.mem64() {
-            self.emit(W::LocalGet(addr));
+            self.local_get(addr);
             if self.f.ty(v) == Ty::I64 {
                 if off != 0 {
                     self.emit(W::I64Const(off as i64));
@@ -3153,14 +3149,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.guest_check_i64();
             self.emit(W::I64GtU);
             self.if_unlikely();
-            self.emit(W::LocalGet(self.tmp_i64b));
+            self.local_get(self.tmp_i64b);
             self.emit(W::I32WrapI64);
-            self.emit(W::LocalSet(self.tmp_i32b));
+            self.local_set(self.tmp_i32b);
             self.raise(dirty & self.fault_sync(), Self::av_code(write), eip);
             self.emit(W::End);
             return;
         }
-        self.emit(W::LocalGet(addr));
+        self.local_get(addr);
         if off != 0 {
             self.emit(W::I32Const(off as i32));
             self.emit(W::I32Add);
@@ -3189,7 +3185,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let write = code == fault::ACCESS_VIOLATION_WRITE;
         if mmio {
             self.emit(W::I32Const(0));
-            self.emit(W::LocalSet(self.mmio_access));
+            self.local_set(self.mmio_access);
         }
         match span {
             Span::Code { .. } => self.emit(W::I32Const(eip as i32)),
@@ -3199,12 +3195,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if mmio {
             self.emit(W::LocalTee(self.mmio_address));
         }
-        self.emit(W::LocalSet(first));
+        self.local_set(first);
         if let Span::Range { len, .. } = span {
             self.get(len);
             self.emit(W::If(BlockType::Empty));
         }
-        self.emit(W::LocalGet(first));
+        self.local_get(first);
         match span {
             Span::Code { size: 1 } | Span::Access { size: 1, .. } => {}
             Span::Code { size } | Span::Access { size, .. } => {
@@ -3218,7 +3214,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::I32Add);
             }
         }
-        self.emit(W::LocalSet(last));
+        self.local_set(last);
         self.emit(W::Block(BlockType::Empty));
         if let Span::Code { size } | Span::Access { size, .. } = span {
             self.probe_page_tlb(first, last, size, write);
@@ -3241,8 +3237,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32Load(memarg(cpu::PAGE_TLB, 2)));
         self.emit(W::LocalTee(self.page_tlb));
         self.emit(W::If(BlockType::Empty));
-        self.emit(W::LocalGet(self.page_tlb));
-        self.emit(W::LocalGet(first));
+        self.local_get(self.page_tlb);
+        self.local_get(first);
         self.emit(W::I32Const(12));
         self.emit(W::I32ShrU);
         self.emit(W::I32Add);
@@ -3259,8 +3255,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::I32Const(page_tlb::WRITE.trailing_zeros() as i32));
                 self.emit(W::I32ShrU);
             }
-            self.emit(W::LocalGet(first));
-            self.emit(W::LocalGet(last));
+            self.local_get(first);
+            self.local_get(last);
             self.emit(W::I32Xor);
             self.emit(W::I32Const(0x1000));
             self.emit(W::I32LtU);
@@ -3289,8 +3285,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
         };
         let allowed = if mmio { page_walk::ALLOW_MMIO } else { 0 };
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(first));
-        self.emit(W::LocalGet(last));
+        self.local_get(first);
+        self.local_get(last);
         self.emit(W::I32Const(permissions | allowed));
         self.call(Callee::PageWalk, false);
         self.emit(W::LocalTee(route));
@@ -3299,12 +3295,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::If(BlockType::Empty));
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::FAULT_ADDR, 2)));
-        self.emit(W::LocalSet(self.fault_info()));
+        self.local_set(self.fault_info());
         self.raise(dirty & self.fault_sync(), code, eip);
         self.emit(W::End);
         if mmio {
-            self.emit(W::LocalGet(route));
-            self.emit(W::LocalSet(self.mmio_access));
+            self.local_get(route);
+            self.local_set(self.mmio_access);
         }
     }
 
@@ -3328,7 +3324,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         // The host's clock is the instruction counter.
         self.sync(dirty & opt::state_bit(RETIRED));
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(self.mmio_address));
+        self.local_get(self.mmio_address);
         self.emit(W::I32Const(size as i32));
         self.emit(W::I32Const(i32::from(write)));
         self.emit(W::Call(F_FIRST_OPTIONAL));
@@ -3349,7 +3345,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// A load the host may serve: it goes through `cpu.MMIO_DATA` then.
     fn mmio_load(&mut self, inst: &Inst, addr: V, mem: &Mem, dirty: StateMask) {
-        self.emit(W::LocalGet(self.mmio_access));
+        self.local_get(self.mmio_access);
         self.emit(W::If(BlockType::Result(ValType::I32)));
         self.mmio_transfer(mem.size, false, dirty, inst.eip);
         self.mmio_data();
@@ -3365,7 +3361,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn mmio_store(&mut self, eip: u64, addr: V, val: V, mem: &Mem, dirty: StateMask) {
-        self.emit(W::LocalGet(self.mmio_access));
+        self.local_get(self.mmio_access);
         self.emit(W::If(BlockType::Result(ValType::I32)));
         self.mmio_data();
         self.emit(W::Else);
@@ -3376,7 +3372,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.get(val);
         let ty = self.f.ty(val);
         self.emit(store_instr(ty, &Mem { offset: 0, ..*mem }, false));
-        self.emit(W::LocalGet(self.mmio_access));
+        self.local_get(self.mmio_access);
         self.emit(W::If(BlockType::Empty));
         self.mmio_transfer(mem.size, true, dirty, eip);
         self.emit(W::End);
@@ -3384,7 +3380,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Pushes the store-map byte for local `a` (an i32 address).
     fn store_map_byte(&mut self, a: u32) {
-        self.emit(W::LocalGet(a));
+        self.local_get(a);
         self.emit(W::I32Const(12));
         self.emit(W::I32ShrU);
         let o = self.native_table(G_STORE_MAP);
@@ -3402,28 +3398,28 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// Accumulate a pending code write without introducing a call at every store.
     fn smc_note_page(&mut self, page: u32) {
         self.emit(W::I32Const(1));
-        self.emit(W::LocalSet(self.smc_pending));
+        self.local_set(self.smc_pending);
         let end = self.tmp_map;
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::SMC_END_PAGE, 2)));
         self.emit(W::LocalTee(end));
         self.emit(W::I32Eqz);
-        self.emit(W::LocalGet(page));
+        self.local_get(page);
         self.emit(W::LocalGet(0));
         self.emit(W::I32Load(memarg(cpu::SMC_FIRST_PAGE, 2)));
         self.emit(W::I32LtU);
         self.emit(W::I32Or);
         self.emit(W::If(BlockType::Empty));
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(page));
+        self.local_get(page);
         self.emit(W::I32Store(memarg(cpu::SMC_FIRST_PAGE, 2)));
         self.emit(W::End);
-        self.emit(W::LocalGet(page));
-        self.emit(W::LocalGet(end));
+        self.local_get(page);
+        self.local_get(end);
         self.emit(W::I32GeU);
         self.emit(W::If(BlockType::Empty));
         self.emit(W::LocalGet(0));
-        self.emit(W::LocalGet(page));
+        self.local_get(page);
         self.emit(W::I32Const(1));
         self.emit(W::I32Add);
         self.emit(W::I32Store(memarg(cpu::SMC_END_PAGE, 2)));
@@ -3436,7 +3432,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // code is below the guest limit, so within the lookup (64-bit
             // code's included).
             let a = self.tmp_i64b;
-            self.emit(W::LocalGet(ma));
+            self.local_get(ma);
             if off != 0 {
                 self.emit(W::I64Const(off as i64));
                 self.emit(W::I64Add);
@@ -3453,7 +3449,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::If(BlockType::Empty));
             // l1[page] = zero_l2
             self.emit(W::GlobalGet(G_LOOKUP_L1));
-            self.emit(W::LocalGet(a));
+            self.local_get(a);
             self.emit(W::I64Const(3));
             self.emit(W::I64Shl);
             self.emit(W::I64Add);
@@ -3461,9 +3457,9 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::I64Store(memarg(0, 3)));
             // store_map[page] &= ~CODE
             self.emit(W::GlobalGet(G_STORE_MAP));
-            self.emit(W::LocalGet(a));
+            self.local_get(a);
             self.emit(W::I64Add);
-            self.emit(W::LocalGet(self.tmp_map));
+            self.local_get(self.tmp_map);
             self.emit(W::I32Const(!(store_map::CODE as i32)));
             self.emit(W::I32And);
             self.emit(W::I32Store8(memarg(0, 0)));
@@ -3471,7 +3467,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             return;
         }
         let a = self.tmp_i32b;
-        self.emit(W::LocalGet(ma));
+        self.local_get(ma);
         if off != 0 {
             self.emit(W::I32Const(off as i32));
             self.emit(W::I32Add);
@@ -3496,7 +3492,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             return;
         }
         // l1[page] = zero_l2
-        self.emit(W::LocalGet(a));
+        self.local_get(a);
         self.emit(W::I32Const(2));
         self.emit(W::I32Shl);
         let o = self.native_table(G_LOOKUP_L1);
@@ -3506,14 +3502,14 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         self.emit(W::I32Store(memarg(o, 2)));
         // store_map[page] &= ~CODE
-        self.emit(W::LocalGet(a));
+        self.local_get(a);
         let o = self.native_table(G_STORE_MAP);
         if self.f.parallel {
             self.emit(W::I32Const(!(store_map::CODE as i32) & 0xff));
             self.emit(W::I32AtomicRmw8AndU(memarg(o, 0)));
             self.emit(W::Drop);
         } else {
-            self.emit(W::LocalGet(self.tmp_map));
+            self.local_get(self.tmp_map);
             self.emit(W::I32Const(!(store_map::CODE as i32)));
             self.emit(W::I32And);
             self.emit(W::I32Store8(memarg(o, 0)));
@@ -3588,10 +3584,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::I32And);
         self.if_unlikely();
         // The next page's code matters only to a store that crosses into it.
-        self.emit(W::LocalGet(map));
+        self.local_get(map);
         self.emit(W::I32Const(store_map::CODE as i32));
         self.emit(W::I32And);
-        self.emit(W::LocalGet(page));
+        self.local_get(page);
         self.push_page(addr, off.wrapping_add(hi as u32));
         self.emit(W::I32Xor);
         self.emit(W::I32Or);
@@ -3605,7 +3601,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     /// Inline, because a call here, even untaken, makes V8 spill around
     /// every store.
     fn mark_written(&mut self, page: u32, map: u32) {
-        self.emit(W::LocalGet(page));
+        self.local_get(page);
         let o = self.native_table(G_STORE_MAP);
         if self.f.parallel {
             self.emit(W::I32Const(store_map::WRITTEN as i32));
@@ -3613,7 +3609,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             self.emit(W::Drop);
             return;
         }
-        self.emit(W::LocalGet(map));
+        self.local_get(map);
         self.emit(W::I32Const(store_map::WRITTEN as i32));
         self.emit(W::I32Or);
         self.emit(W::I32Store8(memarg(o, 0)));
@@ -3624,7 +3620,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
 
     /// Pushes the page number of `addr + off` (an i32 local).
     fn push_page(&mut self, addr: u32, off: u32) {
-        self.emit(W::LocalGet(addr));
+        self.local_get(addr);
         if off != 0 {
             self.emit(W::I32Const(off as i32));
             self.emit(W::I32Add);
@@ -3652,7 +3648,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.emit(W::LocalTee(self.tmp_i32));
         self.emit(W::If(BlockType::Empty));
         self.leave_reentry(resume);
-        self.emit(W::LocalGet(self.tmp_i32));
+        self.local_get(self.tmp_i32);
         self.emit(W::Return);
         self.emit(W::End);
         self.emit(W::End);
@@ -3693,12 +3689,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let mem = self.m.cfg.mem_checks;
         let addr = self.local_of(v);
         let a = self.tmp_i32b;
-        self.emit(W::LocalGet(addr));
+        self.local_get(addr);
         if off != 0 {
             self.emit(W::I32Const(off as i32));
             self.emit(W::I32Add);
         }
-        self.emit(W::LocalSet(a));
+        self.local_set(a);
         self.store_map_byte(a);
         self.if_unlikely();
         if mem {
@@ -3713,7 +3709,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn note_code_store(&mut self, addr: u32, off: u32, size: u8) {
         self.check_code_write(addr, off);
         if self.smc_pending != UNASSIGNED && size > 1 {
-            self.emit(W::LocalGet(addr));
+            self.local_get(addr);
             self.emit(W::I32Const(off as i32));
             self.emit(W::I32Add);
             self.emit(W::I32Const(0xfff));
@@ -3772,7 +3768,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
     fn trap_addr(&mut self, v: V, la: u32, off: u32) {
         self.residue.traps += 1;
         if self.record_span.is_some() {
-            self.emit(W::LocalGet(la));
+            self.local_get(la);
         } else {
             self.get_address(v, la);
         }
@@ -3796,10 +3792,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
             // Atomics trap when misaligned; fall back to a plain load.
             self.misaligned(la, mem.offset, mem.size);
             self.emit(W::If(BlockType::Result(val_type(ty))));
-            self.emit(W::LocalGet(la));
+            self.local_get(la);
             self.emit(load_instr(ty, mem, false));
             self.emit(W::Else);
-            self.emit(W::LocalGet(la));
+            self.local_get(la);
             self.emit(load_instr(ty, mem, true));
             self.emit(W::End);
         } else {
@@ -3829,17 +3825,17 @@ impl<'g, 'a> FnGen<'g, 'a> {
         if mem.atomic && mem.size > 1 {
             self.misaligned(la, mem.offset, mem.size);
             self.emit(W::If(BlockType::Empty));
-            self.emit(W::LocalGet(la));
+            self.local_get(la);
             self.get(val);
             self.emit(store_instr(vty, mem, false));
             self.emit(W::Else);
-            self.emit(W::LocalGet(la));
+            self.local_get(la);
             self.get(val);
             self.emit(store_instr(vty, mem, true));
             self.emit(W::End);
         } else {
             if self.record_span.is_some() {
-                self.emit(W::LocalGet(la));
+                self.local_get(la);
             } else {
                 self.get_address(addr, la);
             }
@@ -3933,8 +3929,8 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     && self.tmp_ma != UNASSIGNED
                     && inst.dst.is_some_and(|d| self.local_of(d) == la)
                 {
-                    self.emit(W::LocalGet(la));
-                    self.emit(W::LocalSet(self.tmp_ma));
+                    self.local_get(la);
+                    self.local_set(self.tmp_ma);
                     la = self.tmp_ma;
                 }
                 let ty = ty.unwrap_or(Ty::I32);
@@ -3949,19 +3945,19 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 if helper {
                     self.locked(la, mem, locked::number(*op), *val, None, wide);
                 } else {
-                    self.emit(W::LocalGet(la));
+                    self.local_get(la);
                     self.emit(load_instr(ty, mem, false));
-                    self.emit(W::LocalSet(tmp));
-                    self.emit(W::LocalGet(la));
+                    self.local_set(tmp);
+                    self.local_get(la);
                     match op {
                         RmwOp::Xchg => self.get(*val),
                         RmwOp::Neg => {
                             self.emit(if wide { W::I64Const(0) } else { W::I32Const(0) });
-                            self.emit(W::LocalGet(tmp));
+                            self.local_get(tmp);
                             self.emit(if wide { W::I64Sub } else { W::I32Sub });
                         }
                         _ => {
-                            self.emit(W::LocalGet(tmp));
+                            self.local_get(tmp);
                             self.get(*val);
                             self.emit(match (op, wide) {
                                 (RmwOp::Add, false) => W::I32Add,
@@ -3978,11 +3974,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
                         }
                     }
                     self.emit(store_instr(ty, mem, false));
-                    self.emit(W::LocalGet(tmp));
+                    self.local_get(tmp);
                 }
                 if instruction {
                     self.emit(W::Else);
-                    self.emit(W::LocalGet(la));
+                    self.local_get(la);
                     self.get(*val);
                     self.emit(rmw_instr(*op, mem, wide));
                     self.emit(W::End);
@@ -4032,22 +4028,22 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.locked(la, mem, operation, *new, Some(*expected), wide);
                 } else {
                     // old = [a]; [a] = old == expected ? new : old
-                    self.emit(W::LocalGet(la));
+                    self.local_get(la);
                     self.emit(load_instr(ty, mem, false));
-                    self.emit(W::LocalSet(tmp));
-                    self.emit(W::LocalGet(la));
+                    self.local_set(tmp);
+                    self.local_get(la);
                     self.get(*new);
-                    self.emit(W::LocalGet(tmp));
-                    self.emit(W::LocalGet(tmp));
+                    self.local_get(tmp);
+                    self.local_get(tmp);
                     self.get(*expected);
                     self.emit(eq);
                     self.emit(W::Select);
                     self.emit(store_instr(ty, mem, false));
-                    self.emit(W::LocalGet(tmp));
+                    self.local_get(tmp);
                 }
                 if self.f.parallel {
                     self.emit(W::Else);
-                    self.emit(W::LocalGet(la));
+                    self.local_get(la);
                     self.get(*expected);
                     self.get(*new);
                     self.emit(cmpxchg_instr(ty, mem));
@@ -4149,7 +4145,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
             Op::Fence if self.f.parallel => self.emit(W::AtomicFence),
             Op::Fence => {}
             Op::SmcBarrier(next) if self.f.protected => {
-                self.emit(W::LocalGet(self.smc_pending));
+                self.local_get(self.smc_pending);
                 self.emit(W::If(BlockType::Empty));
                 self.sync(dirty);
                 self.emit(W::LocalGet(0));
@@ -4161,7 +4157,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.emit(W::End);
             }
             Op::SmcBarrier(next) => {
-                self.emit(W::LocalGet(self.smc_pending));
+                self.local_get(self.smc_pending);
                 self.emit(W::If(BlockType::Empty));
                 self.sync(dirty);
                 self.emit(W::LocalGet(0));
@@ -4169,12 +4165,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 self.get_code(*next);
                 self.emit(W::I32Const(0));
                 self.emit(W::Call(F_FAULT));
-                self.emit(W::LocalSet(self.tmp_i32));
+                self.local_set(self.tmp_i32);
                 self.emit(W::I32Const(0));
-                self.emit(W::LocalSet(self.smc_pending));
-                self.emit(W::LocalGet(self.tmp_i32));
+                self.local_set(self.smc_pending);
+                self.local_get(self.tmp_i32);
                 self.emit(W::If(BlockType::Empty));
-                self.emit(W::LocalGet(self.tmp_i32));
+                self.local_get(self.tmp_i32);
                 self.emit(W::Return);
                 self.emit(W::End);
                 self.emit(W::End);
@@ -4277,7 +4273,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         expected: Option<V>,
         wide: bool,
     ) {
-        self.emit(W::LocalGet(la));
+        self.local_get(la);
         if mem.offset != 0 {
             self.emit(W::I32Const(mem.offset as i32));
             self.emit(W::I32Add);
@@ -4323,11 +4319,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
             }
             self.emit(W::LocalTee(self.tmp_i64b));
             self.emit(W::I32WrapI64);
-            self.emit(W::LocalSet(self.tmp_i32b));
-            self.emit(W::LocalGet(self.tmp_i64b));
+            self.local_set(self.tmp_i32b);
+            self.local_get(self.tmp_i64b);
             self.emit(W::I64Const(NULL_LIMIT as i64));
             self.emit(W::I64LtU);
-            self.emit(W::LocalGet(self.tmp_i64b));
+            self.local_get(self.tmp_i64b);
             self.get(len);
             if !wide {
                 self.emit(W::I64ExtendI32U);
@@ -4360,7 +4356,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         // fault if addr < NULL_LIMIT || addr + len > guest_limit || overflow
         self.get(addr);
-        self.emit(W::LocalSet(self.tmp_i32b));
+        self.local_set(self.tmp_i32b);
         self.get(addr);
         self.emit(W::I32Const(NULL_LIMIT as i32));
         self.emit(W::I32LtU);
@@ -4384,17 +4380,17 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let end = self.tmp_map;
         let pattern = self.new_local(ValType::V128);
         self.get(dst);
-        self.emit(W::LocalSet(cursor));
+        self.local_set(cursor);
         self.get(dst);
         self.get(len);
         self.emit(W::I32Add);
-        self.emit(W::LocalSet(end));
+        self.local_set(end);
         self.get(dst);
         self.get(len);
         self.emit(W::I32Const(-16));
         self.emit(W::I32And);
         self.emit(W::I32Add);
-        self.emit(W::LocalSet(vectors_end));
+        self.local_set(vectors_end);
 
         self.get(val);
         self.emit(if size == 2 {
@@ -4402,20 +4398,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
         } else {
             W::I32x4Splat
         });
-        self.emit(W::LocalSet(pattern));
+        self.local_set(pattern);
         self.emit(W::Loop(BlockType::Empty));
-        self.emit(W::LocalGet(cursor));
-        self.emit(W::LocalGet(pattern));
+        self.local_get(cursor);
+        self.local_get(pattern);
         self.emit(W::V128Store(memarg(0, 0)));
         self.fill_next(cursor, vectors_end, 16);
         self.emit(W::End);
 
-        self.emit(W::LocalGet(cursor));
-        self.emit(W::LocalGet(end));
+        self.local_get(cursor);
+        self.local_get(end);
         self.emit(W::I32Ne);
         self.emit(W::If(BlockType::Empty));
         self.emit(W::Loop(BlockType::Empty));
-        self.emit(W::LocalGet(cursor));
+        self.local_get(cursor);
         self.get(val);
         self.emit(if size == 2 {
             W::I32Store16(memarg(0, 0))
@@ -4431,11 +4427,11 @@ impl<'g, 'a> FnGen<'g, 'a> {
     }
 
     fn fill_next(&mut self, cursor: u32, end: u32, step: u8) {
-        self.emit(W::LocalGet(cursor));
+        self.local_get(cursor);
         self.emit(W::I32Const(i32::from(step)));
         self.emit(W::I32Add);
         self.emit(W::LocalTee(cursor));
-        self.emit(W::LocalGet(end));
+        self.local_get(end);
         self.emit(W::I32Ne);
         self.emit(W::BrIf(0));
     }
@@ -4466,20 +4462,20 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.get_ma(addr);
         self.emit(k_mask);
         self.emit(and.clone());
-        self.emit(W::LocalSet(p));
+        self.local_set(p);
         self.emit(W::Block(BlockType::Empty));
         self.emit(W::Loop(BlockType::Empty));
-        self.emit(W::LocalGet(p));
+        self.local_get(p);
         self.get_ma(addr);
         self.get_ma(len);
         self.emit(add.clone());
         self.emit(ge);
         self.emit(W::BrIf(1));
         self.check_code_write(p, 0);
-        self.emit(W::LocalGet(p));
+        self.local_get(p);
         self.emit(k_page);
         self.emit(add);
-        self.emit(W::LocalSet(p));
+        self.local_set(p);
         self.emit(W::Br(0));
         self.emit(W::End);
         self.emit(W::End);
