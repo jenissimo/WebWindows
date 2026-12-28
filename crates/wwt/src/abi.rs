@@ -45,7 +45,8 @@ pub mod cpu {
     pub const FAULT_CODE: u32 = 356;
     pub const FAULT_ADDR: u32 = 360;
     /// Set by translated code that re-enters itself to resume at a loop
-    /// header (see `crate::osr`): which one, plus 1; 0 for a plain entry.
+    /// header (see `crate::osr`): the distance from the function's entry to
+    /// it; 0 for a plain entry. No other code runs until it is 0 again.
     pub const RESUME: u32 = 364;
     /// When this thread's time slice ends, in the units of the `tick` word
     /// (milliseconds): translated loops call `preempt` once the tick reaches

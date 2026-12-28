@@ -1677,6 +1677,37 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
     }
 
+    /// Whether a thread that leaves at `resume` may be on its way to a loop
+    /// header (see `osr`).
+    fn may_reenter(&self, resume: u64) -> bool {
+        self.osr_reentry.is_some() && resume == self.f.entry
+    }
+
+    /// Pushes the address at which a thread that leaves at `resume` goes on.
+    fn resume_address(&mut self, resume: u64) {
+        self.code_const(resume);
+        if self.may_reenter(resume) {
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Load(memarg(cpu::RESUME, 2)));
+            if self.code64() {
+                self.emit(W::I64ExtendI32S);
+                self.emit(W::I64Add);
+            } else {
+                self.emit(W::I32Add);
+            }
+        }
+    }
+
+    /// Where the thread leaves for `resume_address`: the next function
+    /// entered on the CPU starts at its beginning.
+    fn leave_reentry(&mut self, resume: u64) {
+        if self.may_reenter(resume) {
+            self.emit(W::LocalGet(0));
+            self.emit(W::I32Const(0));
+            self.emit(W::I32Store(memarg(cpu::RESUME, 2)));
+        }
+    }
+
     /// Pushes vreg `v` as a code address. With 32-bit code addresses a
     /// 64-bit value above 4 GB becomes 0, which faults in the dispatcher.
     fn get_code(&mut self, v: V) {
@@ -2122,9 +2153,10 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.if_unlikely();
         self.sync(dirty);
         self.emit(W::LocalGet(0));
-        self.code_const(resume);
+        self.resume_address(resume);
         self.emit(W::Call(F_PREEMPT));
         self.emit(W::If(BlockType::Empty));
+        self.leave_reentry(resume);
         self.code_const(if self.code64() {
             abi::addr::YIELD64
         } else {
@@ -2344,12 +2376,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                 // Demand translation can split a loop across modules at a
                 // known code entry. Its backward exit is still a back edge.
                 // (In protected mode every function's entry checks.)
-                // A re-entry comes from a latch, which has checked. Its
-                // thread must not leave the CPU here: the next function
-                // entered on it would take cpu.RESUME for its own.
-                let reentry = self.osr_reentry.as_ref();
-                let reenters = reentry.is_some_and(|reentry| reentry.exits.contains(&x));
-                if addr <= blk.addr && !f.protected && !reenters {
+                if addr <= blk.addr && !f.protected {
                     self.preempt_at(addr, dirty);
                 }
                 self.sync(dirty);
@@ -3431,11 +3458,12 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.if_unlikely();
         self.emit(W::LocalGet(0));
         self.emit(W::I32Const(abi::fault::SMC_RESUME as i32));
-        self.code_const(resume);
+        self.resume_address(resume);
         self.emit(W::I32Const(0));
         self.emit(W::Call(F_FAULT));
         self.emit(W::LocalTee(self.tmp_i32));
         self.emit(W::If(BlockType::Empty));
+        self.leave_reentry(resume);
         self.emit(W::LocalGet(self.tmp_i32));
         self.emit(W::Return);
         self.emit(W::End);

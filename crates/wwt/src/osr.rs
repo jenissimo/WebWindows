@@ -13,6 +13,10 @@
 //! records the header in `cpu.RESUME` and tail-calls itself; the new
 //! activation, optimized once the engine has compiled it, jumps straight
 //! back to the header. A new first block reads `cpu.RESUME` on every entry.
+//!
+//! The host can take the CPU away at an entry too, before that block. Such a
+//! thread goes on at the header like one that left there, and the word is
+//! cleared for whatever runs next.
 
 use crate::abi::cpu;
 use crate::codegen::Registers;
@@ -30,12 +34,15 @@ fn native(offset: u32) -> Mem {
     Mem::native(4, offset)
 }
 
+/// What `cpu.RESUME` holds for the header at `header`.
+fn distance(entry: u64, header: u64) -> u64 {
+    header.wrapping_sub(entry) as u32 as u64
+}
+
 pub struct Reentry {
     /// The lifted entry after block zero is replaced by the OSR dispatcher.
     pub moved_entry: BlockId,
     pub latches: Vec<BlockId>,
-    /// The blocks that set `cpu.RESUME` and enter the function again.
-    pub exits: Vec<BlockId>,
 }
 
 /// The headers of `f` that get a re-entry point, and whether it took an
@@ -169,8 +176,8 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         term: Term::None,
         flag_needs: FlagNeeds::PASS,
     };
-    // Entry: one test of cpu.RESUME on every call; when it is set (k + 1),
-    // clear it and go to header k.
+    // Entry: one test of cpu.RESUME on every call; when it is set, clear it
+    // and go to its header.
     let chain = f.new_block(entry_addr);
     f.blocks[0].term = Term::Branch {
         cond: resume,
@@ -178,7 +185,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         f: old_entry,
     };
     let mut cur = chain;
-    for (k, &h) in headers.iter().enumerate() {
+    for &h in headers {
         let addr = f.blocks[h as usize].addr;
         let go = f.new_block(addr);
         let zero = f.new_vreg(Ty::I32);
@@ -205,7 +212,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         let blk = &mut f.blocks[cur as usize];
         blk.insts.push(Inst {
             dst: Some(kc),
-            op: Op::Const(k as u64 + 1),
+            op: Op::Const(distance(f.entry, addr)),
             eip: entry_addr,
         });
         blk.insts.push(Inst {
@@ -223,8 +230,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     f.blocks[cur as usize].term = Term::Jump(old_entry);
     // Back edges: count, and re-enter when the count runs out.
     let mut latches = Vec::with_capacity(headers.len());
-    let mut exits = Vec::with_capacity(headers.len());
-    for (k, &h) in headers.iter().enumerate() {
+    for &h in headers {
         let addr = f.blocks[h as usize].addr;
         let latch = f.new_block(addr);
         let exit = f.new_block(addr);
@@ -289,7 +295,7 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
         f.blocks[exit as usize].insts = vec![
             Inst {
                 dst: Some(kc),
-                op: Op::Const(k as u64 + 1),
+                op: Op::Const(distance(f.entry, addr)),
                 eip: addr,
             },
             Inst {
@@ -303,7 +309,6 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
             },
         ];
         f.blocks[exit as usize].term = Term::Exit(f.entry);
-        exits.push(exit);
         for p in cfg.retreating_into(h) {
             for s in f.blocks[p as usize].term.successors_mut() {
                 if *s == h {
@@ -315,6 +320,5 @@ pub fn add_reentry(f: &mut Function, cfg: &Cfg, headers: &[BlockId]) -> Reentry 
     Reentry {
         moved_entry: old_entry,
         latches,
-        exits,
     }
 }
