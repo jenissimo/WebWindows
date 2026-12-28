@@ -698,6 +698,106 @@ fn resume_addresses_do_not_cut_functions() {
     assert_eq!(machine.exits(1), BTreeSet::new());
 }
 
+/// A short loop looks at the deadline every 64 rounds, inside of another
+/// loop and as the first thing of the function a thread goes on in.
+#[test]
+fn a_slice_ends_in_a_short_loop() {
+    const ROUNDS: u32 = 200;
+    let image = || {
+        // mov ecx, [esp+4]; xor eax, eax
+        let code = Code::at(A).raw(&[0x8b, 0x4c, 0x24, 0x04, 0x31, 0xc0]);
+        let outer = code.here();
+        let code = code.raw(&[0xba]).word(ROUNDS); // mov edx, ROUNDS
+        let inner = code.here();
+        let code = code
+            .raw(&[0x01, 0xd0, 0xc1, 0xc0, 0x03, 0x4a]) // add eax, edx; rol eax, 3; dec edx
+            .jnz(inner)
+            .raw(&[0x49]) // dec ecx
+            .jnz(outer)
+            .raw(&[0xc3]);
+        vec![Image {
+            code,
+            functions: vec![A],
+        }]
+    };
+    let result = |n: u32| {
+        let rounds = (0..n).flat_map(|_| (1..=ROUNDS).rev());
+        rounds.fold(0u32, |a, d| a.wrapping_add(d).rotate_left(3))
+    };
+    twice(
+        image,
+        || None,
+        |machine| {
+            poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+            machine.store.data_mut().slice = Some(1);
+            for n in [1, 2, 9] {
+                machine.start(0, n);
+                let (mut eip, mut slices) = (A, 0);
+                while machine.run(0, eip) != addr::STOP {
+                    eip = machine.store.data().resume;
+                    slices += 1;
+                }
+                assert_eq!(machine.eax(0), result(n));
+                assert!(machine.returned(0));
+                assert!((2 * n..=6 * n).contains(&slices), "{slices} slices for {n}");
+            }
+        },
+    );
+}
+
+/// However long a loop runs, here over a list without an end, its rounds
+/// between two looks at the deadline are limited: 64 in a short loop, 256 in
+/// one that enters its function again. A loop that copies or fills memory
+/// looks in every round, as one of them can take long.
+#[test]
+fn an_endless_loop_looks_at_the_deadline() {
+    let list = |code: Code| {
+        let next = code.here();
+        // inc eax; mov edx, [edx]; test edx, edx
+        code.raw(&[0x40, 0x8b, 0x12, 0x85, 0xd2]).jnz(next)
+    };
+    let string = |code: Code, rep: [u8; 2]| {
+        let next = code.here();
+        // mov esi, DATA; mov edi, DATA + 0x100; mov ecx, 8; rep ..
+        let code = code.raw(&[0xbe]).word(DATA).raw(&[0xbf]).word(DATA + 0x100);
+        let code = code.raw(&[0xb9]).word(8).raw(&rep);
+        // inc eax; test edx, edx
+        code.raw(&[0x40, 0x85, 0xd2]).jnz(next)
+    };
+    // xor eax, eax; mov edx, DATA
+    let start = || Code::at(A).raw(&[0x31, 0xc0, 0xba]).word(DATA);
+    // test eax, eax; jnz
+    let around = |code: Code| code.raw(&[0x85, 0xc0]).jnz(A + 2).raw(&[0xc3]);
+    for (code, rounds) in [
+        (around(list(start())), 64),
+        (list(start()).raw(&[0xc3]), 256),
+        (around(string(start(), [0xf3, 0xa5])), 1), // rep movsd
+        (around(string(start(), [0xf3, 0xab])), 1), // rep stosd
+    ] {
+        let image = Image {
+            code,
+            functions: vec![A],
+        };
+        let mut machine = Machine::new(&[image], None, &[], false);
+        poke(&machine.memory, CPUS[0] + cpu::PREEMPT_AT, 0);
+        poke(&machine.memory, DATA, DATA + 16);
+        poke(&machine.memory, DATA + 16, DATA);
+        let mut before = 0;
+        for looks in 1..=5 {
+            machine.store.data_mut().slice = Some(looks);
+            machine.start(0, 0);
+            assert_eq!(machine.run(0, A), addr::YIELD);
+            let now = machine.eax(0);
+            assert!(now - before <= rounds);
+            // The first loop of a function looks in its first round.
+            if looks > 1 {
+                assert_eq!(now - before, rounds);
+            }
+            before = now;
+        }
+    }
+}
+
 /// Two images that jump to each other take no WebAssembly stack, and nothing
 /// goes back to the dispatcher.
 #[test]
