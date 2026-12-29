@@ -73,6 +73,9 @@ pub struct Config {
     /// (`abi::SMC_PAGES_SECTION`), and the host drops all of it when one of
     /// them changes.
     pub page_local: bool,
+    /// Generate code for these functions only. All others are reached through
+    /// the lookup.
+    pub only: Option<std::sync::Arc<HashSet<u64>>>,
 }
 
 impl Default for Config {
@@ -93,6 +96,7 @@ impl Default for Config {
             keep_ir: false,
             by_function: true,
             page_local: false,
+            only: None,
         }
     }
 }
@@ -540,6 +544,91 @@ pub fn translate_pe_on(
             progress.as_deref_mut(),
         )
     })
+}
+
+/// Images at different addresses as one source.
+struct Images(Vec<crate::pe::Image>);
+
+impl Images {
+    fn of(&self, va: u64) -> Option<&crate::pe::Image> {
+        self.0.iter().find(|i| i.contains(va))
+    }
+}
+
+impl CodeSource for Images {
+    fn bytes(&self, va: u64) -> &[u8] {
+        self.of(va).map_or(&[], |i| i.bytes_from(va))
+    }
+    fn is_code(&self, va: u64) -> bool {
+        self.of(va).is_some_and(|i| i.is_code(va))
+    }
+    fn is_readonly(&self, va: u64) -> bool {
+        self.of(va).is_some_and(|i| CodeSource::is_readonly(i, va))
+    }
+}
+
+/// Translates the functions `hot`, and those around the addresses `near`, of
+/// several 32-bit images, each at its place in memory, into one module.
+pub fn translate_hot_on(
+    threads: &dyn Threads,
+    images: &[PeFile],
+    seeds: &[u64],
+    hot: &[u64],
+    near: &[u64],
+    cfg: &Config,
+) -> Result<Translation> {
+    let mut cfg = cfg.clone().with_mode(Mode::X86);
+    cfg.prove_flags_abi = true;
+    cfg.lift.define_all_flags = true;
+    cfg.native_heap = false;
+    cfg.native_strings = false;
+    let mut d = Discovery::new_in(Mode::X86);
+    let mut names = HashMap::new();
+    let mut sources = Images(vec![]);
+    let mut only: HashSet<u64> = hot.iter().copied().collect();
+    let mut meta = image_meta(&images[0]);
+    (meta.image_base, meta.is_dll) = (0, true);
+    (meta.exports, meta.imports) = (vec![], vec![]);
+    for pe in images {
+        let img = pe.image()?;
+        let inside = |va: &&u64| img.contains(**va);
+        let seeds: Vec<u64> = seeds.iter().filter(inside).copied().collect();
+        let own = discover_pe(pe, &img, &seeds, &cfg);
+        let missing = |va: &&u64| !own.functions.contains(va);
+        let missing = hot.iter().filter(inside).filter(missing).count();
+        if missing > 0 {
+            eprintln!("{:?}: {missing} addresses that are no functions", pe.dll_name);
+        }
+        let around = near.iter().filter(inside);
+        only.extend(around.filter_map(|&va| own.functions.last_up_to(va)));
+        d.join(own);
+        names.extend(pe.code_names());
+        let base = pe.image_base as u32;
+        let part = image_meta(pe);
+        meta.exports.extend(part.exports.into_iter().map(|mut e| {
+            if let ExportTarget::Rva(rva) = &mut e.target {
+                *rva += base;
+            }
+            e
+        }));
+        meta.imports.extend(part.imports.into_iter().map(|mut i| {
+            i.iat_rva += base;
+            i
+        }));
+        sources.0.push(img);
+    }
+    d.max_insts = cfg.lift.max_insts;
+    cfg.only = Some(std::sync::Arc::new(only));
+    translate_discovered_on(
+        threads,
+        &sources,
+        &mut d,
+        &cfg,
+        Some(&meta),
+        &names,
+        &HashMap::new(),
+        None,
+    )
 }
 
 /// WebAssembly engines refuse a module with a longer function (WebAssembly

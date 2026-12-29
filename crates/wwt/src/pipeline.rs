@@ -83,6 +83,8 @@ pub(crate) fn translate(
     });
     let n = units.len();
     let entries: Vec<u64> = units.iter().map(|u| u.entry).collect();
+    let emits = |i: usize| cfg.only.as_ref().is_none_or(|o| o.contains(&entries[i]));
+    let emitted: Vec<u64> = (0..n).filter(|&i| emits(i)).map(|i| entries[i]).collect();
     let mut module = Module::new(src, d, cfg, names, tried, units);
     if !cfg.keeps_import_stubs(meta.is_some()) {
         module.find_stubs();
@@ -110,7 +112,7 @@ pub(crate) fn translate(
 
     // The code width follows the mode even with no functions (a DLL that
     // only forwards its exports).
-    let mut gen = ModuleGen::for_entries(&cfg.codegen, &entries)
+    let mut gen = ModuleGen::for_entries(&cfg.codegen, &emitted)
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src)
@@ -144,14 +146,17 @@ pub(crate) fn translate(
         &mut done,
         Scratch::default,
         |scratch, i, done| {
-            if done.is_none() {
+            if !emits(i) {
+                inlining.see(i);
+            } else if done.is_none() {
                 *done = Some(inlining.finish(i, &gen, scratch));
             }
             inlining.release(i);
         },
         |done| progress(PePhase::Optimize, share(first + done), n),
     );
-    let again = inlining.correct();
+    let mut again = inlining.correct();
+    again.retain(|&i| emits(i));
     each(
         threads,
         &mut done,
@@ -182,17 +187,18 @@ pub(crate) fn translate(
     })?;
     progress(PePhase::Emit, 0, n);
     let (mut codes, mut ir) = (Vec::with_capacity(n), vec![]);
-    for f in done.into_iter().flatten() {
+    let done = done.into_iter().enumerate().filter(|(i, _)| emits(*i));
+    for f in done.filter_map(|(_, f)| f) {
         codes.push(f.code);
         ir.extend(f.ir.map(|f| *f));
     }
     report.longest_function = codes.iter().map(FunctionCode::max_size).max().unwrap_or(0);
-    let wasm = gen.assemble(&entries, codes, &meta_json);
+    let wasm = gen.assemble(&emitted, codes, &meta_json);
     progress(PePhase::Emit, n, n);
     report.wasm_bytes = wasm.len();
     Ok(Translation {
         wasm,
-        entries,
+        entries: emitted,
         report,
         ir,
     })
@@ -519,6 +525,13 @@ impl<'a> Inlining<'a> {
             blocks: f.blocks.len(),
         });
         f
+    }
+
+    /// Function `i` is not generated, but others are to know what it is like.
+    fn see(&self, i: usize) {
+        if self.seen[i].get().is_none() {
+            self.optimized(i);
+        }
     }
 
     /// The same, from the shelf if it is there.

@@ -297,6 +297,32 @@ impl Discovery {
         self.seed_kinds.retain(|va, _| is_function(va));
     }
 
+    /// Adds what was found in another image.
+    pub(crate) fn join(&mut self, other: Discovery) {
+        let sets = [
+            (&mut self.insts, &other.insts),
+            (&mut self.leaders, &other.leaders),
+            (&mut self.functions, &other.functions),
+            (&mut self.invalid, &other.invalid),
+            (&mut self.data_refs, &other.data_refs),
+            (&mut self.explored, &other.explored),
+            (&mut self.before_indirect, &other.before_indirect),
+            (&mut self.called, &other.called),
+            (
+                self.pointers.get_or_insert_default(),
+                &other.pointers.unwrap_or_default(),
+            ),
+        ];
+        for (to, from) in sets {
+            from.iter().for_each(|va| {
+                to.insert(va);
+            });
+        }
+        self.jump_tables.extend(other.jump_tables);
+        self.seed_kinds.extend(other.seed_kinds);
+        self.external.extend(other.external);
+    }
+
     /// Frees what only lifting needs: the decoded code and what is known
     /// of its structure within functions.
     pub(crate) fn forget_code(&mut self) {
