@@ -38,20 +38,30 @@ use crate::builtin::{self, Builtin};
 use crate::codegen::{FunctionCode, ModuleGen, Scratch};
 use crate::discover::{CodeSource, Discovery, SeedKind};
 use crate::hash::IntMap;
+use crate::hot;
 use crate::inline::{self, Call, Callee, Profile, Shape};
 use crate::ir::*;
 use crate::lift::{lift_planned, plan_region, Region};
 use crate::opt;
 use crate::parallel::{self, Threads};
 use crate::translate::{
-    callers, flag_reading_slots, import_stub, smc_pages, source_ranges, through_stubs, Config,
-    ImageMeta, Meta, PePhase, PeProgress, Report, Stubs, Translation,
+    callers, flag_reading_slots, import_stub, smc_pages, source_pages, source_ranges,
+    through_stubs, Config, ImageMeta, Meta, PePhase, PeProgress, Report, Stubs, Translation,
 };
 
 pub(crate) mod flow;
 
 use flow::Flow;
 
+/// What is known of the flags before any function is lifted, instead of what
+/// step 3 finds. Functions that are not listed read them and return them.
+pub(crate) struct Known {
+    pub flags: Arc<FlagFree>,
+    pub dead_at_ret: HashSet<u64>,
+}
+
+/// `meta`: the image, when all of one is translated. `known`: only some
+/// functions of whole images are.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn translate(
     threads: &dyn Threads,
@@ -59,6 +69,7 @@ pub(crate) fn translate(
     d: &mut Discovery,
     cfg: &Config,
     meta: Option<&ImageMeta>,
+    known: Option<Known>,
     names: &HashMap<u64, String>,
     tried: &HashMap<u64, (&'static str, Vec<u32>)>,
     mut progress: Option<&mut PeProgress<'_>>,
@@ -78,21 +89,27 @@ pub(crate) fn translate(
     }
 
     progress(PePhase::Lift, 0, 0);
-    let units = plan(src, d, cfg, meta.is_some(), names, |planned| {
+    let some_functions = known.is_some();
+    let image = meta.is_some() || some_functions;
+    let (units, joined) = plan(src, d, cfg, image, names, |planned| {
         progress(PePhase::Lift, planned, 0)
     });
     let n = units.len();
     let entries: Vec<u64> = units.iter().map(|u| u.entry).collect();
     let mut module = Module::new(src, d, cfg, names, tried, units);
-    if !cfg.keeps_import_stubs(meta.is_some()) {
+    if !cfg.keeps_import_stubs(image) {
         module.find_stubs();
     }
     let reading_slots = flag_reading_slots(meta);
+    if let Some(known) = known {
+        module.know(known);
+    }
+    let prove = cfg.prove_flags_abi && module.flags.is_none();
     let mut summaries: Vec<Summary> = (0..n).map(|_| Summary::default()).collect();
     parallel::for_each(
         threads,
         &mut summaries,
-        |i, summary| *summary = module.summarize(i, &reading_slots),
+        |i, summary| *summary = module.summarize(i, prove.then_some(&reading_slots)),
         |done| progress(PePhase::Lift, done, n),
     );
     for summary in &mut summaries {
@@ -100,11 +117,17 @@ pub(crate) fn translate(
     }
     report.unsupported.sort();
     report.unsupported.dedup();
-    if cfg.prove_flags_abi {
+    let mut facts = None;
+    if prove {
         let flows: Vec<Flow> = summaries.iter_mut().filter_map(|s| s.flow.take()).collect();
         let (needing, dead_at_ret) =
             flow::prove(&flows, entries.iter().copied(), &callers(meta, d));
         report.flag_free_returns = dead_at_ret.iter().filter(|dead| **dead).count();
+        facts = (meta.is_some() && cfg.has_facts()).then(|| {
+            let flags = needing.iter().zip(&dead_at_ret);
+            let fact = |(&entry, (&needs, &dead))| hot::fact(needs, dead, joined.contains(&entry));
+            entries.iter().zip(flags).map(fact).collect()
+        });
         module.assume(needing, dead_at_ret, reading_slots);
     }
 
@@ -163,11 +186,15 @@ pub(crate) fn translate(
     report.functions = n;
     let seen = inlining.seen.iter().filter_map(OnceLock::get);
     report.blocks = seen.map(|s| s.blocks).sum();
-    if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && meta.is_none() {
+    if cfg.codegen.report_source_ranges && cfg.mode() == Mode::X86 && !image {
         gen = gen.with_smc_ranges(source_ranges(src, d));
     }
-    if let Some(pages) = smc_pages(src, d, cfg, meta) {
+    let of_images = || some_functions.then(|| source_pages(src, d));
+    if let Some(pages) = smc_pages(src, d, cfg, meta).or_else(of_images) {
         gen = gen.with_smc_pages(pages);
+    }
+    if let Some(facts) = facts {
+        gen = gen.with_facts(facts);
     }
     drop(inlining);
     drop(module);
@@ -228,7 +255,8 @@ struct Unit {
 }
 
 /// The functions of a module by entry. `image`: it is a whole image rather
-/// than a piece of code. Reports how many there are so far.
+/// than a piece of code. Reports how many there are so far. Returns also the
+/// entries that are inside of another function.
 fn plan(
     src: &dyn CodeSource,
     d: &mut Discovery,
@@ -236,7 +264,7 @@ fn plan(
     image: bool,
     names: &HashMap<u64, String>,
     mut progress: impl FnMut(usize),
-) -> Vec<Unit> {
+) -> (Vec<Unit>, HashSet<u64>) {
     let mut covered = (image && cfg.prove_flags_abi).then(HashSet::new);
     let mut joined =
         (covered.is_some() && cfg.opt_level > 0 && cfg.mode() == Mode::X86).then(HashSet::new);
@@ -272,7 +300,7 @@ fn plan(
     }
     progress(units.len());
     units.sort_unstable_by_key(|u| u.entry);
-    units
+    (units, joined.unwrap_or_default())
 }
 
 /// The body used instead of the translated one.
@@ -378,12 +406,13 @@ impl<'a> Module<'a> {
         (f, unsupported)
     }
 
-    fn summarize(&self, i: usize, reading_slots: &HashSet<u64>) -> Summary {
+    /// `reading_slots`: set when the flags are looked into.
+    fn summarize(&self, i: usize, reading_slots: Option<&HashSet<u64>>) -> Summary {
         let (mut f, unsupported) = self.lifted(i);
-        let flow = || Flow::new(&f, &self.index, reading_slots);
+        let flow = |slots| Flow::new(&f, &self.index, slots);
         let summary = Summary {
             unsupported,
-            flow: self.cfg.prove_flags_abi.then(flow),
+            flow: reading_slots.map(flow),
             shape: Shape::of(&f),
             calls: self.calls(&f),
         };
@@ -411,6 +440,12 @@ impl<'a> Module<'a> {
     fn calls(&self, f: &Function) -> Box<[u32]> {
         let callees = inline::direct_calls(f).filter_map(|c| self.index.get(&c.target).copied());
         callees.collect()
+    }
+
+    fn know(&mut self, known: Known) {
+        let units = self.units.iter();
+        let dead_at_ret = units.map(|u| known.dead_at_ret.contains(&u.entry));
+        self.flags = Some((known.flags, dead_at_ret.collect()));
     }
 
     /// Takes over what `flow::prove` found.

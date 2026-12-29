@@ -258,6 +258,7 @@ pub struct ModuleGen<'a> {
     code: Option<&'a dyn CodeSource>,
     smc_ranges: Vec<(u32, u32)>,
     smc_pages: Option<Vec<u32>>,
+    facts: Option<Vec<u8>>,
     /// See `with_usual_targets`.
     usual_targets: HashMap<u64, u64, BuildHasherDefault<AddrHasher>>,
 }
@@ -429,6 +430,7 @@ impl<'a> ModuleGen<'a> {
             code: None,
             smc_ranges: Vec::new(),
             smc_pages: None,
+            facts: None,
             usual_targets: HashMap::default(),
         }
     }
@@ -494,6 +496,12 @@ impl<'a> ModuleGen<'a> {
         } else {
             ValType::I32
         }
+    }
+
+    /// `abi::facts` of each function, in table order.
+    pub fn with_facts(mut self, facts: Vec<u8>) -> Self {
+        self.facts = Some(facts);
+        self
     }
 
     pub fn with_smc_ranges(mut self, ranges: Vec<(u32, u32)>) -> Self {
@@ -801,6 +809,9 @@ impl<'a> ModuleGen<'a> {
         if let Some(pages) = &self.smc_pages {
             let data: Vec<u8> = pages.iter().flat_map(|page| page.to_le_bytes()).collect();
             custom_section(&mut end, abi::SMC_PAGES_SECTION, &data);
+        }
+        if let Some(facts) = &self.facts {
+            custom_section(&mut end, abi::FACTS_SECTION, facts);
         }
         // Per function, in table order (see `Residue`).
         let residue: Vec<Residue> = bodies.iter().map(|b| b.residue).collect();

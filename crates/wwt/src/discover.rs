@@ -138,6 +138,16 @@ pub struct Discovery {
     before_indirect: AddrSet,
     /// Targets of the calls followed.
     called: AddrSet,
+    /// Set when only the code of some functions is wanted (see `bounded`).
+    bounds: Option<Bounds>,
+}
+
+#[derive(Debug, Default)]
+struct Bounds {
+    /// Entries that the code around them may contain.
+    inside: AddrSet,
+    /// Functions that the code followed calls or jumps to.
+    left_for: BTreeSet<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -226,6 +236,62 @@ impl Discovery {
             mode,
             ..Discovery::default()
         }
+    }
+
+    /// For code whose functions are known: their entries, each with whether it
+    /// is inside of another function. Only what `explore_functions` is asked
+    /// for is followed, up to the next function.
+    pub(crate) fn bounded(max_insts: usize, functions: &[(u64, bool)]) -> Discovery {
+        let mut d = Discovery {
+            max_insts,
+            ..Discovery::default()
+        };
+        let mut bounds = Bounds::default();
+        for &(va, inside) in functions {
+            d.functions.insert(va);
+            if inside {
+                d.seed_kinds.insert(va, SeedKind::Profile);
+                bounds.inside.insert(va);
+            } else {
+                d.leaders.insert(va);
+            }
+        }
+        d.bounds = Some(bounds);
+        d
+    }
+
+    /// The function that starts at `va`, or the one that it is probably part of,
+    /// unless that has code in several places. Before anything is explored.
+    pub(crate) fn function_around(&self, va: u64) -> Option<u64> {
+        let known = self.functions.contains(&va).then_some(va);
+        known.or_else(|| self.leaders.last_up_to(va))
+    }
+
+    /// Explores the code of the functions at `entries`, one after another
+    /// until `max_insts` instructions are known.
+    pub(crate) fn explore_functions(
+        &mut self,
+        src: &dyn CodeSource,
+        entries: &[u64],
+        max_insts: usize,
+    ) {
+        let mut reader = Reader::new(src, self.mode);
+        for &entry in entries {
+            if self.insts.len() >= max_insts {
+                break;
+            }
+            if !self.explored.contains(&entry) {
+                self.leaders.insert(entry);
+                self.explore_work(&mut reader, VecDeque::from([entry]), &mut None);
+            }
+        }
+    }
+
+    /// The functions that the code explored since the last time calls or jumps to
+    /// (`bounded`).
+    pub(crate) fn take_left_for(&mut self) -> BTreeSet<u64> {
+        let bounds = self.bounds.as_mut();
+        bounds.map_or_else(BTreeSet::new, |b| std::mem::take(&mut b.left_for))
     }
 
     pub fn add_function_seed(&mut self, va: u64, kind: SeedKind) {
@@ -322,16 +388,25 @@ impl Discovery {
     ) {
         // Following known code again leads nowhere new, except to a table
         // that can be read, or read better, now that more is decoded.
-        let mut work: VecDeque<u64> = self
+        let work: VecDeque<u64> = self
             .leaders
             .iter()
             .filter(|a| !self.explored.contains(a) || self.before_indirect.contains(a))
             .collect();
-        let mut reader = Reader::new(src, self.mode);
+        self.explore_work(&mut Reader::new(src, self.mode), work, progress);
+    }
+
+    fn explore_work(
+        &mut self,
+        reader: &mut Reader,
+        mut work: VecDeque<u64>,
+        progress: &mut Option<&mut dyn FnMut(usize)>,
+    ) {
+        let src = reader.src;
         // Indirect jumps whose table bound was not found when first seen.
         let mut deferred: Vec<(u64, Instruction)> = vec![];
         loop {
-            self.explore_from(&mut reader, &mut work, &mut deferred, progress);
+            self.explore_from(reader, &mut work, &mut deferred, progress);
             if deferred.is_empty() {
                 break;
             }
@@ -420,6 +495,10 @@ impl Discovery {
     fn lead(&mut self, t: u64, work: &mut VecDeque<u64>) {
         if self.leaders.insert(t) {
             work.push_back(t);
+        } else if let Some(bounds) = &mut self.bounds {
+            if self.functions.contains(&t) {
+                bounds.left_for.insert(t);
+            }
         }
     }
 
@@ -452,7 +531,10 @@ impl Discovery {
                     }
                 }
                 FlowControl::Call => {
-                    if let Some(t) = branch_target(&inst, 0) {
+                    let target = branch_target(&inst, 0);
+                    if let Some((bounds, t)) = self.bounds.as_mut().zip(target) {
+                        bounds.left_for.insert(t);
+                    } else if let Some(t) = target {
                         // `call $+5` is a get-PC idiom, not a call.
                         if t != next && self.called.insert(t) {
                             self.functions.insert(t);
@@ -520,6 +602,11 @@ impl Discovery {
             va = inst.next_ip();
             if followed == self.max_insts {
                 self.lead(va, work);
+            }
+            if let Some(bounds) = &self.bounds {
+                if bounds.inside.contains(&va) {
+                    self.lead(va, work);
+                }
             }
             if self.leaders.contains(&va) {
                 return None;
