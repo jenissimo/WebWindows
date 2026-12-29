@@ -83,8 +83,6 @@ pub(crate) fn translate(
     });
     let n = units.len();
     let entries: Vec<u64> = units.iter().map(|u| u.entry).collect();
-    let emits = |i: usize| cfg.only.as_ref().is_none_or(|o| o.contains(&entries[i]));
-    let emitted: Vec<u64> = (0..n).filter(|&i| emits(i)).map(|i| entries[i]).collect();
     let mut module = Module::new(src, d, cfg, names, tried, units);
     if !cfg.keeps_import_stubs(meta.is_some()) {
         module.find_stubs();
@@ -97,6 +95,24 @@ pub(crate) fn translate(
         |i, summary| *summary = module.summarize(i, &reading_slots),
         |done| progress(PePhase::Lift, done, n),
     );
+    let mut chosen: Vec<bool> = entries
+        .iter()
+        .map(|e| cfg.only.as_ref().is_none_or(|o| o.contains(e)))
+        .collect();
+    let mut round: Vec<usize> = (0..n).filter(|&i| chosen[i]).collect();
+    for _ in 0..cfg.grow.1 {
+        let mut next = vec![];
+        for &c in round.iter().flat_map(|&i| &summaries[i].calls) {
+            let c = c as usize;
+            if !chosen[c] && summaries[c].shape.size <= cfg.grow.0 {
+                chosen[c] = true;
+                next.push(c);
+            }
+        }
+        round = next;
+    }
+    let emits = |i: usize| chosen[i];
+    let emitted: Vec<u64> = (0..n).filter(|&i| emits(i)).map(|i| entries[i]).collect();
     for summary in &mut summaries {
         report.unsupported.append(&mut summary.unsupported);
     }
@@ -110,13 +126,28 @@ pub(crate) fn translate(
         module.assume(needing, dead_at_ret, reading_slots);
     }
 
+    // What the comparison in front of the call has let through is no usual target.
+    let guessed = cfg.usual_targets.iter().map(|&(ret, to)| {
+        (
+            ret,
+            if module.guesses.contains_key(&ret) {
+                0
+            } else {
+                to
+            },
+        )
+    });
+    let guessed: Vec<(u64, u64)> = guessed.collect();
     // The code width follows the mode even with no functions (a DLL that
     // only forwards its exports).
     let mut gen = ModuleGen::for_entries(&cfg.codegen, &emitted)
         .with_code64(cfg.mode() == Mode::X64 && cfg.codegen.mem64)
         .with_names(names)
         .with_code(src)
-        .with_usual_targets(&cfg.usual_targets);
+        .with_usual_targets(match cfg.guess_targets {
+            true => &guessed,
+            false => &cfg.usual_targets,
+        });
     if cfg.page_local {
         gen = gen.without_direct_calls();
     }
@@ -308,6 +339,8 @@ struct Module<'a> {
     /// The functions by entry.
     index: IntMap<u64, u32>,
     stubs: Stubs,
+    /// `Config::usual_targets` that are functions of this module.
+    guesses: IntMap<u64, u64>,
     /// The callees that do not read the flags, and by function whether nobody
     /// reads those it returns with, once proved.
     flags: Option<(Arc<FlagFree>, Vec<bool>)>,
@@ -334,7 +367,10 @@ impl<'a> Module<'a> {
         tried: &'a HashMap<u64, (&'static str, Vec<u32>)>,
         units: Vec<Unit>,
     ) -> Module<'a> {
-        let index = units.iter().zip(0..).map(|(u, i)| (u.entry, i)).collect();
+        let index: IntMap<u64, u32> = units.iter().zip(0..).map(|(u, i)| (u.entry, i)).collect();
+        let usual = cfg.usual_targets.iter().filter(|_| cfg.guess_targets);
+        let ours = |to: &u64| index.contains_key(to);
+        let guesses = usual.filter(|(_, to)| ours(to)).copied().collect();
         Module {
             src,
             d,
@@ -345,6 +381,7 @@ impl<'a> Module<'a> {
             kept_size: AtomicUsize::new(0),
             units,
             index,
+            guesses,
             stubs: Stubs::new(),
             flags: None,
         }
@@ -378,6 +415,9 @@ impl<'a> Module<'a> {
         f.trapping_mem = self.cfg.trapping_mem();
         f.parallel = self.cfg.codegen.atomics;
         through_stubs(&mut f, &self.stubs);
+        if self.cfg.guess_targets {
+            inline::guess_targets(&mut f, |ret| self.guesses.get(&ret).copied());
+        }
         // Condition reads name the flag operands they use once lowered
         // (`jp` after `sahf` reads only the flags `sahf` set).
         opt::lower_flags(&mut f);
@@ -499,7 +539,8 @@ impl<'a> Inlining<'a> {
             true => &cfg.inline_profile,
             false => &[],
         };
-        let profile = Profile::new(edges);
+        let most = if cfg.only.is_some() { usize::MAX } else { 512 };
+        let profile = Profile::new(edges, most);
         let profiled = profile.callees().filter_map(|e| module.index.get(&e));
         Inlining {
             module,
@@ -592,6 +633,31 @@ impl<'a> Inlining<'a> {
     fn prepare_profiled(&self, i: usize) {
         let f = self.with_callees(i);
         let shape = Shape::of(&f);
+        if std::env::var("WHY").is_ok() {
+            let ways: Vec<String> = f
+                .blocks
+                .iter()
+                .filter(|b| {
+                    !matches!(
+                        b.term,
+                        Term::Jump(_)
+                            | Term::Branch { .. }
+                            | Term::Call { .. }
+                            | Term::Ret(_)
+                            | Term::Fault { .. }
+                            | Term::None
+                    )
+                })
+                .map(|b| format!("{:?}", b.term).chars().take(14).collect())
+                .collect();
+            println!(
+                "why {:x} size {} ok {} {}",
+                f.entry,
+                shape.size,
+                shape.is_profiled_callee(),
+                ways.join(" ")
+            );
+        }
         if shape.is_profiled_callee() {
             let callee = (Callee::new(i, shape), f);
             self.profiled[&(i as u32)].get_or_init(|| callee);
@@ -606,6 +672,12 @@ impl<'a> Inlining<'a> {
         let profiled = |i: u32| self.profiled.get(&i)?.get();
         let callee = |entry| Some(profiled(*self.module.index.get(&entry)?)?.0);
         let (calls, _) = self.profile.choose(&f, callee);
+        if std::env::var("WHY").is_ok() {
+            for c in inline::direct_calls(&f) {
+                let took = calls.iter().any(|(k, _)| k.target == c.target);
+                println!("call {:x} {:x} took {took}", f.entry, c.target);
+            }
+        }
         let body = |g: usize| profiled(g as u32).expect("it was chosen").1.clone();
         let f = self.inlined(f, calls, body);
         self.generate(f, gen, scratch)

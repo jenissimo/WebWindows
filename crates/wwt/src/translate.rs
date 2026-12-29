@@ -44,6 +44,10 @@ pub struct Config {
     /// Where indirect calls mostly go: the address each returns to, and the
     /// function, or 0 (see `ModuleGen::with_usual_targets`).
     pub usual_targets: Vec<(u64, u64)>,
+    /// Compares with those before the call, so that they can be inlined.
+    pub guess_targets: bool,
+    /// Adds callees of up to so many instructions to `only`, so many times.
+    pub grow: (usize, usize),
     /// Give exported memory functions (`memmove`, `memset`, ...) built-in
     /// bodies using WebAssembly's bulk memory operations.
     pub builtins: bool,
@@ -88,6 +92,8 @@ impl Default for Config {
             inline: true,
             inline_profile: Vec::new(),
             usual_targets: Vec::new(),
+            guess_targets: false,
+            grow: (0, 0),
             builtins: true,
             c_abi: None,
             prove_flags_abi: false,
@@ -575,6 +581,7 @@ pub fn translate_hot_on(
     seeds: &[u64],
     hot: &[u64],
     near: &[u64],
+    edges: &[(u64, u64)],
     cfg: &Config,
 ) -> Result<Translation> {
     let mut cfg = cfg.clone().with_mode(Mode::X86);
@@ -586,6 +593,7 @@ pub fn translate_hot_on(
     let mut names = HashMap::new();
     let mut sources = Images(vec![]);
     let mut only: HashSet<u64> = hot.iter().copied().collect();
+    let mut hot_edges = vec![];
     let mut meta = image_meta(&images[0]);
     (meta.image_base, meta.is_dll) = (0, true);
     (meta.exports, meta.imports) = (vec![], vec![]);
@@ -597,10 +605,16 @@ pub fn translate_hot_on(
         let missing = |va: &&u64| !own.functions.contains(va);
         let missing = hot.iter().filter(inside).filter(missing).count();
         if missing > 0 {
-            eprintln!("{:?}: {missing} addresses that are no functions", pe.dll_name);
+            eprintln!(
+                "{:?}: {missing} addresses that are no functions",
+                pe.dll_name
+            );
         }
         let around = near.iter().filter(inside);
         only.extend(around.filter_map(|&va| own.functions.last_up_to(va)));
+        for (rank, &(place, to)) in edges.iter().enumerate().filter(|(_, e)| img.contains(e.0)) {
+            hot_edges.extend(own.functions.last_up_to(place).map(|from| (rank, from, to)));
+        }
         d.join(own);
         names.extend(pe.code_names());
         let base = pe.image_base as u32;
@@ -618,6 +632,11 @@ pub fn translate_hot_on(
         sources.0.push(img);
     }
     d.max_insts = cfg.lift.max_insts;
+    hot_edges.sort_unstable();
+    cfg.inline_profile = hot_edges
+        .into_iter()
+        .map(|(_, from, to)| (from, to))
+        .collect();
     cfg.only = Some(std::sync::Arc::new(only));
     translate_discovered_on(
         threads,

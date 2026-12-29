@@ -15,10 +15,11 @@
 //! callee's instruction addresses and the full register state.
 //!
 //! Callees may make calls of their own, which keep their checks: the call
-//! comes back into the inlined body, now in the caller's frame. Callees with
-//! tail jumps or indirect jumps are not inlined: those leave the caller's
-//! frame, and its return would then reach its own caller's check unexpected
-//! and go through the dispatcher.
+//! comes back into the inlined body, now in the caller's frame. A jump to
+//! another function becomes a call that returns to where the callee would
+//! have. Callees with other jumps out of them are not inlined: those leave the
+//! caller's frame, and its return would then reach its own caller's check
+//! unexpected and go through the dispatcher.
 
 use std::borrow::{Borrow, Cow};
 
@@ -54,8 +55,21 @@ fn returns(f: &Function) -> usize {
         .count()
 }
 
-/// Whether `f` can be inlined: every way out of it is a return or a fault,
-/// and every call comes back into it.
+/// The function `f` ends with a jump to at `term`: it returns to the caller of
+/// `f`. That may rely on the registers `f` has saved, which it restores.
+fn tail_callee(f: &Function, term: &Term) -> Option<CallTarget> {
+    match *term {
+        _ if f.abi.callee_saved || f.protected => None,
+        Term::Exit(t) if t != f.entry && !f.abi.direct_callee_reads_flags(t) => {
+            Some(CallTarget::Direct(t))
+        }
+        Term::JmpInd(v, JumpTo::Function) => Some(CallTarget::Indirect(v)),
+        _ => None,
+    }
+}
+
+/// Whether `f` can be inlined: every way out of it is a return, a fault or a
+/// jump to another function, and every call comes back into it.
 fn is_inlinable(f: &Function) -> bool {
     f.blocks.iter().all(|b| {
         matches!(
@@ -66,7 +80,7 @@ fn is_inlinable(f: &Function) -> bool {
                 | Term::Ret(_)
                 | Term::Fault { .. }
                 | Term::None
-        )
+        ) || tail_callee(f, &b.term).is_some()
     })
 }
 
@@ -154,7 +168,7 @@ impl<'a> Plan<'a> {
     /// profile `edges` (caller, callee) first to last. The profile ranks
     /// opportunities but never supplies a control-flow target.
     pub fn profiled(funcs: &'a mut [Function], edges: &[(u64, u64)]) -> Plan<'a> {
-        let profile = Profile::new(edges);
+        let profile = Profile::new(edges, 512);
         let mut callees: IntMap<u64, Option<Callee>> =
             profile.callees().map(|c| (c, None)).collect();
         for (i, g) in funcs.iter().enumerate() {
@@ -237,7 +251,10 @@ impl Shape {
             size: size(f),
             returns: returns(f),
             inlinable: is_inlinable(f),
-            calls: f.blocks.iter().any(|b| matches!(b.term, Term::Call { .. })),
+            calls: f
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, Term::Call { .. }) || tail_callee(f, &b.term).is_some()),
         }
     }
 
@@ -299,6 +316,51 @@ pub(crate) fn choose(
     (calls, total)
 }
 
+/// Makes the indirect calls whose usual target `guess` knows, by return
+/// address, a comparison and a direct call, which can be inlined.
+pub(crate) fn guess_targets(f: &mut Function, guess: impl Fn(u64) -> Option<u64>) {
+    for b in 0..f.blocks.len() {
+        let Term::Call {
+            target: CallTarget::Indirect(v),
+            ret,
+            cont,
+        } = f.blocks[b].term
+        else {
+            continue;
+        };
+        let Some(usual) = guess(ret) else {
+            continue;
+        };
+        let addr = f.blocks[b].addr;
+        let eip = f.blocks[b].insts.last().map_or(addr, |i| i.eip);
+        let known = f.new_vreg(Ty::I32);
+        let same = f.new_vreg(Ty::I32);
+        let mut call = |target| {
+            let block = f.new_block(addr);
+            f.blocks[block as usize].term = Term::Call { target, ret, cont };
+            block
+        };
+        let direct = call(CallTarget::Direct(usual));
+        let other = call(CallTarget::Indirect(v));
+        let blk = &mut f.blocks[b];
+        blk.insts.push(Inst {
+            dst: Some(known),
+            op: Op::Const(usual),
+            eip,
+        });
+        blk.insts.push(Inst {
+            dst: Some(same),
+            op: Op::Bin(BinOp::I32Eq, v, known),
+            eip,
+        });
+        blk.term = Term::Branch {
+            cond: same,
+            t: direct,
+            f: other,
+        };
+    }
+}
+
 /// Calls to inline after the ordinary ones, from a profile.
 pub(crate) struct Profile {
     /// By caller: its callees with their ranks.
@@ -307,9 +369,9 @@ pub(crate) struct Profile {
 
 impl Profile {
     /// `edges`: (caller, callee), the most important first.
-    pub fn new(edges: &[(u64, u64)]) -> Profile {
+    pub fn new(edges: &[(u64, u64)], most: usize) -> Profile {
         let mut callers = IntMap::<u64, IntMap<u64, usize>>::default();
-        for (rank, &(caller, target)) in edges.iter().take(512).enumerate() {
+        for (rank, &(caller, target)) in edges.iter().take(most).enumerate() {
             if caller != target {
                 let callees = callers.entry(caller).or_default();
                 callees.entry(target).or_insert(rank);
@@ -457,10 +519,17 @@ fn splice(f: &mut Function, g: &Function, ret: u64, cont: BlockId) -> BlockId {
             change_reads(&mut inst.op, map);
             inst
         }));
-        let mut term = gb.term.clone();
+        let tail = tail_callee(g, &gb.term);
+        let turned = tail.is_some();
+        let mut term = match tail {
+            Some(target) => Term::Call { target, ret, cont },
+            None => gb.term.clone(),
+        };
         change_term_reads(&mut term, map);
-        for s in term.successors_mut() {
-            *s += base;
+        if !turned {
+            for s in term.successors_mut() {
+                *s += base;
+            }
         }
         f.blocks.push(Block {
             addr: gb.addr,
