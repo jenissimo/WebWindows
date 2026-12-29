@@ -510,8 +510,12 @@ impl<'a> Lifter<'a> {
         (c0, un, c3)
     }
 
-    fn set_fcom_cc(&mut self, a: V, b: V) {
+    /// Unordered operands raise the invalid-operation flag unless `quiet`.
+    fn set_fcom_cc(&mut self, a: V, b: V, quiet: bool) {
         let (c0, c2, c3) = self.fcompare(a, b);
+        if !quiet {
+            self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, c2));
+        }
         let b0 = self.bini(BinOp::I32Shl, c0, 8);
         let b2 = self.bini(BinOp::I32Shl, c2, 10);
         let b3 = self.bini(BinOp::I32Shl, c3, 14);
@@ -769,7 +773,8 @@ impl<'a> Lifter<'a> {
                         None => bail!(),
                     }
                 };
-                self.set_fcom_cc(a, b);
+                let quiet = matches!(m, M::Fucom | M::Fucomp);
+                self.set_fcom_cc(a, b, quiet);
                 if matches!(m, M::Fcomp | M::Fucomp | M::Ficomp) {
                     self.fpop();
                 }
@@ -777,19 +782,22 @@ impl<'a> Lifter<'a> {
             M::Fcompp | M::Fucompp => {
                 let a = self.st(0);
                 let b = self.st(1);
-                self.set_fcom_cc(a, b);
+                self.set_fcom_cc(a, b, m == M::Fucompp);
                 self.fpop();
                 self.fpop();
             }
             M::Ftst => {
                 let a = self.st(0);
                 let z = self.f64c(0.0);
-                self.set_fcom_cc(a, z);
+                self.set_fcom_cc(a, z, false);
             }
             M::Fcomi | M::Fcomip | M::Fucomi | M::Fucomip => {
                 let a = self.st(0);
                 let b = self.st(sti(i.op1_register()));
                 let (c0, c2, c3) = self.fcompare(a, b);
+                if matches!(m, M::Fcomi | M::Fcomip) {
+                    self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, c2));
+                }
                 let p = self.bini(BinOp::I32Shl, c2, 2);
                 let z = self.bini(BinOp::I32Shl, c3, 6);
                 let e = self.bin(BinOp::I32Or, c0, p);
