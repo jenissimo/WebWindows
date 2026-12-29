@@ -245,3 +245,36 @@ calls overwrite each other. A host that reads the slots now and then and clears
 them gets a fair sample. A call that has a record notes nothing, even when it
 goes elsewhere. So a host can pass the calls that have no usual target, too, with
 target 0, and only new ones still cost the two stores. x64 code and 64-bit memories ignore the flag.
+
+## One module of the hot functions of several images
+
+In their own modules, functions of different images reach each other through the
+lookup, and the engine inlines nothing across a module's border.
+`wwt_translate_hot` translates the functions that a program spends most of its
+time in once more, into one module where they call each other directly. The host
+puts their entries into the lookup in place of the old ones, which stay valid.
+
+The images are not analysed again. The module of a whole 32-bit image in fast mode
+carries `wwt.facts`, one byte per function in the order of `wwt.funcs` (`abi::facts`:
+whether it reads the flags of its caller, whether a caller reads the ones it
+returns with, whether another function contains it). With these only the functions
+asked for have to be decoded.
+
+1. `wwt_hot_image(file, len, functions, facts, n_functions)` for each image: the PE
+   file with the base it is mapped at, and the contents of its two sections. The
+   translator copies what it needs, so the host can free the file before it brings
+   the next. The result is 0 for an image that cannot be used.
+2. `wwt_translate_hot(places, n_places, targets, n_targets, max_insts, opt_level,
+   flags, progress)`: `places` are u32 addresses in those images, the most
+   important first. The function around each is taken until `max_insts` x86
+   instructions are reached, with the small functions that those call. An address
+   where a program was seen to go on inside of a function has an entry of its own
+   in the image's module. Here it gets one only when it is among the places, so
+   pass those that the program often goes on at. `targets` are
+   usual targets as above, here also from one image to another. The images are
+   gone afterwards.
+
+The module lists the pages it was made from in `wwt.smc_pages`: when the program
+writes to one of them, or unloads an image, the host has to put the old entries
+back. Changing the module changes the speed and nothing else, as every function
+in it does the same as the one in its image's module.

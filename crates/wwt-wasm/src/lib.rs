@@ -10,6 +10,10 @@
 //! * `wwt_translate_pe(file, len, profile, n_profile, opt_level, flags) ->
 //!   ptr` — ahead-of-time translation of a whole .exe/.dll (`profile` is
 //!   an array of u64 addresses).
+//! * `wwt_hot_image(file, len, functions, facts, n_functions) -> taken` for each
+//!   image, then `wwt_translate_hot(places, n_places, targets, n_targets,
+//!   max_insts, opt_level, flags, progress) -> ptr`: one module of the
+//!   functions of those images at these places (see `wwt::hot`).
 //! * `wwt_kernel() -> ptr` — the runtime kernel module, same format;
 //!   `wwt_kernel64()` for a 64-bit (memory64) memory and
 //!   `wwt_kernel_code64()` for x86-64 code on one (64-bit code addresses).
@@ -21,8 +25,11 @@ mod heap;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 mod threads;
 
+use std::sync::Mutex;
+
 use wwt::codegen::Protected;
 use wwt::discover::FlatCode;
+use wwt::hot::HotImage;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
 /// the code is x86-64 (for `wwt_translate`; PE files carry their own mode);
@@ -341,18 +348,100 @@ unsafe fn translate_pe_impl(
     let Ok(pe) = wwt::pe::PeFile::parse(data) else {
         return result(vec![]);
     };
-    let pairs = |bytes: &[u8]| {
-        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as u64;
-        let pair = |b: &[u8]| (word(&b[..4]), word(&b[4..]));
-        bytes.chunks_exact(8).map(pair).collect()
-    };
     cfg.inline_profile = pairs(edges);
     cfg.usual_targets = pairs(targets);
-    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-    let threads = threads::WorkerThreads;
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
-    let threads = wwt::parallel::OneThread;
-    match wwt::translate::translate_pe_on(&threads, &pe, &cfg, &profile, progress) {
+    match wwt::translate::translate_pe_on(&THREADS, &pe, &cfg, &profile, progress) {
+        Ok(t) => result(t.wasm),
+        Err(_) => result(vec![]),
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+const THREADS: threads::WorkerThreads = threads::WorkerThreads;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+const THREADS: wwt::parallel::OneThread = wwt::parallel::OneThread;
+
+/// Little-endian pairs of addresses.
+fn pairs(bytes: &[u8]) -> Vec<(u64, u64)> {
+    let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as u64;
+    let pair = |b: &[u8]| (word(&b[..4]), word(&b[4..]));
+    bytes.chunks_exact(8).map(pair).collect()
+}
+
+/// For the next `wwt_translate_hot`. Taken one by one, the host can free each
+/// file before it brings the next.
+static HOT_IMAGES: Mutex<Vec<HotImage>> = Mutex::new(vec![]);
+
+/// Adds an image for `wwt_translate_hot`: a PE file with the base it is mapped
+/// at, and what its module says of its functions, `n_functions` addresses from
+/// `wwt.funcs` and as many bytes from `wwt.facts`. Returns 0 when it is none
+/// that can be used.
+///
+/// # Safety
+/// The pointers must describe valid buffers in this module's memory.
+#[no_mangle]
+pub unsafe extern "C" fn wwt_hot_image(
+    file: *const u8,
+    file_len: usize,
+    functions: *const u32,
+    facts: *const u8,
+    n_functions: usize,
+) -> u32 {
+    let data = std::slice::from_raw_parts(file, file_len).to_vec();
+    let entries = std::slice::from_raw_parts(functions, n_functions).iter();
+    let facts = std::slice::from_raw_parts(facts, n_functions).iter();
+    let functions = entries.zip(facts).map(|(&va, &facts)| (va as u64, facts));
+    let image = wwt::pe::PeFile::parse(data).and_then(|pe| HotImage::new(&pe, functions));
+    let Ok(image) = image else {
+        return 0;
+    };
+    HOT_IMAGES.lock().unwrap().push(image);
+    1
+}
+
+/// Translates the functions around `places` (the most important first) of the
+/// images added into one module, up to about `max_insts` x86 instructions.
+/// `targets` and `progress` are as for `wwt_translate_pe_with_call_profile`,
+/// but a target can be in any of the images. Returns an empty buffer on failure.
+///
+/// # Safety
+/// The pointers must describe valid buffers in this module's memory.
+#[no_mangle]
+pub unsafe extern "C" fn wwt_translate_hot(
+    places: *const u32,
+    n_places: usize,
+    targets: *const u8,
+    n_targets: usize,
+    max_insts: usize,
+    opt_level: u32,
+    flags: u32,
+    progress: u32,
+) -> *mut u8 {
+    let images = std::mem::take(&mut *HOT_IMAGES.lock().unwrap());
+    let places = std::slice::from_raw_parts(places, n_places).iter();
+    let places: Vec<u64> = places.map(|&va| va as u64).collect();
+    let mut cfg = apply_flags(
+        if opt_level == 0 {
+            wwt::Config::fast()
+        } else {
+            wwt::Config::default()
+        },
+        flags,
+    );
+    if n_targets != 0 {
+        cfg.usual_targets = pairs(std::slice::from_raw_parts(targets, n_targets * 8));
+    }
+    let mut report = |phase, completed, total| {
+        #[cfg(target_arch = "wasm32")]
+        pe_progress(phase as u32, completed, total);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _: (wwt::translate::PePhase, usize, usize) = (phase, completed, total);
+    };
+    let progress: Option<&mut wwt::translate::PeProgress<'_>> = match progress {
+        0 => None,
+        _ => Some(&mut report),
+    };
+    match wwt::hot::translate_hot_on(&THREADS, images, &places, max_insts, &cfg, progress) {
         Ok(t) => result(t.wasm),
         Err(_) => result(vec![]),
     }

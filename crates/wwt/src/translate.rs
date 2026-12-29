@@ -156,6 +156,12 @@ impl Config {
         self.protected() && image
     }
 
+    /// Whether an image's module says what it found out about its functions
+    /// (`abi::FACTS_SECTION`).
+    pub(crate) fn has_facts(&self) -> bool {
+        self.mode() == Mode::X86 && !self.codegen.mem64 && !self.protected()
+    }
+
     /// Refuses settings the translator has no code for.
     fn check(&self) -> Result<()> {
         ensure!(
@@ -669,7 +675,9 @@ pub fn translate_discovered_on(
         d.jump_tables.retain(|&pc, table| table.on_page(pc >> 12));
     }
     if cfg.by_function {
-        return crate::pipeline::translate(threads, src, d, cfg, meta, names, tried, progress);
+        return crate::pipeline::translate(
+            threads, src, d, cfg, meta, None, names, tried, progress,
+        );
     }
     let mut report = Report::default();
     let mut progress = |phase, completed, total| {
@@ -809,6 +817,14 @@ pub fn translate_discovered_on(
         .with_smc_ranges(sources);
     if let Some(pages) = pages {
         gen = gen.with_smc_pages(pages);
+    }
+    if cfg.prove_flags_abi && meta.is_some() && cfg.has_facts() {
+        let fact = |f: &Function| {
+            let reads_flags = f.abi.direct_callee_reads_flags(f.entry);
+            let inside = joined.as_ref().is_some_and(|j| j.contains(&f.entry));
+            crate::hot::fact(reads_flags, f.abi.flags_dead_at_ret, inside)
+        };
+        gen = gen.with_facts(funcs.iter().map(fact).collect());
     }
     if cfg.page_local {
         gen = gen.without_direct_calls();
@@ -963,11 +979,14 @@ pub(crate) fn smc_pages(
     cfg: &Config,
     meta: Option<&ImageMeta>,
 ) -> Option<Vec<u32>> {
-    (cfg.protected() && meta.is_some() && !cfg.page_local).then(|| {
-        let ranges = source_ranges(src, d).into_iter();
-        let pages: BTreeSet<u32> = ranges.flat_map(|(s, e)| s >> 12..=(e - 1) >> 12).collect();
-        pages.into_iter().collect()
-    })
+    (cfg.protected() && meta.is_some() && !cfg.page_local).then(|| source_pages(src, d))
+}
+
+/// The pages the module was made from (see `source_ranges`).
+pub(crate) fn source_pages(src: &dyn CodeSource, d: &Discovery) -> Vec<u32> {
+    let ranges = source_ranges(src, d).into_iter();
+    let pages: BTreeSet<u32> = ranges.flat_map(|(s, e)| s >> 12..=(e - 1) >> 12).collect();
+    pages.into_iter().collect()
 }
 
 /// A direct call to an import stub (`jmp [slot]`, how MinGW programs

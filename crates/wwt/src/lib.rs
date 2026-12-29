@@ -20,6 +20,7 @@ pub mod flags;
 pub mod fpu;
 mod fpu_helpers;
 mod hash;
+pub mod hot;
 pub mod inline;
 pub mod ir;
 pub mod kernel;

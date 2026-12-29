@@ -425,9 +425,23 @@ pub const RESIDUE_SECTION: &str = "wwt.residue";
 /// instruction (the position engines give for a trap there), its x86
 /// address, flags (`trap`) and the x86 memory operand's displacement.
 pub const TRAPS_SECTION: &str = "wwt.traps";
-/// Protected mode: custom section with the pages a linked PE has code or jump
-/// tables on, as little-endian u32s.
+/// Custom section with the pages that a linked PE in protected mode, or a
+/// module of functions of several images (`hot`), has code or jump tables on, as
+/// little-endian u32s.
 pub const SMC_PAGES_SECTION: &str = "wwt.smc_pages";
+/// A whole 32-bit image in fast mode: custom section with what holds of each
+/// function in table order, a byte of [`facts`] each.
+pub const FACTS_SECTION: &str = "wwt.facts";
+
+/// Without its byte, a function reads the flags and returns with them.
+pub mod facts {
+    /// It may read the flags its caller has set.
+    pub const READS_FLAGS: u8 = 1;
+    /// None of its callers reads the flags it returns with.
+    pub const RETURNS_NO_FLAGS: u8 = 2;
+    /// Another function contains its code. A program was seen to go on there.
+    pub const INSIDE: u8 = 4;
+}
 /// Bumped whenever generated code changes incompatibly, to invalidate caches.
 pub const ABI_VERSION: u32 = 11;
 /// The same for protected mode, whose modules need other imports.
