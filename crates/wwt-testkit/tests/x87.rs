@@ -145,3 +145,44 @@ fn products_keep_24_bits_at_every_magnitude() {
         assert_eq!(got, want, "{a:e} * {b:e}: {got:#x}, not {want:#x}");
     }
 }
+
+#[test]
+fn ordered_compares_with_a_nan_raise_the_invalid_flag() {
+    const NAN: f64 = f64::NAN;
+    // fninit; fld qword [ecx+8]; fld qword [ecx]; the comparison; fnstsw [ecx+16]; ret
+    let status = |compare: &[u8], a: f64, b: f64| {
+        let mut code = vec![0xdb, 0xe3, 0xdd, 0x41, 0x08, 0xdd, 0x01];
+        code.extend_from_slice(compare);
+        code.extend_from_slice(&[0xdd, 0x79, 0x10, 0xc3]);
+        let data = [a.to_le_bytes(), b.to_le_bytes()].concat();
+        let after = run(&code, &data, translate_snippet);
+        u16::from_le_bytes([after[16], after[17]])
+    };
+    let ordered: [(&str, &[u8]); 8] = [
+        ("fcom st(1)", &[0xd8, 0xd1]),
+        ("fcomp st(1)", &[0xd8, 0xd9]),
+        ("fcompp", &[0xde, 0xd9]),
+        ("fcom qword [ecx+8]", &[0xdc, 0x51, 0x08]),
+        ("ftst", &[0xd9, 0xe4]),
+        ("ficom word [ecx+24]", &[0xde, 0x51, 0x18]),
+        ("fcomi st(1)", &[0xdb, 0xf1]),
+        ("fcomip st(1)", &[0xdf, 0xf1]),
+    ];
+    for (name, code) in ordered {
+        assert_eq!(status(code, NAN, 1.0) & 0x3f, 1, "{name}");
+        assert_eq!(status(code, 2.0, 1.0) & 0x3f, 0, "{name}");
+    }
+    let quiet: [(&str, &[u8]); 5] = [
+        ("fucom st(1)", &[0xdd, 0xe1]),
+        ("fucomp st(1)", &[0xdd, 0xe9]),
+        ("fucompp", &[0xda, 0xe9]),
+        ("fucomi st(1)", &[0xdb, 0xe9]),
+        ("fucomip st(1)", &[0xdf, 0xe9]),
+    ];
+    for (name, code) in quiet {
+        assert_eq!(status(code, NAN, 1.0) & 0x3f, 0, "{name}");
+    }
+    // The flag stays set, and the condition codes still follow each comparison.
+    let sticky = [0xd8, 0xd1, 0xdd, 0xd8, 0xd9, 0xe8, 0xd8, 0xd1];
+    assert_eq!(status(&sticky, NAN, 1.0) & 0x4701, 0x4001);
+}
