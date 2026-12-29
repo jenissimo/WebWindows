@@ -519,8 +519,9 @@ pub enum Helper {
     EvalCond64,
     /// (hi, lo, d) -> quotient of the 128-bit hi:lo by d, for hi < d.
     DivU128,
-    /// (previous) -> the time stamp counter: the host's millisecond tick at
-    /// a nominal 3 GHz, and always past the previous value.
+    /// (`cpu::TSC_LAST`) -> the time stamp counter: the host's millisecond
+    /// tick at a nominal 3 GHz, and always past the last value, which it
+    /// changes (see `codegen::tsc`).
     Tsc,
     /// (16 packed-BCD digits) -> their value; a nibble above 9 counts at
     /// its own weight.
@@ -931,6 +932,7 @@ impl Op {
             | Op::Fence
             | Op::CheckFetch { .. }
             | Op::MemFillPattern { .. }
+            | Op::CallHelper(Helper::Tsc, _)
             | Op::FaultIf { .. } => true,
             // Checked guest loads can fault; atomic loads order memory.
             Op::Load { mem, .. } => mem.atomic || mem.space == Space::Guest,

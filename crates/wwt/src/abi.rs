@@ -91,6 +91,10 @@ pub mod cpu {
     pub const CPU_COUNT: u32 = 456;
     /// The number of the one that runs this thread.
     pub const CPU_NUMBER: u32 = 460;
+    /// 8 bytes: the address of the last value of the time stamp counter, 8
+    /// aligned bytes that all processors of the machine share. With 0 the
+    /// counter only moves with the `tick` word.
+    pub const TSC_LAST: u32 = 464;
     pub const FPU_I64: u32 = 512;
     pub const FPU_I64_VALID: u32 = 576;
     /// Half-open range of translated pages touched by the current instruction.
@@ -518,6 +522,7 @@ fn abi() -> AbiJson {
         ("CPU_SIGNATURE", CPU_SIGNATURE),
         ("CPU_COUNT", CPU_COUNT),
         ("CPU_NUMBER", CPU_NUMBER),
+        ("TSC_LAST", TSC_LAST),
         ("FPU_I64", FPU_I64),
         ("FPU_I64_VALID", FPU_I64_VALID),
         ("SMC_FIRST_PAGE", SMC_FIRST_PAGE),

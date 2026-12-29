@@ -1869,9 +1869,8 @@ impl<'a> Lifter<'a> {
                 // Follows the host's clock (programs time it against the
                 // timers to find the processor's speed), and moves on every
                 // read even between ticks.
-                let t = self.load_native(Ty::I64, 8, crate::abi::cpu::SCRATCH);
-                let t = self.emit(Ty::I64, Op::CallHelper(Helper::Tsc, vec![t]));
-                self.store_native(t, 8, crate::abi::cpu::SCRATCH);
+                let last = self.load_native(Ty::I64, 8, crate::abi::cpu::TSC_LAST);
+                let t = self.emit(Ty::I64, Op::CallHelper(Helper::Tsc, vec![last]));
                 let lo = self.un(UnOp::I32WrapI64, t);
                 let k32 = self.c64(32);
                 let hi = self.bin(BinOp::I64ShrU, t, k32);
