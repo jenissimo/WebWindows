@@ -211,7 +211,9 @@ pub struct WriteBacks<F> {
     /// The state a block writes back at its end, of which nothing reads the
     /// locals after that.
     pub last: F,
-    /// Whether loads and stores can write state back, to fault.
+    /// Whether every load and store can write state back, to fault. Without it
+    /// a store to a page with code still can, but nobody relies on the
+    /// registers then (see `Function::faults_precisely`).
     pub checks: bool,
 }
 

@@ -41,7 +41,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: jenissimo/bottleship
-          ref: a1a80f9b351d2e2e5306d1f174265176141a84ee
+          ref: 094970880ef7f23687a7614b479d0d0b19f0bce4
           path: bottleship
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
