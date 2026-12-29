@@ -22,6 +22,9 @@ const DATA: u32 = 0x0003_0000;
 const STACK_TOP: u32 = 0x0005_4000;
 /// Where the program returns to.
 const RETURN: u32 = 0x0006_0000;
+/// The word that `tick` names, and the last value of the time stamp counter.
+const TICK: u32 = 0x0005_8000;
+const TSC_LAST: u32 = 0x0005_8008;
 /// Mapped outside RAM.
 const DEVICE: u32 = 0x0007_0000;
 const DEVICE_FRAME: u32 = 0xf000_0000;
@@ -174,7 +177,8 @@ impl Machine {
             "lookup_l1" => global(L1)?.into(),
             "guest_limit" => global(NATIVE_BASE - 16)?.into(),
             "store_map" => global(STORE_MAP)?.into(),
-            "zero_l2" | "tick" => global(ZERO_L2)?.into(),
+            "zero_l2" => global(ZERO_L2)?.into(),
+            "tick" => global(TICK)?.into(),
             "hle_out32_config" => global(0x1234)?.into(),
             "code_pages" => {
                 let ty = GlobalType::new(ValType::I64, Mutability::Const);
@@ -771,6 +775,50 @@ fn cpuid_describes_the_processors_of_the_host() {
     assert_eq!(cpuid(4, 2, &six), [shared, 0x03c0_003f, 4095, 1]);
     for (leaf, subleaf) in [(4, 3), (3, 0), (5, 0), (0x8000_0000, 0)] {
         assert_eq!(cpuid(leaf, subleaf, &six), [0; 4], "{leaf:x}.{subleaf}");
+    }
+}
+
+/// The counter follows the clock, moves on every read in between, and goes on
+/// from what another processor read.
+#[test]
+fn the_time_stamp_counter_is_one_for_all_processors() {
+    // rdtsc; mov ebx, eax; mov esi, edx; rdtsc; ret
+    let code = [0x0f, 0x31, 0x89, 0xc3, 0x89, 0xd6, 0x0f, 0x31, 0xc3];
+    const PER_TICK: u64 = 3_000_000;
+    let [checked, fast] = configs(PAGED);
+    let one = [Config::default(), Config::fast(), checked, fast];
+    let many = one.clone().map(|cfg| cfg.with_atomics(true));
+    for cfg in one.into_iter().chain(many) {
+        let mut m = Machine::new(&code, &cfg);
+        let counter = |m: &mut Machine, tick: u32| {
+            m.poke(TICK, tick);
+            m.set_reg(ESP, STACK_TOP);
+            assert_eq!(m.run(CODE), Some(RETURN));
+            let [first, second] = [(EBX, ESI), (EAX, EDX)]
+                .map(|(low, high)| (m.reg(high) as u64) << 32 | m.reg(low) as u64);
+            assert_eq!(
+                u64::from_le_bytes(read(&m.memory, TSC_LAST, 8).try_into().unwrap()),
+                if m.get(cpu::TSC_LAST) == 0 { 0 } else { second }
+            );
+            (first, second)
+        };
+        // A host without the shared value.
+        assert_eq!(counter(&mut m, 2000), (2000 * PER_TICK, 2000 * PER_TICK));
+
+        m.set(cpu::TSC_LAST, TSC_LAST);
+        let now = 2000 * PER_TICK;
+        let (first, second) = counter(&mut m, 2000);
+        assert_eq!(first, now);
+        let step = second - first;
+        assert!((1..=15).contains(&step), "{step}");
+        assert_eq!(counter(&mut m, 2000), (now + 2 * step, now + 3 * step));
+        assert_eq!(counter(&mut m, 2001).0, now + PER_TICK);
+
+        // Another processor has read it across the border of 32 bits.
+        let elsewhere = (now >> 32 << 32) + (2 << 32) - 1;
+        write(&m.memory, TSC_LAST, &elsewhere.to_le_bytes());
+        let expected = (elsewhere + step, elsewhere + 2 * step);
+        assert_eq!(counter(&mut m, 2001), expected);
     }
 }
 

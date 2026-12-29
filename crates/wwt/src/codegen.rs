@@ -37,6 +37,7 @@ mod locked;
 mod page_walk;
 mod registers;
 mod store_spans;
+mod tsc;
 
 pub(crate) use registers::Registers;
 use registers::{in_order, WriteBacks, NOT_DEFERRED, NO_BLOCK, UNASSIGNED};
@@ -725,6 +726,10 @@ impl<'a> ModuleGen<'a> {
 
         let mut helpers = vec![];
         let eflags = needs.helper_index(Helper::Eflags);
+        let memory = HelperMemory {
+            wide: self.cfg.mem64,
+            parallel: self.cfg.atomics,
+        };
         for &h in &needs.helpers {
             let eflags = match h {
                 Helper::EvalCond64 => needs.helper_index(Helper::Eflags64),
@@ -733,9 +738,9 @@ impl<'a> ModuleGen<'a> {
             HELPER_BODIES.with(|cache| {
                 let mut cache = cache.borrow_mut();
                 let body = cache
-                    .entry((h, eflags, needs.lazy_conditions))
+                    .entry((h, eflags, needs.lazy_conditions, memory))
                     .or_insert_with(|| {
-                        gen_helper(h, eflags, needs.lazy_conditions).into_raw_body()
+                        gen_helper(h, eflags, needs.lazy_conditions, memory).into_raw_body()
                     });
                 encode::index(&mut helpers, body.len() as u32);
                 helpers.extend_from_slice(body);
@@ -5141,15 +5146,30 @@ fn gen_eager_condition(out: &mut Vec<W<'static>>, eflags: u32) {
     out.push(W::I32Const(0));
 }
 
-// Helper bodies depend only on the helper, the Eflags index and the
-// condition set, and most modules carry the same few: encode each once per
-// thread.
+/// The memory that a helper works on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct HelperMemory {
+    /// Its addresses have 64 bits.
+    wide: bool,
+    /// Other processors change it at the same time.
+    parallel: bool,
+}
+
+// Helper bodies depend only on the helper, the Eflags index, the condition
+// set and the memory, and most modules carry the same few: encode each once
+// per thread.
+type HelperKey = (Helper, u32, u8, HelperMemory);
 thread_local! {
-    static HELPER_BODIES: std::cell::RefCell<HashMap<(Helper, u32, u8), Vec<u8>>> = std::cell::RefCell::new(HashMap::new());
+    static HELPER_BODIES: std::cell::RefCell<HashMap<HelperKey, Vec<u8>>> = std::cell::RefCell::new(HashMap::new());
 }
 
 /// `eflags`: the function index of the Eflags helper.
-fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Function {
+fn gen_helper(
+    h: Helper,
+    eflags: u32,
+    lazy_conditions: u8,
+    memory: HelperMemory,
+) -> wasm_encoder::Function {
     let mut out: Vec<W<'static>> = vec![];
     let mut locals: Vec<ValType> = vec![];
     match h {
@@ -5250,29 +5270,7 @@ fn gen_helper(h: Helper, eflags: u32, lazy_conditions: u8) -> wasm_encoder::Func
             out.push(W::End);
             out.push(W::I32Const(0));
         }
-        Helper::Tsc => {
-            // param: previous (i64); local 1: the clock's value.
-            locals.push(ValType::I64);
-            out.push(W::GlobalGet(G_TICK));
-            out.push(W::I32Load(MemArg {
-                offset: 0,
-                align: 2,
-                memory_index: 0,
-            }));
-            out.push(W::I64ExtendI32U);
-            out.push(W::I64Const(3_000_000));
-            out.push(W::I64Mul);
-            out.push(W::LocalSet(1));
-            out.push(W::LocalGet(0));
-            out.push(W::I64Const(64));
-            out.push(W::I64Add);
-            out.push(W::LocalTee(0));
-            out.push(W::LocalGet(1));
-            out.push(W::LocalGet(0));
-            out.push(W::LocalGet(1));
-            out.push(W::I64GtU);
-            out.push(W::Select);
-        }
+        Helper::Tsc => tsc::generate(&mut out, &mut locals, memory),
         Helper::DivU128 => {
             // params: hi lo d (i64); locals: 3 = i (i32), 4 = top bit (i64).
             // Restoring division, one quotient bit per round; hi < d keeps

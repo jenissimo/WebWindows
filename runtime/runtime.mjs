@@ -228,6 +228,8 @@ export class Machine {
     // slice deadline (cpu.PREEMPT_AT). A host with a clock points tickAddr
     // at its own (the Wine host: KUSER_SHARED_DATA's tick count).
     this.tickAddr = take(16);
+    /** The last value of the time stamp counter, for all threads (cpu.TSC_LAST). */
+    this.tscAddr = take(8, 8);
     this.nativeNext = p;
     this.nativeEnd = this.guestLimit + this.nativeSize;
     if (p > this.nativeEnd) throw new Error('native region too small for the lookup tables');
@@ -328,6 +330,7 @@ export class Machine {
     this.dv.setUint16(cpu + this.abi.cpu.FPU_CW, 0x037f, true);
     this.dv.setUint32(cpu + this.abi.cpu.MXCSR, 0x1f80, true);
     this.w32(cpu + this.abi.cpu.CODE_WRITABLE, this.codeWritable);
+    this.dv.setBigUint64(cpu + this.abi.cpu.TSC_LAST, BigInt(this.tscAddr), true);
     return cpu;
   }
 
