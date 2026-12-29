@@ -186,3 +186,60 @@ fn ordered_compares_with_a_nan_raise_the_invalid_flag() {
     let sticky = [0xd8, 0xd1, 0xdd, 0xd8, 0xd9, 0xe8, 0xd8, 0xd1];
     assert_eq!(status(&sticky, NAN, 1.0) & 0x4701, 0x4001);
 }
+
+#[test]
+fn integer_stores_of_what_does_not_fit_raise_the_invalid_flag() {
+    // fninit; fld or fild qword [ecx]; the store to [ecx+8]; fnstsw [ecx+16]; ret
+    let status = |load: &[u8], store: &[u8], data: [u8; 8]| {
+        let code = [&[0xdb, 0xe3], load, store, &[0xdd, 0x79, 0x10, 0xc3]].concat();
+        let after = run(&code, &data, translate_snippet);
+        let stored = u64::from_le_bytes(after[8..16].try_into().unwrap());
+        (stored, u16::from_le_bytes([after[16], after[17]]) & 1)
+    };
+    let (fld, fild): (&[u8], &[u8]) = (&[0xdd, 0x01], &[0xdf, 0x29]);
+    let stores: [(&str, &[u8], f64, f64, u64); 6] = [
+        ("fist word", &[0xdf, 0x51, 0x08], 32767.0, 32768.0, 1 << 15),
+        (
+            "fistp word",
+            &[0xdf, 0x59, 0x08],
+            -32768.0,
+            -32769.0,
+            1 << 15,
+        ),
+        (
+            "fistp dword",
+            &[0xdb, 0x59, 0x08],
+            2147483647.0,
+            2147483648.0,
+            1 << 31,
+        ),
+        (
+            "fisttp dword",
+            &[0xdb, 0x49, 0x08],
+            2147483647.5,
+            2147483648.0,
+            1 << 31,
+        ),
+        (
+            "fistp qword",
+            &[0xdf, 0x79, 0x08],
+            -(2f64.powi(63)),
+            2f64.powi(63),
+            1 << 63,
+        ),
+        ("fisttp qword", &[0xdd, 0x49, 0x08], 0.5, -1e300, 1 << 63),
+    ];
+    for (name, store, fits, too_big, indefinite) in stores {
+        assert_eq!(status(fld, store, fits.to_le_bytes()).1, 0, "{name}");
+        for v in [too_big, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                status(fld, store, v.to_le_bytes()),
+                (indefinite, 1),
+                "{name} {v}"
+            );
+        }
+    }
+    // As a double this is 2^63, which would not fit.
+    let copied = status(fild, &[0xdf, 0x79, 0x08], i64::MAX.to_le_bytes());
+    assert_eq!(copied, (i64::MAX as u64, 0));
+}
