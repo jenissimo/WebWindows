@@ -395,6 +395,12 @@ impl<'a> Lifter<'a> {
         self.set_st(i, out);
     }
 
+    /// Raises the invalid-operation flag if `ok` is 0.
+    fn invalid_unless(&mut self, ok: V) {
+        let invalid = self.bini(BinOp::I32Xor, ok, 1);
+        self.emit_to(FPU_SW, Op::Bin(BinOp::I32Or, FPU_SW, invalid));
+    }
+
     /// Stores st(0) to memory as float, double, extended or integer.
     fn fstore_mem(&mut self, i: &Instruction, v: V) -> bool {
         let (a, space) = self.ea(i);
@@ -463,15 +469,16 @@ impl<'a> Lifter<'a> {
                     let x = self.un(UnOp::I64TruncSatF64S, r);
                     let ind = self.c64(1u64 << 63);
                     let x = self.select(ok, x, ind);
-                    let x = match self.exact(0) {
-                        Exact::None => x,
-                        Exact::Known(exact) => exact,
+                    let (x, ok) = match self.exact(0) {
+                        Exact::None => (x, Some(ok)),
+                        Exact::Known(exact) => (exact, None),
                         Exact::Maybe { shadow, valid, .. } => {
                             let valid = self.bini(BinOp::I32Ne, valid, 0);
                             let back = self.un(UnOp::F64ConvertI64S, shadow);
                             let same = self.fbin(BinOp::F64Eq, back, v);
                             let use_shadow = self.bin(BinOp::I32And, valid, same);
-                            self.select(use_shadow, shadow, x)
+                            let ok = self.bin(BinOp::I32Or, ok, use_shadow);
+                            (self.select(use_shadow, shadow, x), Some(ok))
                         }
                     };
                     let mm = mem(self, 8);
@@ -480,6 +487,9 @@ impl<'a> Lifter<'a> {
                         val: x,
                         mem: mm,
                     });
+                    if let Some(ok) = ok {
+                        self.invalid_unless(ok);
+                    }
                 } else {
                     let x = self.un(UnOp::I32TruncSatF64S, r);
                     let ind = self.c32(if size == 2 { 0x8000 } else { 0x8000_0000 });
@@ -490,6 +500,7 @@ impl<'a> Lifter<'a> {
                         val: x,
                         mem: mm,
                     });
+                    self.invalid_unless(ok);
                 }
             }
             _ => return false,
