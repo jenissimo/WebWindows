@@ -1840,6 +1840,95 @@ impl<'g, 'a> FnGen<'g, 'a> {
         self.count(Event::StateLoad, loads);
     }
 
+    /// Lab: 1 x87 after calls, 2 x87 at the entry, 4 esp, 8 ebx ebp esi edi.
+    const EXPECT: u32 = match option_env!("WWT_EXPECT") {
+        Some(s) => s.as_bytes()[0] as u32 - 65,
+        None => 0,
+    };
+
+    /// The stack top that the code from block `b` on expects, by its first use of it.
+    fn expected_top(&self, b: BlockId) -> Option<i32> {
+        let (mut seen, mut todo) = (vec![b], vec![b]);
+        while let Some(b) = todo.pop() {
+            let block = &self.f.blocks[b as usize];
+            for inst in &block.insts {
+                match inst.op {
+                    Op::Bin(BinOp::I32Sub, FPU_TOP, _) => return Some(0),
+                    Op::Bin(_, FPU_TOP, _) | Op::Bin(_, _, FPU_TOP) => return Some(7),
+                    Op::Copy(FPU_TOP) => return None,
+                    _ if inst.dst == Some(FPU_TOP) => return None,
+                    _ => {}
+                }
+            }
+            if !matches!(block.term, Term::Call { .. }) && seen.len() < 16 {
+                for s in block.term.successors() {
+                    if !seen.contains(&s) {
+                        seen.push(s);
+                        todo.push(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Loads the state `mask` where block `b` begins, after a call or at the function's entry.
+    fn reload_expected(&mut self, mask: StateMask, b: BlockId, after_call: bool) {
+        let bit = |v: V| (1 as StateMask) << v;
+        if self.f.mode != Mode::X86 || self.f.protected || self.mem64() {
+            return self.reload(mask);
+        }
+        let x87 = bit(FPU_TOP) | bit(FPU_TAG) | bit(FPU_I64_VALID);
+        let mut rest = mask;
+        if Self::EXPECT & if after_call { 1 } else { 2 } != 0 && mask & x87 != 0 {
+            if let Some(top) = self.expected_top(b) {
+                for (v, expected) in [
+                    (FPU_TOP, top),
+                    (FPU_TAG, if top == 7 { 0x80 } else { 0 }),
+                    (FPU_I64_VALID, 0),
+                ] {
+                    if mask & bit(v) != 0 && self.local_of(v) != UNASSIGNED {
+                        rest &= !bit(v);
+                        self.reload(bit(v));
+                        self.get(v);
+                        self.emit(W::I32Const(expected));
+                        self.emit(W::I32Eq);
+                        self.emit(W::If(BlockType::Empty));
+                        self.emit(W::I32Const(expected));
+                        self.set(v);
+                        self.emit(W::End);
+                    }
+                }
+            }
+        }
+        if after_call {
+            for v in [ESP, EBX, EBP, ESI, EDI] {
+                let on = if v == ESP { 4 } else { 8 };
+                if Self::EXPECT & on == 0 || mask & bit(v) == 0 || self.local_of(v) == UNASSIGNED {
+                    continue;
+                }
+                rest &= !bit(v);
+                let (home, _) = self.f.state_home(v).unwrap();
+                if v == ESP {
+                    self.get(v);
+                    self.emit(W::I32Const(4));
+                    self.emit(W::I32Add);
+                    self.set(v);
+                }
+                self.emit(W::LocalGet(0));
+                self.emit(W::I32Load(memarg(home, 2)));
+                self.emit(W::LocalTee(self.tmp_i32));
+                self.get(v);
+                self.emit(W::I32Ne);
+                self.if_unlikely();
+                self.local_get(self.tmp_i32);
+                self.set(v);
+                self.emit(W::End);
+            }
+        }
+        self.reload(rest);
+    }
+
     fn code64(&self) -> bool {
         self.m.code64
     }
@@ -2174,7 +2263,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         }
         // Entry: load live state.
         let live = self.a.state_live_in(0) & ALL_STATE;
-        self.reload(live);
+        self.reload_expected(live, 0, false);
         if self.cfg.reducible {
             self.t.steps.push(BodyStep::Block(0));
             self.emit_body();
@@ -2680,7 +2769,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     self.smc_poll(ret);
                 }
                 let live = self.a.state_live_in(cont) & ALL_STATE & !opt::call_preserved(self.f);
-                self.reload(live);
+                self.reload_expected(live, cont, true);
                 self.do_branch(x, cont);
             }
             Term::Exit(addr) => {
