@@ -294,6 +294,40 @@ impl Discovery {
         bounds.map_or_else(BTreeSet::new, |b| std::mem::take(&mut b.left_for))
     }
 
+    /// Whether the function at `va` has at most `max_insts` instructions, none of
+    /// them a call or a jump that leaves it (`bounded`).
+    pub(crate) fn is_leaf(&self, src: &dyn CodeSource, va: u64, max_insts: usize) -> bool {
+        let inside = |va: &u64| self.bounds.as_ref().is_some_and(|b| b.inside.contains(va));
+        let mut reader = Reader::new(src, self.mode);
+        let mut seen = AddrSet::default();
+        let mut work = vec![va];
+        while let Some(mut at) = work.pop() {
+            while seen.insert(at) {
+                let elsewhere = at != va && self.functions.contains(&at) && !inside(&at);
+                if elsewhere || seen.len() > max_insts || !src.is_code(at) {
+                    return false;
+                }
+                let Some(inst) = reader.decode(at) else {
+                    return false;
+                };
+                match inst.flow_control() {
+                    FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+                        work.extend(branch_target(&inst, 0));
+                    }
+                    FlowControl::Call | FlowControl::IndirectCall | FlowControl::IndirectBranch => {
+                        return false;
+                    }
+                    _ => {}
+                }
+                if no_fallthrough(&inst) {
+                    break;
+                }
+                at = inst.next_ip();
+            }
+        }
+        true
+    }
+
     pub fn add_function_seed(&mut self, va: u64, kind: SeedKind) {
         self.functions.insert(va);
         self.leaders.insert(va);

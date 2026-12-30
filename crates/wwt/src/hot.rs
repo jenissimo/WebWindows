@@ -25,6 +25,10 @@ use crate::translate::{flag_reading_slots, image_meta, Config, PeProgress, Trans
 /// functions of up to 500 bytes of WebAssembly, but only within a module.
 const SMALL: u64 = 128;
 const DEPTH: usize = 2;
+/// So do those that call nothing up to this many x86 instructions. In their
+/// image's module they are mostly merged into their callers (`inline`), and
+/// a list of what a program runs does not have them for that reason.
+const LEAF: usize = 400;
 /// Places that are followed before the functions they call, so that those of the
 /// hottest come before colder places when not all fit.
 const AT_ONCE: usize = 64;
@@ -156,6 +160,7 @@ fn choose(
     };
     let places: Vec<u64> = places.iter().filter_map(around).collect();
     let mut usual = usual_targets.to_vec();
+    let mut leaves = HashMap::new();
     for places in places.chunks(AT_ONCE) {
         let mut round = places.to_vec();
         for _ in 0..=DEPTH {
@@ -168,11 +173,13 @@ fn choose(
                 }
                 !taken
             });
-            let small = |&va: &u64| {
+            let along = |&va: &u64| {
                 let after = d.functions.first_from(va + 1);
-                d.functions.contains(&va) && after.is_some_and(|after| after - va <= SMALL)
+                let small = after.is_some_and(|after| after - va <= SMALL);
+                let mut leaf = || *leaves.entry(va).or_insert_with(|| d.is_leaf(src, va, LEAF));
+                d.functions.contains(&va) && (small || leaf())
             };
-            round = next.into_iter().filter(small).collect();
+            round = next.into_iter().filter(along).collect();
         }
     }
 }

@@ -197,6 +197,58 @@ fn a_small_callee_comes_along_and_no_more_than_allowed() {
     assert!(nothing.entries.is_empty());
 }
 
+/// How many bytes of x86 code there are up to the next function, and whether
+/// the function at `entry` leaves its code other than by returning.
+fn shape(pe: &PeFile, entries: &[u64], entry: u64) -> (u64, bool) {
+    let image = pe.image().unwrap();
+    let d = discover_pe(pe, &image, &[], &config());
+    let end = entries
+        .iter()
+        .copied()
+        .filter(|&e| e > entry)
+        .min()
+        .unwrap();
+    let mut code = d.iter(&image).filter(|i| (entry..end).contains(&i.ip()));
+    let leaves = code.any(|i| match i.flow_control() {
+        FlowControl::Call | FlowControl::IndirectCall | FlowControl::IndirectBranch => true,
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+            !(entry..end).contains(&i.near_branch_target())
+        }
+        _ => false,
+    });
+    (end - entry, leaves)
+}
+
+#[test]
+fn a_larger_callee_comes_along_when_it_calls_nothing() {
+    let (mut along, mut left) = (0, 0);
+    for name in PROGRAMS {
+        let pe = program(name);
+        let own = translate_pe(&pe, &config(), &[]).unwrap();
+        let last = *own.entries.iter().max().unwrap();
+        for &caller in own.entries.iter().take(200) {
+            let module = hot(&[(&pe, &own)], &[caller], ALL, &config());
+            for callee in calls(&own, caller) {
+                if callee == caller || callee == last {
+                    continue;
+                }
+                let (bytes, leaves) = shape(&pe, &own.entries, callee);
+                if bytes <= 128 {
+                    continue;
+                }
+                let has = module.entries.contains(&callee);
+                if leaves {
+                    left += usize::from(!has);
+                } else {
+                    assert!(has, "{name}: {callee:x} of {caller:x}");
+                    along += 1;
+                }
+            }
+        }
+    }
+    assert!(along > 0 && left > 0, "{along} {left}");
+}
+
 #[test]
 fn without_facts_the_flags_are_kept() {
     let pe = program("floats-O1");
