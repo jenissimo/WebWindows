@@ -25,6 +25,9 @@ pub trait CodeSource: Sync {
     fn bytes(&self, va: u64) -> &[u8];
     /// Whether `va` is plausibly executable code.
     fn is_code(&self, va: u64) -> bool;
+    fn table_hint(&self, _base: u64) -> Option<&[u8]> {
+        None
+    }
     fn read_u32(&self, va: u64) -> Option<u32> {
         let b = self.bytes(va);
         (b.len() >= 4).then(|| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -77,6 +80,40 @@ impl CodeSource for FlatCode {
     }
     fn is_readonly(&self, _va: u64) -> bool {
         true
+    }
+}
+
+pub struct HintedCode<'a> {
+    pub code: FlatCode,
+    pub data: &'a [u8],
+}
+
+impl CodeSource for HintedCode<'_> {
+    fn bytes(&self, va: u64) -> &[u8] {
+        self.code.bytes(va)
+    }
+    fn is_code(&self, va: u64) -> bool {
+        self.code.is_code(va)
+    }
+    fn is_readonly(&self, va: u64) -> bool {
+        self.code.is_code(va)
+    }
+    fn table_hint(&self, base: u64) -> Option<&[u8]> {
+        let mut records = self.data;
+        for _ in 0..8 {
+            let (header, tail) = records.split_at_checked(8)?;
+            let address = u32::from_le_bytes(header[..4].try_into().ok()?);
+            let len = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+            if len > 1024 {
+                return None;
+            }
+            let (bytes, rest) = tail.split_at_checked(len)?;
+            if base == u64::from(address) {
+                return Some(bytes);
+            }
+            records = rest;
+        }
+        None
     }
 }
 
@@ -870,6 +907,36 @@ fn find_jump_table(
     let bound = find_bound(&insts).or_else(|| guard_bound(d, src, &insts, jidx, index?));
     if bound.is_none() && (!unbounded || writable) {
         return None;
+    }
+    if writable {
+        if let Some(hint) = src.table_hint(base) {
+            let count = bound? as usize;
+            if count == 0
+                || count > hint.len() / 4
+                || insts[..jidx].last().is_some_and(|guard| {
+                    guard.flow_control() == FlowControl::ConditionalBranch
+                        && !src.is_code(guard.near_branch_target())
+                })
+            {
+                return None;
+            }
+            let mut distinct = BTreeSet::new();
+            let mut targets = Vec::with_capacity(count);
+            for chunk in hint[..count * 4].chunks_exact(4) {
+                let t = u64::from(u32::from_le_bytes(chunk.try_into().ok()?));
+                distinct.insert(t);
+                if !src.is_code(t) || distinct.len() > 64 {
+                    return None;
+                }
+                targets.push(t);
+            }
+            return Some(JumpTable {
+                base,
+                targets,
+                entry_size: 4,
+                writable: true,
+            });
+        }
     }
     let extent = if bound.is_none() {
         function_extent(d, src, jmp_va)

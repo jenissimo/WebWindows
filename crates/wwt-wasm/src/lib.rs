@@ -28,7 +28,7 @@ mod threads;
 use std::sync::Mutex;
 
 use wwt::codegen::Protected;
-use wwt::discover::FlatCode;
+use wwt::discover::{CodeSource, FlatCode, HintedCode};
 use wwt::hot::HotImage;
 
 /// Bit 0: disable memory checks; bit 1: disable code-write checks; bit 2:
@@ -152,6 +152,35 @@ pub unsafe extern "C" fn wwt_translate(
     opt_level: u32,
     flags: u32,
 ) -> *mut u8 {
+    wwt_translate_with_data(
+        code,
+        code_len,
+        base,
+        entries,
+        n_entries,
+        known,
+        n_known,
+        opt_level,
+        flags,
+        std::ptr::null(),
+        0,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wwt_translate_with_data(
+    code: *const u8,
+    code_len: usize,
+    base: u64,
+    entries: *const u64,
+    n_entries: usize,
+    known: *const u64,
+    n_known: usize,
+    opt_level: u32,
+    flags: u32,
+    data: *const u8,
+    data_len: usize,
+) -> *mut u8 {
     let code = std::slice::from_raw_parts(code, code_len).to_vec();
     let entries = std::slice::from_raw_parts(entries, n_entries).to_vec();
     let known = if n_known == 0 {
@@ -168,7 +197,22 @@ pub unsafe extern "C" fn wwt_translate(
         flags,
     );
     let src = FlatCode { base, bytes: code };
-    match wwt::translate::translate_region_with_known(&src, &entries, &known, &cfg) {
+    let hinted;
+    let src: &dyn CodeSource = if data_len == 0
+        || data_len > 8256
+        || code_len > 4096
+        || opt_level == 0
+        || flags & (FLAG_X64 | FLAG_PROTECTED) != 0
+    {
+        &src
+    } else {
+        hinted = HintedCode {
+            code: src,
+            data: std::slice::from_raw_parts(data, data_len),
+        };
+        &hinted
+    };
+    match wwt::translate::translate_region_with_known(src, &entries, &known, &cfg) {
         Ok(t) => result(t.wasm),
         Err(_) => result(vec![]),
     }
