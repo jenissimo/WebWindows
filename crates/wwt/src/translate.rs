@@ -139,7 +139,8 @@ impl Config {
     }
 
     /// Translates for guest threads that run in parallel (see
-    /// `CodegenConfig::atomics`).
+    /// `CodegenConfig::atomics`). This also preserves load order for
+    /// pointers into a guest stack shared with another processor.
     pub fn with_atomics(mut self, atomics: bool) -> Config {
         self.lift.atomics = atomics;
         self.codegen.atomics = atomics;
